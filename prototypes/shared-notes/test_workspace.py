@@ -2,6 +2,7 @@ from pathlib import Path
 from shutil import copytree
 from tempfile import TemporaryDirectory
 import unittest
+from urllib.parse import unquote
 
 from workspace import Workspace, WorkspaceError, parts
 
@@ -74,6 +75,41 @@ class SharedNotesTest(unittest.TestCase):
             ("text", "普通正文\n~~~text\n![[placeholder]]\n~~~\n"),
             ("example", self.example_id), ("text", "尾段"),
         ])
+
+    def test_external_links_follow_id_after_move_and_keep_other_text(self):
+        first = self.get("ties-to-even", "note")
+        self.assertEqual(self.workspace.linked_body(first, self.workspace.scan()), first.body)
+        example = self.get(self.example_id, "example")
+        folder = self.root / "资料 #1"
+        folder.mkdir()
+        example.path.rename(folder / "中点 (修订).md")
+        updated = self.workspace.linked_body(first, self.workspace.scan())
+        self.assertIn('[查看中点算例](资料 #1/中点 (修订).md "cloud:example binary32-midpoint")',
+                      unquote(updated))
+        self.assertNotIn("(资料 #", updated)
+        self.assertEqual(list(parts(updated)), list(parts(first.body)))
+        self.workspace.save(first, first.title, updated)
+        reread = self.get(first.key, "note")
+        self.assertEqual(self.workspace.linked_body(reread, self.workspace.scan()), reread.body)
+
+    def test_legacy_reference_upgrade_is_explicit_and_limited_to_resolved_links(self):
+        note = self.get("precision", "note")
+        literal = "~~~md\n![[binary32-midpoint]]\n~~~\n    ![[binary32-midpoint]]\n"
+        self.workspace.save(note, note.title, literal + "![[missing]]\n![[binary32-midpoint]]\n")
+        base = self.get(note.key, "note")
+        revised = self.workspace.linked_body(base, self.workspace.scan())
+        self.assertTrue(revised.startswith(literal + "![[missing]]\n"))
+        self.assertIn('[查看共享算例](算例/中点.md "cloud:example binary32-midpoint")', unquote(revised))
+        self.assertEqual(base.path.read_bytes(), base.raw)
+
+    def test_external_edits_reach_both_notes_and_ordinary_links_stay_links(self):
+        example = self.get(self.example_id, "example")
+        example.path.write_text(example.raw.decode("utf-8") + "\n在外部编辑器保存的修改。\n",
+                                encoding="utf-8")
+        for key in ("ties-to-even", "precision"):
+            self.assertIn("在外部编辑器保存的修改", self.read_example_from(self.workspace, key).body)
+        ordinary = "[阅读背景](另一篇.md)\n"
+        self.assertEqual(list(parts(ordinary)), [("text", ordinary)])
 
 
 if __name__ == "__main__":

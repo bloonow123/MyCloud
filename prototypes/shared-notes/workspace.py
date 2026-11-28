@@ -7,12 +7,18 @@ import codecs
 import os
 import re
 import tempfile
+from urllib.parse import quote, unquote
 
 
 TOKEN = r"[a-z0-9][a-z0-9-]*"
 HEADER = re.compile(rf"<!-- cloud:(note|example) ({TOKEN}) -->\n")
 TITLE = re.compile(r"\n*# ([^\n]+)(?:\n+|$)")
-REFERENCE = re.compile(rf"!\[\[({TOKEN})\]\]")
+LEGACY_REFERENCE = re.compile(rf"!\[\[(?P<key>{TOKEN})\]\]")
+# The link destination is for Markdown editors; the link title identifies the graph object.
+REFERENCE = re.compile(
+    rf'\[(?:\\.|[^\]\\])*\]\((?P<path><[^>\n]+>|[^\s]+)[ \t]+'
+    rf'(?P<quote>["\'])cloud:example (?P<key>{TOKEN})(?P=quote)\)'
+)
 
 
 class WorkspaceError(Exception):
@@ -52,24 +58,31 @@ class Document:
         return text.encode(encoding)
 
 
-def parts(body):
-    """Standalone ![[id]] lines embed an example; fenced examples stay literal."""
-    paragraph = []
+def reference_lines(body):
+    """Recognize standalone shared links outside fenced or indented code."""
     fence = ""
     for line in body.splitlines(keepends=True):
-        stripped = line.strip()
         marker = re.match(r"^\s{0,3}(\x60{3,}|~{3,})(.*)$", line.rstrip("\r\n"))
         if marker:
             if not fence:
                 fence = marker[1]
             elif marker[1].startswith(fence) and not marker[2].strip():
                 fence = ""
-        ref = REFERENCE.fullmatch(stripped) if not fence else None
+        ref = None
+        if not fence and not marker and not line.startswith(("    ", "\t")):
+            stripped = line.strip()
+            ref = REFERENCE.fullmatch(stripped) or LEGACY_REFERENCE.fullmatch(stripped)
+        yield line, ref
+
+
+def parts(body):
+    paragraph = []
+    for line, ref in reference_lines(body):
         if ref:
             if paragraph:
                 yield "text", "".join(paragraph)
                 paragraph.clear()
-            yield "example", ref[1]
+            yield "example", ref["key"]
         else:
             paragraph.append(line)
     if paragraph:
@@ -118,6 +131,29 @@ class Workspace:
         if doc.kind != kind:
             raise WorkspaceError(f"引用「{key}」的内容类型不匹配。")
         return doc
+
+    def linked_body(self, note, docs):
+        """Prepare interoperable links without changing any files."""
+        lines = []
+        for line, ref in reference_lines(note.body):
+            if ref:
+                try:
+                    example = self.resolve(docs, ref["key"], "example")
+                except WorkspaceError:
+                    # Missing or ambiguous IDs must never be rebound by filename.
+                    lines.append(line)
+                    continue
+                relative = Path(os.path.relpath(example.path, note.path.parent)).as_posix()
+                dest = quote(relative, safe="/")
+                if ref.re is LEGACY_REFERENCE:
+                    link = f'[查看共享算例]({dest} "cloud:example {example.key}")'
+                    line = line.replace(ref[0], link, 1)
+                elif unquote(ref["path"].removeprefix("<").removesuffix(">")) != relative:
+                    start, end = ref.span("path")
+                    link = ref[0][:start] + dest + ref[0][end:]
+                    line = line.replace(ref[0], link, 1)
+            lines.append(line)
+        return "".join(lines)
 
     def save(self, base, title, body):
         data = base.encode(title, body)

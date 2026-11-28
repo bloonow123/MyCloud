@@ -1,7 +1,10 @@
 """Local reading and editing prototype. Run python app.py [--workspace DIRECTORY]."""
 
 import argparse
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tkinter as tk
 from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -17,59 +20,12 @@ FONT = ("Microsoft YaHei UI", 11)
 SAVE_ERRORS = (OSError, UnicodeError, WorkspaceError)
 
 
-class Editor(tk.Toplevel):
-    def __init__(self, reader, document):
-        super().__init__(reader.root)
-        self.reader = reader
-        self.document = document
-        self.title("编辑共享算例" if document.kind == "example" else "编辑本篇")
-        self.transient(reader.root)
-        self.geometry("680x420")
-        self.minsize(400, 300)
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(2, weight=1)
-        hint = ("修改这份算例会更新所有引用它的笔记。"
-                if document.kind == "example" else "这里编辑本篇正文。单独一行的 ![[标识]] 表示在该位置引用共享算例。")
-        ttk.Label(self, text=hint, wraplength=360).grid(
-            row=0, column=0, sticky="w", padx=16, pady=(12, 4))
-        self.name = ttk.Entry(self, font=FONT)
-        self.name.insert(0, document.title)
-        self.name.grid(row=1, column=0, sticky="ew", padx=16, pady=5)
-        self.text = ScrolledText(self, font=FONT, wrap="word", undo=True, padx=10, pady=8)
-        self.text.insert("1.0", document.body)
-        self.text.grid(row=2, column=0, sticky="nsew", padx=16, pady=4)
-        bar = ttk.Frame(self, padding=(16, 8))
-        bar.grid(row=3, column=0, sticky="ew")
-        self.save_button = ttk.Button(bar, text="保存", style="Primary.TButton", command=self.save)
-        self.save_button.pack(side="right")
-        ttk.Button(bar, text="取消", command=self.close).pack(side="right", padx=6)
-        self.error = tk.StringVar()
-        ttk.Label(self, textvariable=self.error, foreground="#904620", wraplength=360).grid(
-            row=4, column=0, sticky="w", padx=16, pady=(0, 8))
-        self.protocol("WM_DELETE_WINDOW", self.close)
-        self.bind("<Escape>", lambda _: self.close())
-        self.bind("<Control-s>", lambda _: self.save())
-        self.grab_set()
-        self.text.focus_set()
-
-    def current_body(self):
-        return self.text.get("1.0", "end-1c")
-
-    def close(self):
-        changed = self.name.get() != self.document.title or self.current_body() != self.document.body
-        if changed and not messagebox.askyesno("未保存的修改", "放弃本次修改？", parent=self):
-            return
-        self.destroy()
-
-    def save(self):
-        try:
-            self.reader.workspace.save(self.document, self.name.get(), self.current_body())
-        except SAVE_ERRORS as exc:
-            self.error.set(str(exc))
-            return
-        shared = self.document.kind == "example"
-        self.destroy()
-        self.reader.refresh("共享算例已保存。" if shared else "本篇笔记已保存。")
+def open_markdown(path):
+    if sys.platform == "win32":
+        os.startfile(path, "open")
+    else:
+        command = "open" if sys.platform == "darwin" else "xdg-open"
+        subprocess.Popen([command, str(path)])
 
 
 class Reader:
@@ -113,8 +69,9 @@ class Reader:
         self.heading = tk.StringVar()
         tk.Label(main, textvariable=self.heading, background=PAPER, foreground=INK,
                  anchor="w", font=(FONT[0], 17, "bold")).grid(row=0, column=0, sticky="ew")
-        self.edit_note = ttk.Button(main, text="编辑本篇", command=self.edit_current)
-        self.edit_note.grid(row=0, column=1, sticky="e")
+        self.open_note = ttk.Button(main, text="用默认编辑器打开本篇", style="Primary.TButton",
+                                    command=lambda: self.open_source(self.active, "note"))
+        self.open_note.grid(row=0, column=1, sticky="e")
         self.content = ScrolledText(main, font=FONT, background=PAPER, foreground=INK,
                                     wrap="char", padx=7, pady=9, borderwidth=0, highlightthickness=0)
         self.content.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
@@ -126,13 +83,24 @@ class Reader:
         tk.Label(root, textvariable=self.status, font=(FONT[0], 9), background="#eef2e9",
                  foreground=MUTED, anchor="w", padx=12).grid(row=2, column=0, columnspan=2, sticky="ew")
         self.refresh()
+        root.bind("<FocusIn>", self.on_focus)
 
-    def refresh(self, feedback=""):
+    def on_focus(self, event):
+        if event.widget is self.root:
+            self.root.after_idle(self.refresh)
+
+    def refresh(self):
         try:
-            self.docs = self.workspace.scan()
+            docs = self.workspace.scan()
         except SAVE_ERRORS as exc:
-            self.docs = {}
-            feedback = str(exc)
+            self.status.set(str(exc))
+            return
+        if docs == self.docs and self.heading.get():
+            self.status.set(str(self.workspace.root))
+            return
+        old_key = self.active
+        old_scroll = self.content.yview()[0]
+        self.docs = docs
         self.keys = [k for k, group in self.docs.items() if any(d.kind == "note" for d in group)]
         self.listing.delete(0, "end")
         for key in self.keys:
@@ -142,7 +110,9 @@ class Reader:
         if self.active:
             self.listing.selection_set(self.keys.index(self.active))
         self.render()
-        self.status.set(feedback or str(self.workspace.root))
+        if self.active == old_key:
+            self.content.yview_moveto(old_scroll)
+        self.status.set(str(self.workspace.root))
 
     def select(self, _event):
         selected = self.listing.curselection()
@@ -151,8 +121,31 @@ class Reader:
             self.render()
             self.status.set(str(self.workspace.root))
 
-    def edit_current(self):
-        Editor(self, self.workspace.resolve(self.docs, self.active, "note"))
+    def open_source(self, key, kind):
+        try:
+            docs = self.workspace.scan()
+            doc = self.workspace.resolve(docs, key, kind)
+            if kind == "note":
+                revised = self.workspace.linked_body(doc, docs)
+                if revised != doc.body:
+                    repair = messagebox.askyesnocancel(
+                        "更新共享算例的链接？",
+                        "发现旧式引用或已移动的算例。\n选择“是”更新本篇链接并打开，"
+                        "选择“否”直接打开原文。", parent=self.root)
+                    if repair is None:
+                        return
+                    # The note or example may move while the dialog is open.
+                    docs = self.workspace.scan()
+                    current = self.workspace.resolve(docs, key, kind)
+                    if repair:
+                        if current.raw != doc.raw:
+                            raise WorkspaceError("笔记在确认期间已变化，请重新打开并核对链接。")
+                        self.workspace.save(current, current.title,
+                                            self.workspace.linked_body(current, docs))
+                    doc = current
+            open_markdown(doc.path)
+        except SAVE_ERRORS as exc:
+            self.status.set(f"打开失败：{exc}")
 
     def render(self):
         view = self.content
@@ -161,14 +154,14 @@ class Reader:
             button.destroy()
         self.inline_buttons.clear()
         view.delete("1.0", "end")
-        self.edit_note.configure(state="disabled")
+        self.open_note.configure(state="disabled")
         self.heading.set("样例笔记")
         try:
             if not self.active:
                 raise WorkspaceError("样例库中没有带笔记标识的 Markdown 文件。")
             note = self.workspace.resolve(self.docs, self.active, "note")
             self.heading.set(note.title)
-            self.edit_note.configure(state="normal")
+            self.open_note.configure(state="normal")
             for kind, value in parts(note.body):
                 if kind == "text":
                     if value.strip():
@@ -188,7 +181,8 @@ class Reader:
             return
         self.content.insert("end", "共享算例 · " + example.title + "\n", "section")
         self.content.insert("end", example.body.strip() + "\n", "body")
-        button = ttk.Button(self.content, text="编辑共享算例", command=lambda: Editor(self, example))
+        button = ttk.Button(self.content, text="打开共享算例",
+                            command=lambda: self.open_source(key, "example"))
         self.inline_buttons.append(button)
         self.content.window_create("end", window=button)
         self.content.insert("end", "\n\n")
