@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="cloud-key" content="{{token}}" />
+    <meta name="color-scheme" content="light" />
+    <title>知识云图 · ExampleNotes</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <a class="skip" href="#reader">跳到阅读区</a>
+    <header class="mast">
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 28 28" aria-hidden="true">
+          <path d="M7 9 L15 6 L21 14 L13 20 L7 9 M15 6 L13 20 M21 14 L24 22" />
+          <circle cx="7" cy="9" r="2.6" class="m1" />
+          <circle cx="15" cy="6" r="2.1" class="m2" />
+          <circle cx="21" cy="14" r="3" class="m3" />
+          <circle cx="13" cy="20" r="2.3" class="m4" />
+          <circle cx="24" cy="22" r="1.8" class="m5" />
+        </svg>
+        <div><b>知识云图</b><small>ExampleNotes</small></div>
+      </div>
+      <nav aria-label="工作区">
+        <button data-page="map" class="current" aria-current="page">云图</button
+        ><button data-page="study">学习</button><button data-page="audit">巡查</button
+        ><button data-page="migrate">首次建图</button>
+      </nav>
+      <label class="search">
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <circle cx="8.5" cy="8.5" r="5.5" />
+          <path d="M13 13 L17.5 17.5" />
+        </svg>
+        <input
+          type="search"
+          id="query"
+          placeholder="搜索知识、用途或旧问题"
+          aria-label="搜索知识、用途或旧问题"
+          autocomplete="off"
+          enterkeyhint="search"
+        /><kbd aria-hidden="true">/</kbd></label
+      >
+    </header>
+    <main>
+      <div id="notice" role="status" aria-live="polite"></div>
+      <section id="mapPage" class="spread">
+        <div class="atlas">
+          <header>
+            <div class="atlas-title">
+              <small>个人知识库</small>
+              <h1>知识全景</h1>
+            </div>
+            <div class="atlas-tools">
+              <label class="switch"><input type="checkbox" id="aiLayer" checked /> AI 提示</label
+              ><select id="topic" aria-label="查找分类">
+                <option value="">全部分类</option></select
+              ><button id="taxonomy" class="linkbtn">分类索引</button><span id="count"></span>
+            </div>
+            <button id="newNode" class="gray-action">＋ 留个灰点</button>
+          </header>
+          <div class="mapbox">
+            <svg id="sky" tabindex="0" aria-label="可缩放的知识图谱" aria-describedby="skyHelp"></svg>
+            <div id="hits" hidden></div>
+            <p id="skyHelp" class="sr-only">
+              方向键平移，加号与减号缩放，0 回到全景；Tab 键逐个选择知识点和联系。
+            </p>
+          </div>
+          <footer>
+            <ul class="legend" aria-label="图例">
+              <li>
+                <svg viewBox="0 0 22 12" aria-hidden="true">
+                  <circle cx="4" cy="6" r="3.2" fill="hsl(152, 62%, 63%)" />
+                  <circle cx="11" cy="6" r="3.2" fill="hsl(208, 62%, 63%)" />
+                  <circle cx="18" cy="6" r="3.2" fill="hsl(346, 62%, 63%)" /></svg
+                >知识点
+              </li>
+              <li>
+                <svg viewBox="0 0 12 12" aria-hidden="true">
+                  <circle
+                    cx="6"
+                    cy="6"
+                    r="4"
+                    fill="#16202a"
+                    stroke="#8b97a3"
+                    stroke-width="1.3"
+                    stroke-dasharray="2 2"
+                  /></svg
+                >灰点
+              </li>
+              <li>
+                <svg viewBox="0 0 22 12" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="lgKnown">
+                      <stop offset="0" stop-color="hsl(152, 62%, 69%)" />
+                      <stop offset="1" stop-color="hsl(208, 62%, 69%)" />
+                    </linearGradient>
+                  </defs>
+                  <path d="M2 6 H20" stroke="url(#lgKnown)" stroke-width="2.2" stroke-linecap="round" /></svg
+                >已走通
+              </li>
+              <li>
+                <svg viewBox="0 0 22 12" aria-hidden="true">
+                  <path d="M2 6 H20" stroke="#8b97a3" stroke-width="1.6" stroke-dasharray="6 4" /></svg
+                >待走通
+              </li>
+              <li>
+                <svg viewBox="0 0 22 12" aria-hidden="true">
+                  <path
+                    d="M2 6 H20"
+                    stroke="#8b97a3"
+                    stroke-width="1.6"
+                    stroke-dasharray="1.5 4.5"
+                    stroke-linecap="round"
+                  /></svg
+                >猜测有关
+              </li>
+              <li>
+                <svg viewBox="0 0 12 12" aria-hidden="true">
+                  <circle cx="6" cy="6" r="3.4" fill="#ff9a3c" /></svg
+                >待复习
+              </li>
+              <li>
+                <svg viewBox="0 0 12 12" aria-hidden="true">
+                  <path d="M6 1 L11 6 L6 11 L1 6 Z" fill="#b69cff" /></svg
+                >AI 提示
+              </li>
+              <li>
+                <svg viewBox="0 0 14 14" aria-hidden="true">
+                  <circle cx="7" cy="7" r="6" fill="#ffd84a" opacity=".2" />
+                  <circle cx="7" cy="7" r="4.4" fill="none" stroke="#ffd84a" stroke-width="1.6" /></svg
+                >检索命中
+              </li>
+              <li>
+                <svg viewBox="0 0 14 14" aria-hidden="true">
+                  <circle cx="7" cy="7" r="5" fill="none" stroke="#fff" stroke-width="1.5" />
+                  <circle cx="7" cy="7" r="2.6" fill="#8b97a3" /></svg
+                >选中
+              </li>
+            </ul>
+            <div class="zoom" role="group" aria-label="缩放">
+              <button id="zoomOut" aria-label="缩小">−</button><button id="fit">全景</button
+              ><button id="zoomIn" aria-label="放大">＋</button>
+            </div>
+          </footer>
+        </div>
+        <aside id="reader" aria-label="知识点与原文"></aside>
+      </section>
+      <section id="studyPage" class="desk" hidden></section>
+      <section id="auditPage" class="desk" hidden></section>
+      <section id="migratePage" class="desk" hidden></section>
+    </main>
+    <dialog id="dialog">
+      <form id="form">
+        <header>
+          <h2 id="dialogTitle"></h2>
+          <button type="button" id="close" aria-label="关闭">×</button>
+        </header>
+        <div id="fields"></div>
+        <footer>
+          <button type="button" id="cancel">取消</button
+          ><button type="submit" class="primary" id="submit">保存</button>
+        </footer>
+      </form>
+    </dialog>
+    <script src="/map.js" defer></script>
+    <script src="/desks.js" defer></script>
+    <script src="/ui.js" defer></script>
+  </body>
+</html>

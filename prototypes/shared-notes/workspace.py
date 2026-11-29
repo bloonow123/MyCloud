@@ -16,8 +16,8 @@ TITLE = re.compile(r"\n*# ([^\n]+)(?:\n+|$)")
 LEGACY_REFERENCE = re.compile(rf"!\[\[(?P<key>{TOKEN})\]\]")
 # The link destination is for Markdown editors; the link title identifies the graph object.
 REFERENCE = re.compile(
-    rf'\[(?:\\.|[^\]\\])*\]\((?P<path><[^>\n]+>|[^\s]+)[ \t]+'
-    rf'(?P<quote>["\'])cloud:example (?P<key>{TOKEN})(?P=quote)\)'
+    rf"\[(?:\\.|[^\]\\])*\]\((?P<path><[^>\n]+>|[^\s]+)[ \t]+"
+    rf'(?P<quote>["\'])cloud:(?P<kind>example|source) (?P<key>@?{TOKEN})(?P=quote)\)'
 )
 
 
@@ -44,7 +44,7 @@ class Document:
         title = TITLE.match(text, header.end()) if header else None
         if not header or not title or not title[1].strip():
             raise WorkspaceError(f"请检查 {path.name} 开头的标识和一级标题。")
-        return cls(path, header[1], header[2], title[1], text[title.end():], raw)
+        return cls(path, header[1], header[2], title[1], text[title.end() :], raw)
 
     def encode(self, title, body):
         if not title.strip() or "\n" in title or "\r" in title:
@@ -58,18 +58,27 @@ class Document:
         return text.encode(encoding)
 
 
-def reference_lines(body):
-    """Recognize standalone shared links outside fenced or indented code."""
+def markdown_lines(body):
+    """Yield original lines and whether they belong to fenced or indented code."""
     fence = ""
     for line in body.splitlines(keepends=True):
-        marker = re.match(r"^\s{0,3}(\x60{3,}|~{3,})(.*)$", line.rstrip("\r\n"))
-        if marker:
-            if not fence:
-                fence = marker[1]
-            elif marker[1].startswith(fence) and not marker[2].strip():
+        marker = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", line.rstrip("\r\n"))
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
                 fence = ""
+            yield line, True
+        elif marker and (marker[1][0] == "~" or "\x60" not in marker[2]):
+            fence = marker[1]
+            yield line, True
+        else:
+            yield line, line[:4].expandtabs(4).startswith("    ")
+
+
+def reference_lines(body):
+    """Recognize standalone shared links outside fenced or indented code."""
+    for line, is_code in markdown_lines(body):
         ref = None
-        if not fence and not marker and not line.startswith(("    ", "\t")):
+        if not is_code:
             stripped = line.strip()
             ref = REFERENCE.fullmatch(stripped) or LEGACY_REFERENCE.fullmatch(stripped)
         yield line, ref
@@ -82,7 +91,7 @@ def parts(body):
             if paragraph:
                 yield "text", "".join(paragraph)
                 paragraph.clear()
-            yield "example", ref["key"]
+            yield ref.groupdict().get("kind", "example"), ref["key"]
         else:
             paragraph.append(line)
     if paragraph:
@@ -95,10 +104,12 @@ def writer_lock(root):
     with (root / ".cloud-write.lock").open("a+b") as handle:
         if os.name == "nt":
             import msvcrt
+
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
+
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
 
@@ -111,13 +122,23 @@ class Workspace:
 
     def scan(self):
         docs = {}
-        for path in sorted(self.root.rglob("*.md")):
-            resolved = path.resolve()
-            if not resolved.is_relative_to(self.root) or not path.is_file():
-                continue
-            doc = Document.read(path)
-            if doc:
-                docs.setdefault(doc.key, []).append(doc)
+        for directory, subdirs, files in os.walk(self.root):
+            folder = Path(directory)
+            # Snapshot trees may contain the complete old library. Leave them out of live reads.
+            subdirs[:] = sorted(
+                name
+                for name in subdirs
+                if not name.startswith(".") and (folder / name).resolve() == folder / name
+            )
+            for name in sorted(files):
+                if name.startswith(".") or not name.lower().endswith(".md"):
+                    continue
+                path = folder / name
+                if not path.resolve().is_relative_to(self.root) or not path.is_file():
+                    continue
+                doc = Document.read(path)
+                if doc:
+                    docs.setdefault(doc.key, []).append(doc)
         return docs
 
     @staticmethod
@@ -132,18 +153,24 @@ class Workspace:
             raise WorkspaceError(f"引用「{key}」的内容类型不匹配。")
         return doc
 
-    def linked_body(self, note, docs):
+    def linked_body(self, note, docs, source_paths=None):
         """Prepare interoperable links without changing any files."""
         lines = []
         for line, ref in reference_lines(note.body):
             if ref:
-                try:
-                    example = self.resolve(docs, ref["key"], "example")
-                except WorkspaceError:
-                    # Missing or ambiguous IDs must never be rebound by filename.
-                    lines.append(line)
-                    continue
-                relative = Path(os.path.relpath(example.path, note.path.parent)).as_posix()
+                if ref.groupdict().get("kind") == "source":
+                    path = (source_paths or {}).get(ref["key"])
+                    if path is None:
+                        lines.append(line)
+                        continue
+                else:
+                    try:
+                        example = self.resolve(docs, ref["key"], "example")
+                    except WorkspaceError:
+                        lines.append(line)
+                        continue
+                    path = example.path
+                relative = Path(os.path.relpath(path, note.path.parent)).as_posix()
                 dest = quote(relative, safe="/")
                 if ref.re is LEGACY_REFERENCE:
                     link = f'[查看共享算例]({dest} "cloud:example {example.key}")'

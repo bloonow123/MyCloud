@@ -1,2 +1,4 @@
 __pycache__/
+.cloud/
+.cloud-demo/
 .cloud-write.lock
