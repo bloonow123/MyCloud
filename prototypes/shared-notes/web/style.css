@@ -7,9 +7,17 @@
   --page: #edede7;
   --green: #19634e;
   --graph: #101820;
-  --mono: "IBM Plex Mono", Consolas, monospace;
-  --serif: "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "SimSun", Georgia, serif;
-  --sans: "DM Sans", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  /* 仅本地字体：拉丁字母先用系统 UI 字体，中文回退到各平台自带黑体。 */
+  --mono: "Cascadia Mono", Consolas, "SFMono-Regular", Menlo, "Sarasa Mono SC", monospace;
+  --sans:
+    "Segoe UI", -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei",
+    "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", sans-serif;
+  --serif: var(--sans);
+  /* 阅读：接近 Typora 默认主题的字号、行高与行长。 */
+  --read-size: 16px;
+  --read-lead: 1.78;
+  --read-ink: #2b3236;
+  --read-measure: 42em;
   font: 15px/1.6 var(--sans);
   color: var(--ink);
   background: var(--page);
@@ -260,29 +268,35 @@ main {
   flex-direction: column;
 }
 .atlas > header {
-  padding: clamp(15px, 1.7vw, 28px) clamp(16px, 2vw, 34px) 11px;
+  padding: 12px clamp(14px, 1.6vw, 26px);
   display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 12px;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px clamp(14px, 2vw, 30px);
   background: #161f27;
+  border-bottom: 1px solid #24313b;
+}
+.atlas-title {
+  display: grid;
+  line-height: 1.25;
 }
 .atlas-title small {
   color: #a2b2ba;
-  font-size: 0.73rem;
-  letter-spacing: 0.07em;
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
 }
 .atlas-title h1 {
-  margin-top: 3px;
+  margin-top: 1px;
+  font-size: 1.2rem;
   font-weight: 650;
-  letter-spacing: 0.015em;
+  letter-spacing: 0.04em;
 }
 .atlas-tools {
-  grid-column: 1/-1;
-  grid-row: 2;
   display: flex;
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
+  min-width: 0;
   color: #cad5d8;
   font-size: 12px;
 }
@@ -305,12 +319,14 @@ main {
   outline-offset: -2px;
 }
 .atlas #newNode {
-  grid-column: 2;
+  grid-column: 3;
   grid-row: 1;
   align-self: center;
   border-style: dashed;
+  border-color: #6b7c87;
   font-size: 0.84rem;
   background: transparent;
+  white-space: nowrap;
 }
 .atlas-tools select {
   max-width: 40%;
@@ -341,7 +357,7 @@ main {
 }
 .mapbox {
   position: relative;
-  height: clamp(390px, calc(100dvh - 305px), 800px);
+  height: clamp(390px, calc(100dvh - 250px), 820px);
   min-height: 310px;
   background-color: #0f161d;
   background-image:
@@ -407,6 +423,11 @@ main {
 #sky .count {
   fill: #acbcc2;
   font-weight: 400;
+}
+#sky .zone {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
 }
 .atlas > footer {
   display: flex;
@@ -541,10 +562,10 @@ main {
   gap: 8px;
 }
 .title {
-  font-family: var(--serif);
-  font-weight: 700;
-  font-size: clamp(1.5rem, 2.1vw, 2.15rem);
-  line-height: 1.35;
+  font-weight: 650;
+  font-size: clamp(1.35rem, 1.75vw, 1.8rem);
+  line-height: 1.38;
+  letter-spacing: 0.01em;
 }
 .crumb,
 .source-of {
@@ -653,56 +674,109 @@ button.ai,
   white-space: pre-wrap;
   word-break: break-word;
 }
+/* ── 正文：Typora 式阅读版面 ── */
 .md {
-  font-family: var(--serif);
-  font-size: 1.05rem;
-  line-height: 1.85;
-  color: #26312e;
+  max-width: var(--read-measure);
+  font-size: var(--read-size);
+  line-height: var(--read-lead);
+  color: var(--read-ink);
+  font-feature-settings: "kern";
 }
 .md .prose + .prose {
-  margin-top: 0.5em;
+  margin-top: 0.8em;
+}
+.md .md-li + .md-li {
+  margin-top: 0.3em;
 }
 .md .md-h1,
 .md .md-h2,
 .md .md-h3,
 .md .md-h4 {
-  font-weight: bold;
-  line-height: 1.5;
-  margin: 0.7em 0 0.22em;
+  color: #1d2427;
+  font-weight: 650;
+  line-height: 1.45;
+  margin: 1.35em 0 0.5em;
+}
+.md > .md-h1:first-child,
+.md > .md-h2:first-child,
+.md > .md-h3:first-child {
+  margin-top: 0.2em;
 }
 .md-h1 {
-  font-size: 1.3em;
+  font-size: 1.5em;
+  padding-bottom: 0.25em;
+  border-bottom: 1px solid #e3e4df;
 }
 .md-h2 {
-  font-size: 1.18em;
+  font-size: 1.28em;
+  padding-bottom: 0.2em;
+  border-bottom: 1px solid #ecece7;
 }
-.md-h3,
+.md-h3 {
+  font-size: 1.1em;
+}
 .md-h4 {
-  font-size: 1.07em;
+  font-size: 1em;
 }
-.md :is(.md-h1, .md-h2, .md-h3, .md-h4) .md-mark {
+.md :is(.md-h1, .md-h2, .md-h3, .md-h4) .md-mark,
+.md .md-inline-mark {
   display: none;
 }
 .md-mark {
-  color: #617e70;
+  color: #7d8a84;
+}
+.md .md-li {
+  position: relative;
+  padding-left: 1.6em;
+}
+.md .md-li > .md-mark:first-child {
+  position: absolute;
+  left: 0;
+  width: 1.35em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.md strong {
+  font-weight: 650;
+  color: #1d2427;
+}
+/* 无序列表：原始的 “- ” 仍在文本里，只把它画成圆点。 */
+.md .md-mark.bullet {
+  font-size: 0;
+}
+.md .md-mark.bullet::before {
+  content: "•";
+  font-size: var(--read-size);
+  color: #7d8a84;
+}
+.md code {
+  font: 0.88em var(--mono);
+  padding: 0.1em 0.35em;
+  background: #f1f2ef;
+  border: 1px solid #e3e5e0;
+  border-radius: 3px;
 }
 .md-code,
 .md-table {
-  font: 0.85rem/1.7 var(--mono);
+  font: 0.86rem/1.65 var(--mono);
   white-space: pre-wrap;
-  padding: 0.55rem 0.7rem;
-  background: #eff2ef;
+  padding: 0.7rem 0.9rem;
+  background: #f6f7f4;
+  border: 1px solid #e4e6e1;
   border-radius: 5px;
+  overflow-x: auto;
 }
 .md-quote,
 .quote {
-  border-left: 3px solid #91ae9d;
-  padding: 4px 12px;
-  color: #42574b;
+  border-left: 4px solid #d5dbd6;
+  padding: 2px 0 2px 14px;
+  color: #5b6762;
 }
 .md hr {
   border: 0;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid #e3e4df;
+  margin: 1.2em 0;
 }
 .embedded {
   border-left: 3px solid #63a78a;
@@ -756,25 +830,53 @@ mark {
   font-size: 0.82rem;
 }
 .desk {
-  padding: clamp(18px, 3vw, 46px);
+  padding: clamp(18px, 2.6vw, 40px) clamp(16px, 3vw, 48px) clamp(24px, 3vw, 48px);
   background: var(--paper);
-  max-width: 1420px;
+  max-width: 1320px;
   margin: auto;
   min-height: 75vh;
-  border: 1px solid var(--line);
-  border-radius: 12px;
+  border: 1px solid #cbd3ce;
+  border-radius: 13px;
+  box-shadow: 0 9px 28px #18282c0d;
 }
+/* 工作页与云图同一套层级：小号页题 + 细分隔，二级标题一律 1.1rem。 */
 .desk-page {
-  gap: 18px;
+  gap: 16px;
 }
 .desk-page > h1 {
-  padding-bottom: 12px;
+  font-size: 1.35rem;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  padding-bottom: 10px;
   border-bottom: 1px solid var(--line);
+}
+.desk-page > .row > h2,
+.study-log > h2 {
+  font-size: 1.1rem;
+  font-weight: 650;
+}
+.desk-page > .row:has(> h2) {
+  margin-top: 6px;
+}
+.desk-page .detail > h2 {
+  font-size: 1.25rem;
+  font-weight: 650;
+  line-height: 1.45;
+}
+.desk-page .row > .field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.desk-page .row > .field > span {
+  font-weight: 500;
+  color: var(--muted);
+  font-size: 0.84rem;
 }
 .study-grid,
 .split {
   display: grid;
-  grid-template-columns: minmax(195px, 0.55fr) minmax(0, 1.45fr);
+  grid-template-columns: minmax(220px, 0.5fr) minmax(0, 1.5fr);
   gap: clamp(14px, 2.5vw, 38px);
   align-items: start;
 }
@@ -788,12 +890,17 @@ mark {
 }
 .ask-panel {
   padding: 14px;
-  background: #f0f2ed;
+  background: #f3f4f0;
   border: 1px solid var(--line);
-  border-radius: 7px;
+  border-radius: 8px;
 }
 .study-log .reply {
   border-top: 2px solid #9683ae;
+  padding: 16px clamp(14px, 2vw, 26px) 20px;
+}
+.study-log .reply > h3 {
+  font-size: 1.1rem;
+  line-height: 1.5;
 }
 .study-grid.entry-only {
   grid-template-columns: minmax(0, 44rem);
@@ -819,10 +926,17 @@ mark {
   align-content: start;
   text-align: left;
   overflow-wrap: anywhere;
+  border-left: 3px solid transparent;
+  line-height: 1.55;
 }
 .rail .selected {
-  border-color: #71988a;
-  background: #edf3ed;
+  border-color: #b9c8bf;
+  border-left-color: var(--ink);
+  background: #eef2ee;
+}
+.rail .selected .rail-title {
+  color: #141c20;
+  font-weight: 600;
 }
 .field {
   display: grid;
@@ -884,6 +998,34 @@ dialog footer {
   display: grid;
   gap: 11px;
   margin-top: 13px;
+}
+@media (min-width: 781px) {
+  /* 长文滚动时，文件路径与标题停在阅读栏顶部。 */
+  #reader .paper-head {
+    position: sticky;
+    top: calc(-1 * clamp(19px, 2.2vw, 38px));
+    z-index: 1;
+    margin: 0 -4px;
+    padding: 8px 4px 6px;
+    background: var(--paper);
+    box-shadow: 0 1px 0 #e7e8e3;
+  }
+  .ask-panel {
+    position: sticky;
+    top: 12px;
+  }
+}
+@media (max-width: 1180px) {
+  .atlas > header {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .atlas #newNode {
+    grid-column: 2;
+  }
+  .atlas-tools {
+    grid-column: 1/-1;
+    grid-row: 2;
+  }
 }
 @media (max-width: 950px) {
   .spread {
@@ -957,8 +1099,22 @@ dialog footer {
     border-radius: 8px;
   }
   .atlas > header {
-    padding: 13px 13px 9px;
-    gap: 8px;
+    padding: 10px 12px 9px;
+    gap: 7px 8px;
+  }
+  .atlas-title h1 {
+    font-size: 1.08rem;
+  }
+  .md {
+    --read-size: 15.5px;
+    --read-lead: 1.75;
+  }
+  .desk-page > h1 {
+    font-size: 1.2rem;
+  }
+  .desk-page .row > .field {
+    display: grid;
+    gap: 3px;
   }
   .atlas-tools {
     gap: 5px 9px;
@@ -996,8 +1152,20 @@ dialog footer {
     height: clamp(320px, 46dvh, 440px);
   }
 }
+button,
+.search,
+.rail button {
+  transition:
+    background-color 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+}
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *,
+  *::before,
+  *::after {
     scroll-behavior: auto !important;
+    transition: none !important;
+    animation: none !important;
   }
 }

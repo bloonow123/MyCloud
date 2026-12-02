@@ -503,43 +503,68 @@ function positions(text, needle, occurrence) {
   }
   return found;
 }
-function commented(text, offset, comments, highlight, cls = "prose") {
+function commented(text, offset, comments, highlight, cls = "prose", inline = false) {
   const para = h("div", { className: cls });
-  const relevant = comments.filter((c) => c.end > offset && c.end <= offset + text.length);
-  const boundaries = new Set([0, text.length, ...relevant.map((c) => c.end - offset)]);
-  const start = highlight ? highlight[0] - offset : -1,
-    end = highlight ? highlight[1] - offset : -1;
-  if (start >= 0 && end <= text.length) {
-    boundaries.add(start);
-    boundaries.add(end);
+  para.append(inline ? inlineMarks(text) : document.createTextNode(text));
+  const ends = new Map();
+  for (const c of comments) {
+    const end = c.end - offset;
+    if (end <= 0 || end > text.length) continue;
+    if (!ends.has(end)) ends.set(end, []);
+    ends.get(end).push(c.f);
   }
-  let last = 0;
-  for (const cursor of [...boundaries].sort((a, b) => a - b)) {
-    const piece = text.slice(last, cursor);
-    if (piece)
-      para.append(
-        highlight && last >= start && cursor <= end ? h("mark", {}, piece) : document.createTextNode(piece),
-      );
-    for (const c of relevant.filter((item) => item.end - offset === cursor)) {
-      const detail = h(
-        "span",
-        { hidden: true, className: "comment-detail" },
-        " " + c.f.summary + " ",
-        btn("查看依据", () => choose("finding", c.f.id), "linkbtn"),
-      );
-      const button = btn(
-        "◦ " + (c.f.kind === "error" ? "待核" : "提示"),
-        () => {
-          detail.hidden = !detail.hidden;
-          button.setAttribute("aria-expanded", String(!detail.hidden));
-        },
-        "comment" + (c.f.kind === "error" ? " error" : ""),
-      );
-      button.setAttribute("aria-label", "展开巡查评论：" + c.f.summary);
-      button.setAttribute("aria-expanded", "false");
-      para.append(button, detail);
+  const start = highlight ? Math.max(0, highlight[0] - offset) : 0;
+  const end = highlight ? Math.min(text.length, highlight[1] - offset) : 0;
+  if (!ends.size && end <= start) return para;
+  const bounds = new Set(ends.keys());
+  if (start < end) {
+    bounds.add(start);
+    bounds.add(end);
+  }
+  const cuts = [...bounds].filter((n) => n > 0).sort((a, b) => a - b);
+  const walker = document.createTreeWalker(para, NodeFilter.SHOW_TEXT),
+    nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  let pos = 0,
+    next = 0;
+  for (const node of nodes) {
+    const limit = pos + node.length;
+    const hidden = node.parentElement.closest(".md-inline-mark");
+    const fragment = document.createDocumentFragment();
+    let last = pos;
+    function appendUntil(cursor) {
+      if (cursor <= last) return;
+      const piece = node.data.slice(last - pos, cursor - pos);
+      if (hidden) fragment.append(h("span", { className: "md-inline-mark" }, piece));
+      else fragment.append(start <= last && cursor <= end ? h("mark", {}, piece) : piece);
+      last = cursor;
     }
-    last = cursor;
+    while (next < cuts.length && cuts[next] <= limit) {
+      const cursor = cuts[next++];
+      appendUntil(cursor);
+      for (const f of ends.get(cursor) || []) {
+        const detail = h(
+          "span",
+          { hidden: true, className: "comment-detail" },
+          " " + f.summary + " ",
+          btn("查看依据", () => choose("finding", f.id), "linkbtn"),
+        );
+        const button = btn(
+          "◦ " + (f.kind === "error" ? "待核" : "提示"),
+          () => {
+            detail.hidden = !detail.hidden;
+            button.setAttribute("aria-expanded", String(!detail.hidden));
+          },
+          "comment" + (f.kind === "error" ? " error" : ""),
+        );
+        button.setAttribute("aria-label", "展开巡查评论：" + f.summary);
+        button.setAttribute("aria-expanded", "false");
+        fragment.append(button, detail);
+      }
+    }
+    appendUntil(limit);
+    (hidden || node).replaceWith(fragment);
+    pos = limit;
   }
   return para;
 }
@@ -576,6 +601,82 @@ function mdBlocks(text) {
   }
   return blocks;
 }
+/* 先从整段原文识别标记，保留定界符的源码位置，再叠加评论和检索。 */
+function inlineMarks(text) {
+  const tokens = [],
+    openBold = [],
+    ticks = new Map();
+  for (const m of Array.from(text.matchAll(/\x60+/g)).reverse()) {
+    const width = m[0].length;
+    if (!ticks.has(width)) ticks.set(width, []);
+    ticks.get(width).push(m.index);
+  }
+  const scan = /\\[\\*\x60]|\x60+|\*+/g;
+  let m;
+  while ((m = scan.exec(text))) {
+    const [run] = m,
+      start = m.index,
+      end = scan.lastIndex;
+    if (run[0] === "\\") {
+      tokens.push({ start, end: start + 1, kind: "escape" });
+    } else if (run.charCodeAt(0) === 96) {
+      const ends = ticks.get(run.length);
+      while (ends?.length && ends.at(-1) <= start) ends.pop();
+      if (!ends?.length) continue;
+      const close = ends.pop();
+      tokens.push({ start, content: end, close, end: close + run.length, kind: "code" });
+      scan.lastIndex = close + run.length;
+    } else if (run === "**") {
+      const before = text[start - 1] ?? " ",
+        after = text[end] ?? " ";
+      const punctuation = /[\p{P}\p{S}]/u;
+      const canOpen =
+        !/\s/.test(after) && (!punctuation.test(after) || /\s/.test(before) || punctuation.test(before));
+      const canClose =
+        !/\s/.test(before) && (!punctuation.test(before) || /\s/.test(after) || punctuation.test(after));
+      if (canClose && openBold.length) {
+        openBold.pop().kind = "open";
+        tokens.push({ start, end, kind: "close" });
+      } else if (canOpen) {
+        const opener = { start, end, kind: "literal" };
+        tokens.push(opener);
+        openBold.push(opener);
+      }
+    }
+  }
+  const fragment = document.createDocumentFragment(),
+    parents = [fragment];
+  const marker = (part) => h("span", { className: "md-inline-mark" }, part);
+  let last = 0;
+  for (const token of tokens) {
+    if (token.kind === "literal") continue;
+    let parent = parents.at(-1);
+    if (last < token.start) parent.append(text.slice(last, token.start));
+    if (token.kind === "code") {
+      const raw = text.slice(token.content, token.close);
+      const pad = raw.startsWith(" ") && raw.endsWith(" ") && /[^ ]/.test(raw) ? 1 : 0;
+      parent.append(
+        marker(text.slice(token.start, token.content + pad)),
+        h("code", {}, text.slice(token.content + pad, token.close - pad)),
+        marker(text.slice(token.close - pad, token.end)),
+      );
+    } else {
+      if (token.kind === "close") {
+        parents.pop();
+        parent = parents.at(-1);
+      }
+      parent.append(marker(text.slice(token.start, token.end)));
+      if (token.kind === "open") {
+        const strong = h("strong", {});
+        parent.append(strong);
+        parents.push(strong);
+      }
+    }
+    last = token.end;
+  }
+  if (last < text.length) parents.at(-1).append(text.slice(last));
+  return fragment;
+}
 function mdView(text, offset = 0, comments = [], highlight = null) {
   const wrap = h("div", { className: "md" });
   for (const b of mdBlocks(text)) {
@@ -594,10 +695,18 @@ function mdView(text, offset = 0, comments = [], highlight = null) {
       comments,
       highlight,
       "prose md-" + b.kind,
+      b.kind !== "code" && b.kind !== "table",
     );
     if (lead)
       block.prepend(
-        h("span", { className: "md-mark", "aria-hidden": b.kind[0] === "h" ? "true" : null }, lead[0]),
+        h(
+          "span",
+          {
+            className: "md-mark" + (b.kind === "li" && /^[-*+]$/.test(lead[1]) ? " bullet" : ""),
+            "aria-hidden": b.kind[0] === "h" ? "true" : null,
+          },
+          lead[0],
+        ),
       );
     wrap.append(block, "\n");
   }

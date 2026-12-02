@@ -481,6 +481,49 @@ class CloudMap {
       }
     }
 
+    // 次分类与主分类可能具有完全相同的成员。先错开标签和点击区，再绘制各自的连线。
+    if (detail < 1) {
+      const occupied = [];
+      const directions = [
+        [0, -1],
+        [0, 1],
+        [-1, 0],
+        [1, 0],
+        [-1, -1],
+        [1, -1],
+        [-1, 1],
+        [1, 1],
+      ];
+      const secondary = domains.filter((t) => !L.centers.has(t));
+      for (const t of [...L.centers.keys(), ...secondary]) {
+        const primary = L.centers.has(t);
+        const radius = primary ? Math.max(14, L.radius.get(t) * shrink * k + 8) : 18;
+        const width = textWidth(leaf(t) + " · " + members.get(t).length, primary ? 13 : 12);
+        const rx = Math.max(radius, width / 2) + 3;
+        const ry = radius + 3;
+        const [cx, cy] = domainScreen.get(t);
+        let x = cx,
+          y = cy;
+        if (!primary) {
+          find: for (let ring = 0; ring <= 6; ring++) {
+            for (const [dx, dy] of directions) {
+              const px = cx + 44 * ring * dx,
+                py = cy + 44 * ring * dy;
+              if (px - V.dx < rx || px - V.dx > w - rx || py - V.dy < ry || py - V.dy > h - ry) continue;
+              if (occupied.some((b) => Math.abs(px - b.x) < rx + b.rx && Math.abs(py - b.y) < ry + b.ry))
+                continue;
+              x = px;
+              y = py;
+              break find;
+            }
+          }
+          const fade = clamp((1 - detail) * 2, 0, 1);
+          domainScreen.set(t, [cx + (x - cx) * fade, cy + (y - cy) * fade]);
+        }
+        occupied.push({ x, y, rx, ry });
+      }
+    }
+
     const root = svg("g"),
       defs = svg("defs"),
       layer = svg("g"),
@@ -507,6 +550,31 @@ class CloudMap {
     const line = (p, q, attrs, parent = layer) =>
       parent.append(svg("line", { x1: p[0], y1: p[1], x2: q[0], y2: q[1], ...attrs }));
     const domainHit = (t) => !filtered || members.get(t).some((n) => hit.has(n.id));
+
+    /* ── 0 学科色域：每个主分类底下一团极淡的同色光晕，放大后仍能分辨学科 ── */
+    for (const t of L.centers.keys()) {
+      const [x, y] = domainScreen.get(t),
+        R = L.radius.get(t) * shrink * k + 14 + 10 * detail;
+      if (x + R < 0 || y + R < 0 || x - R > w || y - R > h) continue;
+      const id = "zg" + gid++,
+        glow = svg("radialGradient", { id });
+      glow.append(
+        svg("stop", { offset: "0", "stop-color": color(t), "stop-opacity": 0.14 }),
+        svg("stop", { offset: "0.65", "stop-color": color(t), "stop-opacity": 0.06 }),
+        svg("stop", { offset: "1", "stop-color": color(t), "stop-opacity": 0 }),
+      );
+      defs.append(glow);
+      layer.append(
+        svg("circle", {
+          cx: x,
+          cy: y,
+          r: R,
+          fill: "url(#" + id + ")",
+          opacity: domainHit(t) ? 1 : 0.3,
+          "pointer-events": "none",
+        }),
+      );
+    }
 
     /* ── 1 跨域总览：领域之间的聚合连线 ── */
     if (detail < 1) {
@@ -783,6 +851,37 @@ class CloudMap {
           if (!pr) shown++;
           break;
         }
+      }
+    }
+
+    /* ── 6b 学科名（细节层级）：总览标签淡出后，在每团上沿给出学科名；优先级最低，让位于知识点标签 ── */
+    if (detail > 0.5) {
+      const fade = Math.min(1, (detail - 0.5) * 2.5);
+      for (const t of L.centers.keys()) {
+        const [x, y] = domainScreen.get(t),
+          text = leaf(t),
+          tw = textWidth(text, 11) * 1.14 + 6,
+          th = 14,
+          cy = y - L.radius.get(t) * shrink * k - 13,
+          b = [x - tw / 2, x + tw / 2, cy - th / 2, cy + th / 2];
+        if (b[0] < 2 || b[1] > w - 2 || b[2] < 2 || b[3] > h - 2 || !free(b)) continue;
+        if (obstacles.some((o) => o[0] < b[1] && o[1] > b[0] && o[2] < b[3] && o[3] > b[2])) continue;
+        occupied.push(b);
+        labels.append(
+          svg(
+            "text",
+            {
+              class: "zone",
+              x,
+              y: cy,
+              dy: "0.36em",
+              "text-anchor": "middle",
+              style: "fill:" + color(t, 10),
+              opacity: fade * (domainHit(t) ? 0.9 : 0.3),
+            },
+            text,
+          ),
+        );
       }
     }
 
