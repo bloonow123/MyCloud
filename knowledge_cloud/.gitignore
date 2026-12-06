@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.cloud/
+.cloud-demo/
+.cloud-trial/
+.cloud-write.lock
