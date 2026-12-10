@@ -29,7 +29,7 @@ PROTECTED = ("数学示例", *(p.split("/")[0] for p in TRIAL_NOTES),
 
 def _prepare(destination: Path, repo: Path, mode: str, build: Callable[[Path, Path], None]) -> tuple[Path, Path]:
     dest = safe_resolve(destination, ".").resolve()
-    for root in {repo.resolve(), PACKAGE.parent}:
+    for root in {repo.resolve(), PACKAGE.parent, PACKAGE.parent.parent}:
         require(all(not dest.is_relative_to(root / p) for p in PROTECTED), "隔离目录不能位于笔记或只读样例中")
     work, old = dest / "工作区", dest / "旧稿"
     if not dest.exists():
@@ -79,7 +79,7 @@ def _copy_trial(repo: Path, work: Path, old: Path) -> None:
 
 
 def prepare_trial(repo_root: Path | None = None, destination: Path | None = None) -> tuple[Path, Path]:
-    repo = Path(repo_root or PACKAGE.parent).absolute()
+    repo = Path(repo_root or PACKAGE.parent.parent).absolute()
 
     def build(work, old):
         _copy_trial(repo, work, old)
@@ -93,7 +93,7 @@ def prepare_trial(repo_root: Path | None = None, destination: Path | None = None
         migration.snapshot()
         service.db.set_setting("mode", "trial")
 
-    return _prepare(destination or repo / "knowledge_cloud/.cloud-trial", repo, "trial", build)
+    return _prepare(destination or repo / "MyCloud/knowledge_cloud/.cloud-trial", repo, "trial", build)
 
 
 def _seed_reading(service, seed):

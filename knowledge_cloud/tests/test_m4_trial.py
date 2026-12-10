@@ -26,7 +26,8 @@ from knowledge_cloud.server import build_server
 from knowledge_cloud.service import KnowledgeService
 
 
-REPO = Path(__file__).resolve().parents[2]
+CLOUD = Path(__file__).resolve().parents[2]
+REPO = CLOUD.parent
 # Independent inventory and counts of H1, H2, embedded images, display formulas and fenced blocks.
 PROFILE = {
     "计算示例/数值方法样例.md": (4, 2, 6, 13, 2),
@@ -34,7 +35,7 @@ PROFILE = {
     "编程示例/并行示例/并行架构样例.md": (14, 29, 48, 0, 0),
     "算法示例/归约算法样例.md": (6, 5, 7, 35, 17),
 }
-SAMPLES = REPO / "prototypes/shared-notes"
+SAMPLES = CLOUD / "prototypes/shared-notes"
 
 
 def inventory():
@@ -336,13 +337,14 @@ class TrialTests(unittest.TestCase):
     def test_cli_modes_from_temporary_checkout(self):
         with TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            package = repo / "knowledge_cloud"
-            package.mkdir()
-            for module in (REPO / "knowledge_cloud").glob("*.py"):
+            cloud = repo / "MyCloud"
+            package = cloud / "knowledge_cloud"
+            package.mkdir(parents=True)
+            for module in (CLOUD / "knowledge_cloud").glob("*.py"):
                 shutil.copyfile(module, package / module.name)
             (package / "web").mkdir()
-            shutil.copyfile(REPO / "knowledge_cloud/web/index.html", package / "web/index.html")
-            samples = repo / "prototypes/shared-notes"
+            shutil.copyfile(CLOUD / "knowledge_cloud/web/index.html", package / "web/index.html")
+            samples = cloud / "prototypes/shared-notes"
             for name in ("examples", "旧稿样例"):
                 shutil.copytree(SAMPLES / name, samples / name, ignore=shutil.ignore_patterns(".cloud*"))
             for name in ("demo-topics.json", "demo-reading.json"):
@@ -351,7 +353,7 @@ class TrialTests(unittest.TestCase):
             for mode, count in (("demo", 58), ("trial", 5)):
                 with self.subTest(mode=mode), subprocess.Popen(
                     [sys.executable, "-B", "-m", "knowledge_cloud", "--" + mode, "--no-browser"],
-                    cwd=repo, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                    cwd=cloud, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                 ) as child:
                     lines = Queue()
