@@ -208,7 +208,7 @@ async function refresh(background = false) {
     if (!topics.includes(app.topic)) app.topic = "";
     $("#topic").value = app.topic;
   }
-  $("#workspaceMode").textContent = { demo: "体验库", trial: "隔离试迁" }[state.settings.mode] || "ExampleNotes";
+  $("#workspaceMode").textContent = { demo: "体验库", trial: "隔离试迁" }[state.settings.mode] || "MyCloud";
   $("#count").textContent = state.nodes.length + " 点 · " + state.edges.length + " 线";
   syncMap();
   if (app.query || app.topic) scheduleSearch();

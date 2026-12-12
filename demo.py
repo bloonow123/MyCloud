@@ -23,14 +23,12 @@ TRIAL_NOTES = (
     "编程示例/并行示例/并行架构样例.md",
     "算法示例/归约算法样例.md",
 )
-NOTE_DIRS = ("数学示例", *(p.split("/")[0] for p in TRIAL_NOTES))
 
 
 def _prepare(destination: Path, project: Path, mode: str, build: Callable[[Path, Path], None]) -> tuple[Path, Path]:
     dest = safe_resolve(destination, ".").resolve()
     for root in {project.resolve(), PACKAGE}:
-        protected = [root.parent / name for name in NOTE_DIRS]
-        protected.extend((root / "samples", root / "web/vendor"))
+        protected = (root / "ExampleNotes", root / "samples", root / "web/vendor")
         require(not any(dest.is_relative_to(path) for path in protected), "隔离目录不能位于笔记或只读样例中")
     work, old = dest / "工作区", dest / "旧稿"
     if not dest.exists():
@@ -52,9 +50,9 @@ def _prepare(destination: Path, project: Path, mode: str, build: Callable[[Path,
     return work, old
 
 
-def _copy_trial(repo: Path, work: Path, old: Path) -> None:
+def _copy_trial(notes: Path, work: Path, old: Path) -> None:
     def copy(rel):
-        src = safe_resolve(repo, rel)
+        src = safe_resolve(notes, rel)
         require(src.is_file(), f"缺少试迁文件 {rel}")
         expected = digest_file(src)
         for root in (old, work):
@@ -68,11 +66,11 @@ def _copy_trial(repo: Path, work: Path, old: Path) -> None:
 
     for note in TRIAL_NOTES:
         copy(note)
-        folder = safe_resolve(repo, Path(note).with_suffix(".assets").as_posix())
+        folder = safe_resolve(notes, Path(note).with_suffix(".assets").as_posix())
         for base, dirs, files in os.walk(folder, onerror=fail):
-            rel = Path(base).relative_to(repo)
+            rel = Path(base).relative_to(notes)
             for name in dirs:
-                safe_resolve(repo, (rel / name).as_posix())
+                safe_resolve(notes, (rel / name).as_posix())
             for root in (old, work):
                 (root / rel).mkdir(parents=True, exist_ok=True)
             for name in files:
@@ -80,10 +78,10 @@ def _copy_trial(repo: Path, work: Path, old: Path) -> None:
 
 
 def prepare_trial(repo_root: Path | None = None, destination: Path | None = None) -> tuple[Path, Path]:
-    project = PACKAGE if repo_root is None else Path(repo_root).absolute() / "MyCloud"
+    project = Path(repo_root or PACKAGE).absolute()
 
     def build(work, old):
-        _copy_trial(project.parent, work, old)
+        _copy_trial(project / "ExampleNotes", work, old)
         service = KnowledgeService(work)
         migration = MigrationService(service, old)
         require(not service.db.sync_workspace()["faults"], "试迁笔记索引失败")

@@ -27,7 +27,7 @@ from MyCloud.service import KnowledgeService
 
 
 CLOUD = Path(__file__).resolve().parents[1]
-REPO = CLOUD.parent
+NOTES = CLOUD / "ExampleNotes"
 # Independent inventory and counts of H1, H2, embedded images, display formulas and fenced blocks.
 PROFILE = {
     "计算示例/数值方法样例.md": (4, 2, 6, 13, 2),
@@ -41,12 +41,12 @@ SAMPLES = CLOUD / "samples"
 def inventory():
     result = {}
     for rel in PROFILE:
-        note = REPO / rel
+        note = NOTES / rel
         for path in [note, *note.with_suffix(".assets").rglob("*")]:
             if path.is_file():
                 with path.open("rb") as f:
                     digest = hashlib.file_digest(f, "sha256").hexdigest()
-                result[path.relative_to(REPO).as_posix()] = digest, path.stat().st_mtime_ns
+                result[path.relative_to(NOTES).as_posix()] = digest, path.stat().st_mtime_ns
     return result
 
 
@@ -139,7 +139,7 @@ class TrialTests(unittest.TestCase):
                           if p.is_file() and ".cloud" not in p.relative_to(root).parts}
                 self.assertEqual(actual, files.keys())
             for rel, (expected, _) in files.items():
-                paths = [root / rel for root in (REPO, self.old, self.work, archive)]
+                paths = [root / rel for root in (NOTES, self.old, self.work, archive)]
                 self.assertEqual(len({(p.stat().st_dev, p.stat().st_ino) for p in paths}), len(paths))
                 for p in paths[1:]:
                     self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), expected, p)
@@ -241,7 +241,7 @@ class TrialTests(unittest.TestCase):
                     self.assertRegex(info["url"], r"^/api/asset\?sig=[\w-]+\.[\w-]+$")
                     status, body = request(server.address, info["url"])
                     self.assertEqual(status, 200, src)
-                    self.assertEqual(body, (REPO / rel).parent.joinpath(unquote(src)).read_bytes())
+                    self.assertEqual(body, (NOTES / rel).parent.joinpath(unquote(src)).read_bytes())
                     downloaded += 1
         self.assertEqual(downloaded, 72)
 
@@ -336,19 +336,18 @@ class TrialTests(unittest.TestCase):
 
     def test_cli_modes_from_temporary_checkout(self):
         with TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            cloud = repo / "MyCloud"
+            cloud = Path(tmp) / "MyCloud"
             cloud.mkdir()
             for module in CLOUD.glob("*.py"):
                 shutil.copyfile(module, cloud / module.name)
             (cloud / "web").mkdir()
             shutil.copyfile(CLOUD / "web/index.html", cloud / "web/index.html")
             shutil.copytree(SAMPLES, cloud / "samples")
-            shutil.copytree(self.old, repo, dirs_exist_ok=True)
+            shutil.copytree(self.old, cloud / "ExampleNotes")
             for mode, count in (("demo", 58), ("trial", 5)):
                 with self.subTest(mode=mode), subprocess.Popen(
                     [sys.executable, "-B", "-m", "MyCloud", "--" + mode, "--no-browser"],
-                    cwd=repo, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                    cwd=cloud.parent, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                 ) as child:
                     lines = Queue()
@@ -380,14 +379,14 @@ class TrialTests(unittest.TestCase):
 class ReviewAndDemoTests(unittest.TestCase):
     def test_isolated_libraries_cannot_overwrite_inputs(self):
         with TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            project = repo / "MyCloud"
-            for folder in (project / "samples", project / "web/vendor", repo / "工具示例"):
+            project = Path(tmp) / "MyCloud"
+            for folder in (project / "samples", project / "web/vendor", project / "ExampleNotes",
+                           project / "ExampleNotes/新学科"):
                 dest = folder / "copy"
                 with self.subTest(folder=folder), self.assertRaisesRegex(CloudError, "隔离目录"):
                     prepare_demo(package_dir=project, destination=dest)
                 with self.subTest(folder=folder), self.assertRaisesRegex(CloudError, "隔离目录"):
-                    prepare_trial(repo_root=repo, destination=dest)
+                    prepare_trial(repo_root=project, destination=dest)
                 self.assertFalse(folder.exists())
 
     def test_reopen_cached_spaced_image_and_disable_trial_scheduler(self):
@@ -462,11 +461,11 @@ class ReviewAndDemoTests(unittest.TestCase):
             dest = Path(tmp) / "trial"
             # Only the four specified companion directories may be walked on the source side.
             original_walk = os.walk
-            folders = {(REPO / p).with_suffix(".assets") for p in PROFILE}
+            folders = {(NOTES / p).with_suffix(".assets") for p in PROFILE}
             walked = set()
             def walk(root, *args, **kwargs):
                 walked.add(Path(root))
-                if Path(root).is_relative_to(REPO):
+                if Path(root).is_relative_to(NOTES):
                     self.assertIn(Path(root), folders)
                 return original_walk(root, *args, **kwargs)
             with patch("os.walk", side_effect=walk):
