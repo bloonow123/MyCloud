@@ -15,15 +15,15 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from knowledge_cloud.ai_client import AgyGeminiClient, extract_style_guide
-from knowledge_cloud.cli import main
-from knowledge_cloud.db import Database
-from knowledge_cloud.jobs import JobManager
-from knowledge_cloud.markdown_store import atomic_write_bytes
-from knowledge_cloud.migration import MigrationService
-from knowledge_cloud.models import CloudError, now_ts, sha256_bytes, sha256_text
-from knowledge_cloud.server import build_server
-from knowledge_cloud.service import KnowledgeService
+from MyCloud.ai_client import AgyGeminiClient, extract_style_guide
+from MyCloud.cli import main
+from MyCloud.db import Database
+from MyCloud.jobs import JobManager
+from MyCloud.markdown_store import atomic_write_bytes
+from MyCloud.migration import MigrationService
+from MyCloud.models import CloudError, now_ts, sha256_bytes, sha256_text
+from MyCloud.server import build_server
+from MyCloud.service import KnowledgeService
 
 
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -352,8 +352,8 @@ class AuditTests(Workspace):
             self.assertTrue(entered.wait(3))
             with self.assertRaises(CloudError):
                 jobs.start("audit")
-            code = ("from knowledge_cloud.service import KnowledgeService\nfrom knowledge_cloud.jobs import JobManager\n"
-                  "from knowledge_cloud.models import CloudError\nimport sys\n"
+            code = ("from MyCloud.service import KnowledgeService\nfrom MyCloud.jobs import JobManager\n"
+                  "from MyCloud.models import CloudError\nimport sys\n"
                   "j=JobManager(KnowledgeService(sys.argv[1]))\ntry:\n j.start('audit')\nexcept CloudError as e:\n"
                   " print(e.status,j.get_status()['kind'])\nfinally:\n j.close()")
             process = subprocess.run([sys.executable, "-B", "-c", code, str(self.root)], text=True, capture_output=True, timeout=6)
@@ -492,7 +492,7 @@ class MigrationTests(Workspace):
                 raise OSError("模拟断电")
             calls.append(path)
             atomic_write_bytes(path, data, **kw)
-        with patch("knowledge_cloud.migration.atomic_write_bytes", side_effect=interrupted), self.assertRaises(OSError):
+        with patch("MyCloud.migration.atomic_write_bytes", side_effect=interrupted), self.assertRaises(OSError):
             self.mig.apply_decision(dict(id=key, status="applied"))
         pending = self.mig.get_migration_detail()["items"][0]["pending_commit_json"]
         self.assertEqual(len(pending["assets"]), 2)
@@ -531,7 +531,7 @@ class MigrationTests(Workspace):
 
 class TransportTests(unittest.TestCase):
     def test_cli_explicit_workspace_and_no_browser(self):
-        with patch("knowledge_cloud.cli.build_server") as build, patch("knowledge_cloud.cli.webbrowser.open") as browser:
+        with patch("MyCloud.cli.build_server") as build, patch("MyCloud.cli.webbrowser.open") as browser:
             server = build.return_value.__enter__.return_value
             server.address = "127.0.0.1:1234"
             with redirect_stdout(io.StringIO()):
@@ -550,8 +550,8 @@ class TransportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as empty:
             self.assertEqual(extract_style_guide(Path(empty))["source"], "builtin")
 
-    @patch("knowledge_cloud.ai_client.shutil.which", return_value="agy")
-    @patch("knowledge_cloud.ai_client.subprocess.Popen")
+    @patch("MyCloud.ai_client.shutil.which", return_value="agy")
+    @patch("MyCloud.ai_client.subprocess.Popen")
     def test_cli_material_envelope_quota_redaction_and_interrupt(self, popen, which):
         client = AgyGeminiClient()
         packet = dict(status="SUCCESS", response=json.dumps(dict(answer="完成")))

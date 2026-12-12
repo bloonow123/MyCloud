@@ -19,14 +19,14 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import unquote, urlencode, urlsplit
 
-from knowledge_cloud.demo import prepare_demo, prepare_trial
-from knowledge_cloud.markdown_store import semantic_chunks
-from knowledge_cloud.models import CloudError
-from knowledge_cloud.server import build_server
-from knowledge_cloud.service import KnowledgeService
+from MyCloud.demo import prepare_demo, prepare_trial
+from MyCloud.markdown_store import semantic_chunks
+from MyCloud.models import CloudError
+from MyCloud.server import build_server
+from MyCloud.service import KnowledgeService
 
 
-CLOUD = Path(__file__).resolve().parents[2]
+CLOUD = Path(__file__).resolve().parents[1]
 REPO = CLOUD.parent
 # Independent inventory and counts of H1, H2, embedded images, display formulas and fenced blocks.
 PROFILE = {
@@ -35,7 +35,7 @@ PROFILE = {
     "编程示例/并行示例/并行架构样例.md": (14, 29, 48, 0, 0),
     "算法示例/归约算法样例.md": (6, 5, 7, 35, 17),
 }
-SAMPLES = CLOUD / "prototypes/shared-notes"
+SAMPLES = CLOUD / "samples"
 
 
 def inventory():
@@ -150,7 +150,7 @@ class TrialTests(unittest.TestCase):
             self.assertEqual({nodes[edge["a"]], nodes[edge["b"]]}, {"数值方法样例", "归约算法样例"})
             self.assertEqual((edge["mode"], edge["question"]),
                              ("gap", "FP32/低精度舍入误差如何影响 Flash Attention 的在线 Softmax 归约精度？"))
-            with patch("knowledge_cloud.demo._copy_trial", side_effect=AssertionError):
+            with patch("MyCloud.demo._copy_trial", side_effect=AssertionError):
                 self.assertEqual(prepare_trial(destination=self.work.parent), (self.work, self.old))
             self.assertEqual(api(server, "state")["nodes"], state["nodes"])
 
@@ -338,22 +338,17 @@ class TrialTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             repo = Path(tmp)
             cloud = repo / "MyCloud"
-            package = cloud / "knowledge_cloud"
-            package.mkdir(parents=True)
-            for module in (CLOUD / "knowledge_cloud").glob("*.py"):
-                shutil.copyfile(module, package / module.name)
-            (package / "web").mkdir()
-            shutil.copyfile(CLOUD / "knowledge_cloud/web/index.html", package / "web/index.html")
-            samples = cloud / "prototypes/shared-notes"
-            for name in ("examples", "旧稿样例"):
-                shutil.copytree(SAMPLES / name, samples / name, ignore=shutil.ignore_patterns(".cloud*"))
-            for name in ("demo-topics.json", "demo-reading.json"):
-                shutil.copyfile(SAMPLES / name, samples / name)
+            cloud.mkdir()
+            for module in CLOUD.glob("*.py"):
+                shutil.copyfile(module, cloud / module.name)
+            (cloud / "web").mkdir()
+            shutil.copyfile(CLOUD / "web/index.html", cloud / "web/index.html")
+            shutil.copytree(SAMPLES, cloud / "samples")
             shutil.copytree(self.old, repo, dirs_exist_ok=True)
             for mode, count in (("demo", 58), ("trial", 5)):
                 with self.subTest(mode=mode), subprocess.Popen(
-                    [sys.executable, "-B", "-m", "knowledge_cloud", "--" + mode, "--no-browser"],
-                    cwd=cloud, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                    [sys.executable, "-B", "-m", "MyCloud", "--" + mode, "--no-browser"],
+                    cwd=repo, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                 ) as child:
                     lines = Queue()
@@ -375,7 +370,7 @@ class TrialTests(unittest.TestCase):
                         self.assertEqual(status, 200)
                         state = json.loads(data)
                         self.assertEqual((state["settings"]["mode"], len(state["nodes"])), (mode, count))
-                        self.assertEqual(Path(state["workspace"]), package / (".cloud-" + mode) / "工作区")
+                        self.assertEqual(Path(state["workspace"]), cloud / (".cloud-" + mode) / "工作区")
                     finally:
                         child.terminate()
                         child.wait(timeout=10)
@@ -383,6 +378,18 @@ class TrialTests(unittest.TestCase):
 
 
 class ReviewAndDemoTests(unittest.TestCase):
+    def test_isolated_libraries_cannot_overwrite_inputs(self):
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            project = repo / "MyCloud"
+            for folder in (project / "samples", project / "web/vendor", repo / "工具示例"):
+                dest = folder / "copy"
+                with self.subTest(folder=folder), self.assertRaisesRegex(CloudError, "隔离目录"):
+                    prepare_demo(package_dir=project, destination=dest)
+                with self.subTest(folder=folder), self.assertRaisesRegex(CloudError, "隔离目录"):
+                    prepare_trial(repo_root=repo, destination=dest)
+                self.assertFalse(folder.exists())
+
     def test_reopen_cached_spaced_image_and_disable_trial_scheduler(self):
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -472,7 +479,7 @@ class ReviewAndDemoTests(unittest.TestCase):
             def corrupt(src, dst):
                 real_copy(src, dst)
                 Path(dst).write_bytes(b"damaged copy")
-            with patch("knowledge_cloud.demo.shutil.copyfile", side_effect=corrupt), self.assertRaises(CloudError):
+            with patch("MyCloud.demo.shutil.copyfile", side_effect=corrupt), self.assertRaises(CloudError):
                 prepare_trial(destination=Path(tmp) / "failed")
             self.assertEqual(list(Path(tmp).iterdir()), [dest])
 

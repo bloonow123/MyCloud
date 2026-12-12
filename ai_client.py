@@ -14,8 +14,8 @@ FALLBACK = """按对象类型和位置选择裸文本、行内代码或公式。
 
 
 def extract_style_guide(repo_root: Path | None = None) -> dict:
-    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[1]
-    path = Path(root) / "docs/写作/个人写作风格.md"
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parent
+    path = Path(root) / "docs/AI/个人写作风格.md"
     try:
         text = path.read_text("utf-8-sig").partition("\n## 五、")[0].strip()
         source = str(path)

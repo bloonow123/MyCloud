@@ -23,14 +23,15 @@ TRIAL_NOTES = (
     "编程示例/并行示例/并行架构样例.md",
     "算法示例/归约算法样例.md",
 )
-PROTECTED = ("数学示例", *(p.split("/")[0] for p in TRIAL_NOTES),
-             "prototypes/shared-notes", "knowledge_cloud/web/vendor")
+NOTE_DIRS = ("数学示例", *(p.split("/")[0] for p in TRIAL_NOTES))
 
 
-def _prepare(destination: Path, repo: Path, mode: str, build: Callable[[Path, Path], None]) -> tuple[Path, Path]:
+def _prepare(destination: Path, project: Path, mode: str, build: Callable[[Path, Path], None]) -> tuple[Path, Path]:
     dest = safe_resolve(destination, ".").resolve()
-    for root in {repo.resolve(), PACKAGE.parent, PACKAGE.parent.parent}:
-        require(all(not dest.is_relative_to(root / p) for p in PROTECTED), "隔离目录不能位于笔记或只读样例中")
+    for root in {project.resolve(), PACKAGE}:
+        protected = [root.parent / name for name in NOTE_DIRS]
+        protected.extend((root / "samples", root / "web/vendor"))
+        require(not any(dest.is_relative_to(path) for path in protected), "隔离目录不能位于笔记或只读样例中")
     work, old = dest / "工作区", dest / "旧稿"
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -79,10 +80,10 @@ def _copy_trial(repo: Path, work: Path, old: Path) -> None:
 
 
 def prepare_trial(repo_root: Path | None = None, destination: Path | None = None) -> tuple[Path, Path]:
-    repo = Path(repo_root or PACKAGE.parent.parent).absolute()
+    project = PACKAGE if repo_root is None else Path(repo_root).absolute() / "MyCloud"
 
     def build(work, old):
-        _copy_trial(repo, work, old)
+        _copy_trial(project.parent, work, old)
         service = KnowledgeService(work)
         migration = MigrationService(service, old)
         require(not service.db.sync_workspace()["faults"], "试迁笔记索引失败")
@@ -93,12 +94,12 @@ def prepare_trial(repo_root: Path | None = None, destination: Path | None = None
         migration.snapshot()
         service.db.set_setting("mode", "trial")
 
-    return _prepare(destination or repo / "MyCloud/knowledge_cloud/.cloud-trial", repo, "trial", build)
+    return _prepare(destination or project / ".cloud-trial", project, "trial", build)
 
 
 def _seed_reading(service, seed):
     db = service.db
-    # Prototype references are explicit Markdown keys. Personal IDs are local to this database.
+    # Sample references are explicit Markdown keys. Personal IDs are local to this database.
     sections = {s["section_key"]: s for s in db.rows(
         "SELECT doc_id,section_key,raw_start,text FROM sections_idx WHERE explicit_key IS NOT NULL")}
     nodes = {r["section_key"]: r for r in db.rows("""SELECT a.section_key,a.anchor_id,n.node_id
@@ -157,7 +158,7 @@ def _seed_migration(migration, seed):
 
 def prepare_demo(package_dir: Path | None = None, destination: Path | None = None) -> tuple[Path, Path]:
     package = Path(package_dir or PACKAGE).absolute()
-    samples = package.parent / "prototypes/shared-notes"
+    samples = package / "samples"
 
     def build(work, old):
         ignore = shutil.ignore_patterns(".cloud*", "__pycache__")
@@ -176,4 +177,4 @@ def prepare_demo(package_dir: Path | None = None, destination: Path | None = Non
         _seed_migration(MigrationService(service, old), seed)
         service.db.set_setting("mode", "demo")
 
-    return _prepare(destination or package / ".cloud-demo", package.parent, "demo", build)
+    return _prepare(destination or package / ".cloud-demo", package, "demo", build)

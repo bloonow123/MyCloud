@@ -11,12 +11,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from knowledge_cloud.db import Database
-from knowledge_cloud.markdown_store import (
+from MyCloud.db import Database
+from MyCloud.markdown_store import (
     atomic_write_bytes, locate_quote_in_text, normalize_lf, parse_markdown,
     rewrite_transclusion_links, safe_resolve, scan_markdown_lines, semantic_chunks, writer_lock,
 )
-from knowledge_cloud.models import (
+from MyCloud.models import (
     CloudError, normalize_search_text, now_ts, parse_pipe_strings, require, sha256_bytes,
     sha256_text, uid, unique,
 )
@@ -555,7 +555,7 @@ class FileSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code = """from pathlib import Path
 import sys
-from knowledge_cloud.markdown_store import writer_lock, CloudError
+from MyCloud.markdown_store import writer_lock, CloudError
 try:
     with writer_lock(Path(sys.argv[1])):
         pass

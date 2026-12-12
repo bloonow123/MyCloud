@@ -7,7 +7,7 @@ from .server import build_server
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="个人知识云图 · 本地工作区")
+    parser = argparse.ArgumentParser(prog="python -m MyCloud", description="个人知识云图 · 本地工作区")
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--source", type=Path)
     modes = parser.add_mutually_exclusive_group()
