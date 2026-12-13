@@ -108,6 +108,17 @@ def check_new_links(db, old, new):
         raise Problem(422, "新增的引用指向回收站中的页面，请先恢复来源或移除新引用")
 
 
+def point_links(db, note):
+    """Point evidence isn't a Markdown backlink. Include it in impact reviews only."""
+    rows = db.execute("""SELECT p.id,p.name AS title,p.lit,b.anchor,a.start_line AS line,
+                         a.state AS state,n.revision
+                         FROM point_bindings b JOIN points p ON p.id=b.point
+                         JOIN active_notes n ON n.id=b.note
+                         LEFT JOIN anchors a ON a.anchor=b.anchor AND a.note=b.note
+                         WHERE b.note=? AND p.merged_into IS NULL ORDER BY p.id,b.anchor""", (note,))
+    return [dict(row, point=True) for row in rows]
+
+
 def backlinks(store, db, note):
     """Recheck against the caller's snapshot, including for destructive edits."""
     if not db.execute("SELECT 1 FROM active_notes WHERE id=?", (tree.note_id(note),)).fetchone():

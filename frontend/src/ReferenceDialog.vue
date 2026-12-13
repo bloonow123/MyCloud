@@ -4,11 +4,13 @@ import { ArrowLeft, FileText, Link2, PanelsTopLeft, Search, X } from '@lucide/vu
 import { account, authorized } from './access'
 import { pageLink } from './editor'
 import type { PageTreeState } from './tree'
+import type { Binding } from './points'
 
 type Choice = { kind:'section'|'element'; label:string; start:number; end:number }
 type Source = { id:string; revision:number; choices:Choice[]; text:string }
 type Intent = { mode:'insert'; accept:(markdown:string,embed:boolean)=>void } | { mode:'copy'; id:string; start:number; end:number; revision:number }
   | { mode:'repair'; id:string; anchor:string }
+  | { mode:'evidence'; accept:(binding:Binding)=>void }
 const props = defineProps<{tree:PageTreeState}>()
 const emit = defineEmits<{active:[value:boolean]; repaired:[]; copied:[]}>()
 const modal = ref<HTMLDialogElement>()
@@ -52,7 +54,7 @@ const excerpt = computed(()=>{
   const end = Math.min(lines.value.length,span.end+1,span.start+40)
   return lines.value.slice(start,end).map((text,i)=>({index:start+i,text}))
 })
-const heading = computed(()=>intent.value && ({insert:'插入引用',copy:'复制引用',repair:'重新定位'}[intent.value.mode]))
+const heading = computed(()=>intent.value && ({insert:'插入引用',copy:'复制引用',repair:'重新定位',evidence:'绑定原文'}[intent.value.mode]))
 
 async function open(value:Intent) {
   request++
@@ -63,7 +65,7 @@ async function open(value:Intent) {
   await nextTick()
   modal.value!.showModal()
   emit('active',true)
-  if (value.mode==='insert') modal.value!.querySelector('input')?.focus()
+  if (value.mode==='insert' || value.mode==='evidence') modal.value!.querySelector('input')?.focus()
   else await choose(value.id)
 }
 defineExpose({open})
@@ -90,7 +92,7 @@ async function choose(id:string) {
     page.value = data
     first.value = mode.mode==='copy' ? mode.start+1 : 1
     last.value = mode.mode==='copy' ? mode.end : 1
-    kind.value = mode.mode==='insert' ? 'page' : 'range'
+    kind.value = mode.mode==='insert' || mode.mode==='evidence' ? 'page' : 'range'
     choice.value = 0
     anchorId = crypto.randomUUID().replaceAll('-','')
   } catch(e) {
@@ -102,7 +104,7 @@ async function confirm() {
   if (busy.value || loading.value || !intent.value) return
   const source = page.value, span = range.value, operation = intent.value
   if (!source) {
-    if (operation.mode==='insert' && pages.value.length) await choose(pages.value[0].id)
+    if ((operation.mode==='insert' || operation.mode==='evidence') && pages.value.length) await choose(pages.value[0].id)
     return
   }
   if (!span) return
@@ -111,6 +113,14 @@ async function confirm() {
   busy.value = true
   error.value = ''
   try {
+    if (operation.mode==='evidence') {
+      if (!lines.value.slice(span.start,span.end).some(line=>line.trim())) throw new Error('空白内容不能作为依据。')
+      // Do not create orphan anchors if the point form is cancelled.
+      operation.accept({note:source.id,title:title.value,revision:source.revision,
+        anchor:kind.value==='page' ? null : anchorId,kind:kind.value,start:span.start,end:span.end,state:'ok'})
+      dismiss()
+      return
+    }
     let anchor: string | undefined
     if (kind.value!=='page') {
       anchor = repair ? operation.anchor : anchorId
@@ -155,7 +165,7 @@ async function confirm() {
     <form v-if="intent" class="card" @submit.prevent="confirm">
       <button type="button" class="icon close" aria-label="关闭引用" :disabled="busy" @click="dismiss"><X/></button>
       <h2>{{ heading }}</h2>
-      <template v-if="!page && intent.mode==='insert'">
+      <template v-if="!page && (intent.mode==='insert' || intent.mode==='evidence')">
         <label class="find"><Search/><input v-model="filter" placeholder="查找来源页面…" aria-label="查找来源页面"></label>
         <div class="options">
           <button v-for="item in pages" :key="item.id" type="button" :disabled="loading" @click="choose(item.id)">
@@ -167,14 +177,14 @@ async function confirm() {
       <p v-if="loading">正在读取已保存的来源…</p>
       <fieldset v-if="page" :disabled="busy">
         <div class="origin">
-          <button v-if="intent.mode==='insert'" type="button" class="icon" aria-label="更换来源" @click="page=undefined; error=''"><ArrowLeft/></button>
+          <button v-if="intent.mode==='insert' || intent.mode==='evidence'" type="button" class="icon" aria-label="更换来源" @click="page=undefined; error=''"><ArrowLeft/></button>
           <strong>{{ title }}</strong><small>已保存 · 修订 {{ page.revision }}</small>
         </div>
-        <div v-if="intent.mode!=='repair'" class="modes">
+        <div v-if="intent.mode==='insert' || intent.mode==='copy'" class="modes">
           <button type="button" :aria-pressed="!embed" @click="embed=false"><Link2/>跳转链接</button>
           <button type="button" :aria-pressed="embed" @click="embed=true"><PanelsTopLeft/>动态嵌入</button>
         </div>
-        <p v-else>重新定位将更新共用此锚点的所有引用，请核对来源范围。</p>
+        <p v-else-if="intent.mode==='repair'">重新定位将更新共用此锚点的所有引用，请核对来源范围。</p>
         <div class="selector">
           <select aria-label="引用范围" v-model="kind" @change="choice=0">
             <option v-if="intent.mode!=='repair'" value="page">整页</option>
@@ -206,7 +216,7 @@ async function confirm() {
         <div class="row">
           <button type="button" @click="dismiss">取消</button>
           <button class="primary" :disabled="!range" type="submit">{{ intent.mode==='repair' ? '确认重新定位'
-            : intent.mode==='copy' ? '复制入口' : embed ? '嵌入内容' : '插入链接' }}</button>
+            : intent.mode==='evidence' ? '添加依据' : intent.mode==='copy' ? '复制入口' : embed ? '嵌入内容' : '插入链接' }}</button>
         </div>
       </fieldset>
       <p v-if="error" role="alert">{{ error }}</p>

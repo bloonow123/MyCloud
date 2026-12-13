@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from backend import database, visits
+from backend import database, points, visits
 from backend.storage import Problem, initialize, workspace
 
 
@@ -24,6 +24,13 @@ class VisitTests(unittest.TestCase):
         data = dict(library=store.library, id="a", source=self.source, sequence=sequence, elapsedMs=1000)
         with patch("backend.visits.time.time_ns", return_value=(MIDNIGHT + offset) * 1_000_000):
             visits.record(store, data | kwargs)
+
+    def create_point(self, store, name):
+        point = str(uuid4())
+        points.submit(store, dict(library=store.library, requestId=str(uuid4()), action="put",
+                                  base=points.snapshot(store)["version"], id=point, name=name, aliases=[],
+                                  question="", lit=False, bindings=[], references=[]))
+        return point
 
     def test_upgrade_and_record_without_changing_tree_notes_or_receipts(self):
         with patch.object(database, "VERSION", 3):
@@ -87,9 +94,54 @@ class VisitTests(unittest.TestCase):
         initialize(self.root, "reader", "hashed", {"a": ("甲", "")})
         with workspace(self.root) as store:
             for fields in ({"id":"../a"}, {"id":"missing"}, {"source":"invalid"}, {"library":str(uuid4())},
+                           {"kind":"unknown"}, {"kind":"point"}, {"kind":"point", "id":str(uuid4())},
                            {"elapsedMs":-1}, {"elapsedMs":True}, {"elapsedMs":60_001}):
                 with self.subTest(fields=fields), self.assertRaises(Problem):
                     self.report(store, 1, 1000, **fields)
             self.assertEqual(visits.recent(store)["results"], [])
             self.report(store, 1, 1000)
             self.assertEqual(len(visits.recent(store)["results"]), 1)
+
+    def test_point_visits_do_not_count_as_page_reads_or_edits(self):
+        initialize(self.root, "reader", "hashed", {"a": ("甲", "内容")})
+        with workspace(self.root) as store:
+            point = self.create_point(store, "理解术语")
+            before = points.snapshot(store)
+            self.assertIsNone(before["points"][0]["visits"])
+            self.report(store, 1, 3000, kind="point", id=point, elapsedMs=5000)
+            self.report(store, 1, 5000, kind="point", id=point)
+            self.report(store, 1, 6000, kind="point", id=point, elapsedMs=4000, source=str(uuid4()))
+            self.assertEqual(visits.recent(store)["results"], [])
+            self.report(store, 1, 9000, source=str(uuid4()))
+            store.rebuild_search()
+        with workspace(self.root) as store:
+            expected = dict(firstAt="2026-01-01 23:59:58.000", lastAt="2026-01-02 00:00:06.000",
+                            count=1, seconds=8)
+            before["points"][0]["visits"] = expected
+            self.assertEqual(points.snapshot(store), before)
+            self.assertEqual(visits.recent(store)["results"][0]["seconds"], 1)
+
+    def test_merge_combines_days_once_and_rejects_late_reports_for_the_old_point(self):
+        initialize(self.root, "reader", "hashed", {"a": ("甲", "")})
+        with workspace(self.root) as store:
+            source = self.create_point(store, "原来的问题")
+            target = self.create_point(store, "新问题")
+            self.report(store, 1, 3000, kind="point", id=source, elapsedMs=5000)
+            self.report(store, 2, 9000, kind="point", id=target)
+            preview = points.preview_merge(store, source, target)
+            self.report(store, 3, 15000, kind="point", id=source, elapsedMs=2000)
+            change = dict(library=store.library, requestId=str(uuid4()), base=preview["version"],
+                          action="merge", id=source, target=target, token=preview["token"])
+            result = points.submit(store, change)
+            self.assertEqual(points.submit(store, change), result)
+            with self.assertRaises(Problem) as conflict:
+                self.report(store, 4, 18000, kind="point", id=source)
+            self.assertEqual(conflict.exception.status, 404)
+            with store._session() as db:
+                rows = db.execute("SELECT point,day,entries,duration_ms FROM point_visits ORDER BY day")
+                self.assertEqual([tuple(row) for row in rows], [
+                    (target, "2026-01-01", 1, 2000), (target, "2026-01-02", 1, 6000),
+                ])
+            merged, = points.snapshot(store)["points"]
+            self.assertEqual(merged["visits"], dict(firstAt="2026-01-01 23:59:58.000",
+                                                   lastAt="2026-01-02 00:00:15.000", count=2, seconds=8))

@@ -1,21 +1,23 @@
 <script setup lang="ts">
 import { computed, h, nextTick, onDeactivated, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { Clock3, FileText, RefreshCw, Search, X } from '@lucide/vue'
+import { Clock3, FileText, Network, RefreshCw, Search, X } from '@lucide/vue'
 import { account, authorized } from './access'
 import type { Destination } from './searchNavigation'
 import type { PageTreeState } from './tree'
 
 type Page = { id:string; title:string }
 type Hit = Page & { revision:number; line:number; heading:string; snippet:string }
+type PointHit = Page & { lit:boolean; snippet:string }
 type Visit = Page & { lastAt:string; count:number; seconds:number }
 
 const props = defineProps<{ tree:PageTreeState }>()
-const emit = defineEmits<{ active:[visible:boolean]; pick:[target:Destination] }>()
+const emit = defineEmits<{ active:[visible:boolean]; pick:[target:Destination]; point:[id:string] }>()
 const modal = ref<HTMLDialogElement>()
 const input = ref<HTMLInputElement>()
 const list = ref<HTMLElement>()
 const query = ref('')
 const term = computed(() => query.value.trim())
+const points = shallowRef<PointHit[]>([])
 const hits = shallowRef<Hit[]>([])
 const recent = shallowRef<Visit[]>([])
 const selected = ref(0)
@@ -37,8 +39,8 @@ const local = computed(() => {
   const key = term.value.toLowerCase()
   return props.tree.notes.value.filter(p => !exclude.has(p.id) && p.title.toLowerCase().includes(key))
 })
-const rows = computed<(Page|Hit|Visit)[]>(() => [
-  ...recent.value, ...hits.value, ...local.value.slice(0,visiblePages.value),
+const rows = computed<(Page|Hit|Visit|PointHit)[]>(() => [
+  ...recent.value, ...points.value, ...hits.value, ...local.value.slice(0,visiblePages.value),
 ])
 const pattern = computed(() => new RegExp('(' + term.value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&') + ')','iu'))
 function Highlight({text}:{text:string}) {
@@ -68,10 +70,11 @@ async function load(offset=0) {
     if (controller.signal.aborted) return
     if (data.library!==account.value?.library || !Array.isArray(data.results)) throw new Error()
     if (q) {
+      if (!offset) points.value = data.points ?? []
       hits.value = offset ? [...hits.value,...data.results] : data.results
       next.value = data.next
       partial.value = data.partial
-      if (openFirst && hits.value.length && document.activeElement===input.value) choose(hits.value[0])
+      if (openFirst && rows.value.length && document.activeElement===input.value) choose(rows.value[0])
     } else recent.value = data.results
   } catch {
     if (controller.signal.aborted) return
@@ -93,6 +96,7 @@ function cancelRead() {
 
 function refresh() {
   cancelRead()
+  points.value = []
   hits.value = []
   recent.value = []
   visiblePages.value = 40
@@ -146,12 +150,14 @@ onDeactivated(()=>{
   dismiss()
   query.value = ''
   recent.value = []
+  points.value = []
   hits.value = []
 })
 onUnmounted(cancelRead)
 
-function choose(row:Page|Hit|Visit) {
+function choose(row:Page|Hit|Visit|PointHit) {
   dismiss()
+  if ('lit' in row) return emit('point',row.id)
   emit('pick', 'line' in row
     ? {id:row.id,line:row.line,revision:row.revision,query:term.value}
     : {id:row.id})
@@ -203,13 +209,14 @@ async function onKey(event:KeyboardEvent) {
         <p v-if="partial" class="problem">索引不完整，部分页面可能未列出。</p>
         <div id="matches" role="listbox" :aria-busy="loading" aria-label="搜索结果">
           <template v-for="(row,i) in rows" :key="i">
-            <div v-if="i===0 || (i===recent.length && !term)" class="category">
+            <div v-if="i===0 && points.length" class="category">知识点</div>
+            <div v-else-if="i===points.length || (i===recent.length && !term)" class="category">
               {{ term ? hits.length ? '已保存的页面' : '标题匹配' : i < recent.length ? '最近访问' : recent.length ? '其他页面' : '全部页面' }}
             </div>
             <button :id="'hit-'+i" class="result" :class="{'search-hit':'line' in row,'recent-hit':'lastAt' in row}"
               :data-id="row.id" :data-line="'line' in row ? row.line : undefined" role="option"
               :aria-selected="i===selected" tabindex="-1" @mousemove="selected=i" @mousedown.prevent @click="choose(row)">
-              <Clock3 v-if="'lastAt' in row"/><FileText v-else/>
+              <Clock3 v-if="'lastAt' in row"/><Network v-else-if="'lit' in row"/><FileText v-else/>
               <span class="content">
                 <span class="topic"><Highlight :text="row.title"/>
                   <template v-if="'heading' in row && row.heading && row.heading!==row.title">
@@ -217,7 +224,8 @@ async function onKey(event:KeyboardEvent) {
                   </template>
                 </span>
                 <span v-if="'snippet' in row && row.snippet" class="snippet"><Highlight :text="row.snippet"/></span>
-                <small>{{ breadcrumb(row.id) }}</small>
+                <small v-if="'lit' in row">知识云图 / {{ row.lit ? '亮点' : '灰点' }}</small>
+                <small v-else>{{ breadcrumb(row.id) }}</small>
               </span>
               <span v-if="'lastAt' in row" class="usage">
                 <time :title="row.lastAt+' UTC+08:00'">{{ row.lastAt.slice(0,16) }}</time>

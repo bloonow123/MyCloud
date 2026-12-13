@@ -10,7 +10,7 @@ type Submission = { library: string; base: number; text: string; requestId: stri
 type Pending = { sequence: number; body: Submission; digest: string }
 type Draft = { text: string; assets: Asset[]; revision: number; sequence: number; pending?: Pending;
   changes?: unknown; tail?: unknown }
-export type Backlink = { id:string; title:string; revision:number; line:number; embed:boolean; anchor:string|null }
+export type Backlink = { point?:boolean; id:string; title:string; revision:number; line:number; embed:boolean; anchor:string|null }
 
 function editsOf(changes?: ChangeSet) {
   if (!changes) return

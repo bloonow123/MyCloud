@@ -24,6 +24,23 @@ def resolve(db, note, anchor):
     return dict(row) if row else None
 
 
+def prepare_target(text, data):
+    """Resolve a proposed binding against verified Markdown, without writing."""
+    anchor, base, kind = data.get("anchor"), data.get("base"), data.get("kind")
+    if (not isinstance(anchor, str) or not re.fullmatch("[a-f0-9]{32}", anchor)
+            or type(base) is not int
+            or kind not in ("section", "element", "range")):
+        raise Problem(400, "锚点参数无效")
+    text = _lf(text)
+    try:
+        start, end = blocks.target(text, kind, data.get("start"), data.get("end"))
+    except ValueError as exc:
+        raise Problem(400, str(exc)) from exc
+    if not any(line.strip() for line in text.split("\n")[start:end]):
+        raise Problem(400, "不能绑定空白范围")
+    return dict(anchor=anchor, kind=kind, start=start, end=end, revision=base, state="ok")
+
+
 def bind(store, note, data):
     """Idempotent by anchor ID and source revision, independent of any draft."""
     if not isinstance(data, dict) or data.get("library") != store.library:
@@ -32,22 +49,14 @@ def bind(store, note, data):
     base = data.get("base")
     kind = data.get("kind")
     repair = data.get("repair", False)
-    if (not isinstance(anchor, str) or not re.fullmatch("[a-f0-9]{32}", anchor)
-            or type(base) is not int or type(repair) is not bool
-            or kind not in ("section", "element", "range")):
+    if type(repair) is not bool or type(base) is not int:
         raise Problem(400, "锚点参数无效")
     with store._session(write=True) as db:
         doc = store._document(db, note)
         if doc["revision"] != base:
             raise Problem(409, "来源已更新，请重新选择范围")
-        text = _lf(doc["text"])
-        try:
-            start, end = blocks.target(text, kind, data.get("start"), data.get("end"))
-        except ValueError as exc:
-            raise Problem(400, str(exc)) from exc
-        if not any(line.strip() for line in text.split("\n")[start:end]):
-            raise Problem(400, "不能绑定空白范围")
-        target = dict(anchor=anchor, kind=kind, start=start, end=end, revision=base, state="ok")
+        target = prepare_target(doc["text"], data)
+        start, end = target["start"], target["end"]
         existing = resolve(db, note, anchor)
         if existing != target:
             if repair and not existing:
@@ -182,7 +191,8 @@ def plan(store, db, note, old, payload, fingerprint):
     old, new = _lf(old), _lf(payload["text"])
     edits = _verified_edits(old, new, payload["edits"]) if "edits" in payload else ([] if old == new else None)
     bindings = db.execute("SELECT * FROM anchors WHERE note=? AND state='ok' ORDER BY anchor", (note,)).fetchall()
-    if not bindings:
+    cleared = bool(old.strip()) and not new.strip()
+    if not bindings and not cleared:
         return []
     before = blocks.Structure(old)
     after = before if new == old else blocks.Structure(new)
@@ -196,9 +206,11 @@ def plan(store, db, note, old, payload, fingerprint):
         if state != "ok":
             damaged.add(binding["anchor"])
 
-    if damaged:
-        from .references import backlinks
-        items = [item for item in backlinks(store, db, note) if item["anchor"] in damaged]
+    if damaged or cleared:
+        from .references import backlinks, point_links
+        items = [item for item in backlinks(store, db, note) if item["anchor"] in damaged] if damaged else []
+        items.extend(item for item in point_links(db, note)
+                     if item["anchor"] in damaged or (cleared and item["anchor"] is None))
         if items:
             token = checksum([store.library, fingerprint, changes, items])
             if payload.get("confirmation") != token:

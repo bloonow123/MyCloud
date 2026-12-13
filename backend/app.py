@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import anchors, blocks, extract, references, tree, visits
+from . import anchors, blocks, extract, points, references, tree, visits
 from .auth import Accounts
 from .storage import Problem, Store
 
@@ -113,7 +113,11 @@ def create_app(store: Store, origin: str, *, dist: Path | None = None, session_t
             limit = int(params.get("limit", "20"))
         except ValueError as exc:
             raise Problem(400, "分页参数无效") from exc
-        return await run_in_threadpool(store.search, params.get("q", ""), offset, limit)
+        query = params.get("q", "")
+        result = await run_in_threadpool(store.search, query, offset, limit)
+        if not offset:
+            result["points"] = await run_in_threadpool(points.search, store, query)
+        return result
 
     @app.post("/api/search/rebuild")
     async def rebuild_search(request: Request):
@@ -123,6 +127,24 @@ def create_app(store: Store, origin: str, *, dist: Path | None = None, session_t
         if data.get("library") != store.library:
             raise Problem(409, "工作区已切换，请重新登录")
         return await run_in_threadpool(store.rebuild_search)
+
+    @app.get("/api/points")
+    async def knowledge(request: Request):
+        accounts.require(request)
+        return await run_in_threadpool(points.snapshot, store)
+
+    @app.get("/api/points/{point}/merge")
+    async def merge_preview(point: str, request: Request):
+        accounts.require(request)
+        target = request.query_params.get("target", "")
+        return await run_in_threadpool(points.preview_merge, store, point, target)
+
+    @app.post("/api/points")
+    async def change_point(request: Request):
+        accounts.require(request)
+        data = await read_json(request, 1024 * 1024)
+        accounts.require(request)
+        return await run_in_threadpool(points.submit, store, data)
 
     @app.get("/api/recent")
     async def recent(request: Request):

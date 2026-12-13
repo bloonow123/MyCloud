@@ -363,6 +363,9 @@ class Store:
     def _receipt(self, row):
         if not row:
             raise Problem(404, "未查到操作凭据")
+        if row["action"] in ("put", "merge"):
+            return dict(id=row["point"], requestId=row["request"], library=self.library,
+                        action=row["action"], version=row["point_version"])
         result = dict(id=row["note"], requestId=row["request"], library=self.library)
         if row["action"] == "save":
             return result | dict(revision=row["revision"])

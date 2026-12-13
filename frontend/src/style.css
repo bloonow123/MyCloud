@@ -41,6 +41,7 @@ aside {
   height:34px; color:var(--muted); font-size:13px; font-weight:500; flex-shrink:0 }
 .side-label svg { width:16px }
 .side-label svg + svg { margin-left:auto; width:14px }
+.open-map { justify-content:flex-start; gap:10px; color:var(--accent); font-size:14px; margin-bottom:6px; flex:none }
 .quick-open { justify-content:flex-start; gap:10px; color:#526078; font-size:13px; background:#edf0f6; margin-bottom:16px; flex:none }
 .quick-open:hover:not(:disabled) { background:#e3e9f4 }
 .quick-open kbd { margin-left:auto; font-size:11px; color:var(--muted) }

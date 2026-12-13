@@ -11,7 +11,7 @@ def preview(store, db, note):
         raise Problem(404, "页面不存在")
     children = db.execute("SELECT id,title FROM active_notes WHERE parent=? ORDER BY position,id", (note,))
     result = dict(page, library=store.library, treeVersion=tree.version(db),
-                  children=[dict(row) for row in children], backlinks=references.backlinks(store, db, note))
+                  children=[dict(row) for row in children], backlinks=references.backlinks(store, db, note) + references.point_links(db, note))
     # A repaired anchor can start resolving again without a Markdown revision.
     linked = {item["anchor"] for item in result["backlinks"] if item["anchor"]}
     targets = [anchors.resolve(db, note, key) for key in sorted(linked)]

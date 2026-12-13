@@ -219,10 +219,12 @@ async function confirm() {
             </template>
           </template>
           <template v-if="preview">
-            <strong>已保存的反向链接 · {{ preview.backlinks.length }}</strong>
+            <strong>已保存的反链与知识点依据 · {{ preview.backlinks.length }}</strong>
             <ul v-if="preview.backlinks.length" class="impacts">
               <li v-for="(link,i) in preview.backlinks" :key="i">
-                <span>{{ link.title }}</span><small>{{ link.embed?'嵌入':'链接' }} · 第 {{ link.line+1 }} 行</small>
+                <span>{{ link.title }}</span>
+                <small v-if="link.point">知识点 · {{ link.anchor ? '第 '+(link.line+1)+' 行' : '整页' }}</small>
+                <small v-else>{{ link.embed?'嵌入':'链接' }} · 第 {{ link.line+1 }} 行</small>
               </li>
             </ul>
           </template>

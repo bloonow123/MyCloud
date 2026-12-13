@@ -15,7 +15,7 @@ class Problem(Exception):
 
 DATABASE = "mycloud.sqlite3"
 APPLICATION = 0x4D59434C  # MYCL
-VERSION = 6
+VERSION = 7
 
 
 def checked(path: Path, *, directory=False) -> Path:
@@ -146,6 +146,58 @@ def _apply(db, version):
             db.execute("DROP TABLE operations")
             db.execute("ALTER TABLE operations_v6 RENAME TO operations")
             db.execute("CREATE INDEX unfinished ON operations(request) WHERE pending IS NOT NULL")
+        elif version == 7:
+            db.execute("ALTER TABLE library ADD COLUMN point_version INTEGER NOT NULL DEFAULT 1")
+            db.execute("""CREATE TABLE points(
+                id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, question TEXT NOT NULL,
+                lit INTEGER NOT NULL CHECK(lit IN (0,1)),
+                merged_into TEXT REFERENCES points(id) CHECK(merged_into IS NOT id)
+            )""")
+            db.execute("CREATE UNIQUE INDEX point_names ON points(name) WHERE merged_into IS NULL")
+            db.execute("""CREATE TABLE point_aliases(
+                point TEXT NOT NULL REFERENCES points(id), alias TEXT NOT NULL, PRIMARY KEY(point,alias)
+            )""")
+            # A null anchor binds the whole page. A partial binding can only
+            # point to an anchor registered on this exact page.
+            db.execute("CREATE UNIQUE INDEX anchor_identity ON anchors(note,anchor)")
+            db.execute("""CREATE TABLE point_bindings(
+                point TEXT NOT NULL REFERENCES points(id), note TEXT NOT NULL REFERENCES notes(id),
+                anchor TEXT, FOREIGN KEY(note,anchor) REFERENCES anchors(note,anchor)
+            )""")
+            db.execute("CREATE UNIQUE INDEX point_binding_identity ON point_bindings(point,note,ifnull(anchor,''))")
+            db.execute("CREATE INDEX points_for_note ON point_bindings(note,anchor)")
+            db.execute("""CREATE TABLE point_references(
+                source TEXT NOT NULL REFERENCES points(id), target TEXT NOT NULL REFERENCES points(id),
+                context TEXT NOT NULL, PRIMARY KEY(source,target,context)
+            )""")
+            db.execute("CREATE INDEX points_to ON point_references(target)")
+            db.execute("""CREATE TABLE point_visits(
+                point TEXT NOT NULL REFERENCES points(id), day TEXT NOT NULL,
+                first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
+                entries INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+                PRIMARY KEY(point,day)
+            )""")
+            # A single receipt namespace prevents an unknown request being
+            # replayed as a different kind of write. Version clocks stay separate.
+            db.execute("""CREATE TABLE operations_v7(
+                request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
+                action TEXT NOT NULL DEFAULT 'save' CHECK(
+                    action IN ('save','create','rename','move','delete','restore','extract','put','merge')),
+                note TEXT REFERENCES notes(id), revision INTEGER, tree_version INTEGER UNIQUE,
+                pending TEXT, point TEXT REFERENCES points(id), point_version INTEGER UNIQUE,
+                UNIQUE(note,revision),
+                CHECK ((action='save') = (revision IS NOT NULL)),
+                CHECK ((action IN ('save','put','merge')) = (tree_version IS NULL)),
+                CHECK ((action IN ('put','merge')) = (point IS NOT NULL)),
+                CHECK ((point IS NULL) = (point_version IS NULL)),
+                CHECK (pending IS NULL OR action IN ('save','create','extract')),
+                CHECK ((note IS NULL) = (point IS NOT NULL OR (action IN ('create','extract') AND pending IS NOT NULL)))
+            )""")
+            db.execute("""INSERT INTO operations_v7(request,fingerprint,action,note,revision,tree_version,pending)
+                          SELECT request,fingerprint,action,note,revision,tree_version,pending FROM operations""")
+            db.execute("DROP TABLE operations")
+            db.execute("ALTER TABLE operations_v7 RENAME TO operations")
+            db.execute("CREATE INDEX unfinished ON operations(request) WHERE pending IS NOT NULL")
         else:
             raise Problem(503, "工作区升级步骤不存在")
         db.execute(f"PRAGMA user_version={version}")
@@ -198,6 +250,17 @@ def inspect(db):
         if db.execute("""SELECT 1 FROM active_notes n JOIN notes p ON p.id=n.parent
                          WHERE p.deleted_at IS NOT NULL LIMIT 1""").fetchone():
             raise Problem(503, "页面树包含已移入回收站的父页")
+    if version >= 7:
+        db.execute("SELECT point_version FROM library LIMIT 0")
+        db.execute("SELECT point,point_version FROM operations LIMIT 0")
+        db.execute("SELECT id,name,question,lit,merged_into FROM points LIMIT 0")
+        db.execute("SELECT point,alias FROM point_aliases LIMIT 0")
+        db.execute("SELECT point,note,anchor FROM point_bindings LIMIT 0")
+        db.execute("SELECT source,target,context FROM point_references LIMIT 0")
+        db.execute("SELECT point,day,first_ms,last_ms,entries,duration_ms FROM point_visits LIMIT 0")
+        if db.execute("""SELECT 1 FROM points p JOIN points t ON t.id=p.merged_into
+                         WHERE t.merged_into IS NOT NULL LIMIT 1""").fetchone():
+            raise Problem(503, "知识点合并关系异常")
     db.execute("SELECT request,fingerprint,note,revision,pending FROM operations LIMIT 0")
     db.execute("SELECT name FROM assets LIMIT 0")
     return version, tuple(identity)

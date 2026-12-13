@@ -56,6 +56,12 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(session["username"], self.account["username"])
         return {"Origin": ORIGIN, "X-CSRF-Token": session["csrf"]}
 
+    def new_point(self, client, name, **fields):
+        snapshot = client.get("/api/points").json()
+        return dict(action="put", id=str(uuid4()), library=snapshot["library"], base=snapshot["version"],
+                    requestId=str(uuid4()), name=name, lit=False, question="", aliases=[],
+                    bindings=[], references=[]) | fields
+
     def test_host_must_match_the_canonical_origin(self):
         with self.client("https://Notes.test:443") as client:
             self.login(client)
@@ -115,7 +121,7 @@ class ApplicationTests(unittest.TestCase):
             self.assertIn("MyCloud", client.get("/").text)
             self.assertEqual(client.get("/static/app.js").text, "// public")
             for path in (NOTE, "/api/notes", "/api/search?q=test", "/api/recent", "/api/trash",
-                         NOTE + "/deletion", NOTE + "/extraction?start=0",
+                         NOTE + "/deletion", NOTE + "/extraction?start=0", "/api/points", "/api/points/a/merge?target=b",
                          f"/api/operations/{uuid4()}", "/assets/" + "a" * 64 + ".png"):
                 with self.subTest(path=path):
                     self.assertEqual(client.get(path).status_code, 401)
@@ -256,6 +262,103 @@ class ApplicationTests(unittest.TestCase):
             self.assertEqual(client.post("/api/tree", json=restore, headers=headers).status_code, 200)
             self.assertEqual(client.get("/api/notes/" + child).json()["text"], content["text"])
             self.assertEqual(client.get("/api/trash").json()["notes"], [])
+
+    def test_authenticated_point_merge_preserves_judgment_and_receipt_after_restart(self):
+        with self.client() as client:
+            self.assertEqual(client.post("/api/points", json={}).status_code, 401)
+            headers = self.login(client)
+            note = client.get(NOTE).json()
+            page = dict(note="example", anchor=None, revision=note["revision"])
+            keep = self.new_point(client, "数字证书", lit=True, bindings=[page])
+            self.assertEqual(client.post("/api/points", headers={"Origin": ORIGIN}, json=keep).status_code, 403)
+            self.assertEqual(client.post("/api/points", headers=headers, json=keep).status_code, 200)
+            old = self.new_point(client, "证书疑问", question="如何验证身份？")
+            self.assertEqual(client.post("/api/points", headers=headers, json=old).status_code, 200)
+            preview = client.get(f"/api/points/{old['id']}/merge", params={"target": keep["id"]}).json()
+            self.assertIn(old["question"], preview["aliases"])
+            merge = dict(action="merge", library=note["library"], requestId=str(uuid4()), base=preview["version"],
+                         id=old["id"], target=keep["id"], token=preview["token"])
+            self.assertEqual(client.post("/api/points", headers={"Origin": ORIGIN}, json=merge).status_code, 403)
+            response = client.post("/api/points", headers=headers, json=merge)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["id"], keep["id"])
+
+        with self.client() as client:
+            headers = self.login(client)
+            self.assertEqual(client.get("/api/operations/" + merge["requestId"]).json(), response.json())
+            self.assertEqual(client.post("/api/points", headers=headers, json=merge).json(), response.json())
+            merged, = client.get("/api/points").json()["points"]
+            self.assertTrue(merged["lit"])
+            self.assertIn(old["question"], merged["aliases"])
+            self.assertEqual(client.get(NOTE).json(), note)
+
+    def test_deletion_rechecks_new_point_evidence_and_restore_resolves_the_original_anchor(self):
+        with self.client() as client:
+            headers = self.login(client)
+            preview = client.get(NOTE + "/deletion").json()
+            delete = dict(action="delete", id="example", parent=None, library=preview["library"],
+                          base=preview["treeVersion"], revision=preview["revision"], token=preview["token"],
+                          requestId=str(uuid4()))
+            binding = dict(note="example", anchor=uuid4().hex, revision=preview["revision"],
+                           kind="range", start=0, end=1)
+            point = self.new_point(client, "原文依据", lit=True, bindings=[binding])
+            self.assertEqual(client.post("/api/points", headers=headers, json=point).status_code, 200)
+            self.assertEqual(client.get(NOTE + "/backlinks").json()["items"], [])
+            self.assertEqual(client.post("/api/tree", headers=headers, json=delete).status_code, 409)
+            review = client.get(NOTE + "/deletion").json()
+            impact, = review["backlinks"]
+            self.assertTrue(impact["point"])
+            self.assertEqual((impact["id"], impact["anchor"]), (point["id"], binding["anchor"]))
+            delete.update(token=review["token"], requestId=str(uuid4()))
+            removed = client.post("/api/tree", headers=headers, json=delete)
+            self.assertEqual(removed.status_code, 200)
+            orphan, = client.get("/api/points").json()["points"]
+            self.assertTrue(orphan["lit"])
+            self.assertEqual(orphan["bindings"][0]["state"], "deleted")
+            restore = dict(action="restore", id="example", library=preview["library"], requestId=str(uuid4()),
+                           base=removed.json()["treeVersion"], parent=None, title="新标题")
+            self.assertEqual(client.post("/api/tree", headers=headers, json=restore).status_code, 200)
+            restored, = client.get("/api/points").json()["points"]
+            self.assertTrue(restored["lit"])
+            original, = restored["bindings"]
+            self.assertEqual((original["anchor"], original["state"], original["title"]),
+                             (binding["anchor"], "ok", "新标题"))
+
+    def test_clearing_a_page_requires_fresh_confirmation_for_whole_and_partial_point_evidence(self):
+        with self.client() as client:
+            headers = self.login(client)
+            note = client.get(NOTE).json()
+            page = dict(note="example", anchor=None, revision=note["revision"])
+            whole = self.new_point(client, "整页", lit=True, bindings=[page])
+            self.assertEqual(client.post("/api/points", headers=headers, json=whole).status_code, 200)
+            clear = dict(library=note["library"], base=note["revision"], requestId=str(uuid4()), text="",
+                         edits=[{"from": 0, "to": 2, "insert": ""}])
+            blocked = client.post(NOTE, headers=headers, json=clear)
+            self.assertEqual(blocked.status_code, 412)
+            first = blocked.json()["impact"]
+            self.assertEqual([item["id"] for item in first["items"]], [whole["id"]])
+
+            binding = dict(page, anchor=uuid4().hex, kind="range", start=0, end=1)
+            part = self.new_point(client, "一段", lit=True, bindings=[binding])
+            self.assertEqual(client.post("/api/points", headers=headers, json=part).status_code, 200)
+            replace = dict(clear, requestId=str(uuid4()), text="其他", edits=[{"from": 0, "to": 2, "insert": "其他"}])
+            affected = client.post(NOTE, headers=headers, json=replace)
+            self.assertEqual(affected.status_code, 412)
+            self.assertEqual([item["id"] for item in affected.json()["impact"]["items"]], [part["id"]])
+            stale = dict(clear, requestId=str(uuid4()), confirmation=first["token"])
+            rejected = client.post(NOTE, headers=headers, json=stale)
+            self.assertEqual(rejected.status_code, 412)
+            self.assertEqual(client.get(NOTE).json(), note)
+            updated = rejected.json()["impact"]
+            self.assertEqual({item["id"] for item in updated["items"]}, {whole["id"], part["id"]})
+            confirmed = dict(clear, requestId=str(uuid4()), confirmation=updated["token"])
+            self.assertEqual(client.post(NOTE, headers=headers, json=confirmed).status_code, 200)
+            self.assertEqual(client.get(NOTE).json()["text"], "")
+            retained = client.get("/api/points").json()["points"]
+            self.assertEqual({point["id"] for point in retained}, {whole["id"], part["id"]})
+            for point in retained:
+                self.assertTrue(point["lit"])
+                self.assertEqual(point["bindings"][0]["state"], "missing")
 
     def test_origin_and_csrf_checked_before_mutation(self):
         with self.client() as client:

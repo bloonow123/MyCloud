@@ -4,13 +4,15 @@ import type { EditorView } from '@codemirror/view'
 import {
   AlignLeft, ArrowLeft, Bold, BookCopy, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CodeXml,
   Download, FilePlus2, FileText, LogOut, Plus, Heading1, Heading2, ImagePlus,
-  Italic, Keyboard, Link2, List, Maximize2, Minimize2, Notebook, PanelLeft,
+  Italic, Keyboard, Link2, List, Maximize2, Minimize2, Network, Notebook, PanelLeft,
   Redo2, Save, Search, Files, Sigma, SquareCode, Table2, TextQuote, Trash2, Undo2, X,
 } from '@lucide/vue'
 import { createEditor, outline, pageLink, type Heading, type Tool } from './editor'
 import { openSession, type Backlink, type Session } from './session'
 import { refreshEmbeds } from './live'
 import ReferenceDialog from './ReferenceDialog.vue'
+import Knowledge from './Knowledge.vue'
+import { usePoints, type Binding } from './points'
 import PageTree from './PageTree.vue'
 import PageDialog from './PageDialog.vue'
 import OrganizeDialog from './OrganizeDialog.vue'
@@ -44,6 +46,20 @@ const tools: {id:Action, name:string, icon:typeof Bold, start?:boolean}[] = [
   {id:'find',name:'查找  Ctrl+F',icon:Search,start:true},
 ]
 const tree = usePageTree()
+const graph = usePoints()
+const knowledge = ref<InstanceType<typeof Knowledge>>()
+const cloud = ref(false)
+const openedMap = ref(false)
+const selectedPoint = ref<string>()
+const lastView = 'mycloud:view:'+JSON.stringify([account.value!.library,account.value!.username])
+function preferMap() {
+  try { return localStorage.getItem(lastView)!=='notes' }
+  catch { return true }
+}
+function rememberView() {
+  try { localStorage.setItem(lastView,cloud.value ? 'map' : 'notes') }
+  catch { /* The URL still identifies the current view. */ }
+}
 const {notes, byId, busy, pending, warning, retry} = tree
 const pageDialog = ref<InstanceType<typeof PageDialog>>()
 const organizer = ref<InstanceType<typeof OrganizeDialog>>()
@@ -87,7 +103,8 @@ const readOnly = computed(()=>removed.value || awaitingChange.value)
 const ancestors = computed(() => tree.path(current.value?.id || null).slice(0,-1))
 const children = computed(() => notes.value.filter(n=>n.parent===current.value?.id))
 const dirtyIds = computed(() => new Set([...sessions.values()].filter(s=>s.status!=='clean').map(s=>s.id)))
-watch(title, value => { if (account.value) document.title = value + ' · MyCloud' })
+const windowTitle = computed(()=>(cloud.value?'知识云图':title.value)+' · MyCloud')
+watch(windowTitle,value=>{ if (account.value) document.title=value })
 watch(current, async () => {
   childList.value = false
   await nextTick()
@@ -113,7 +130,7 @@ const editor = () => current.value ? editors.get(current.value.id) : undefined
 const lookup = shallowRef<{ origin?:Session; message:string; restore?:()=>void }>()
 const leaving = ref(false)
 useVisits(() => {
-  if (!account.value || readOnly.value || searching.value || managing.value || confirming.value || leaving.value
+  if (!account.value || cloud.value || readOnly.value || searching.value || managing.value || confirming.value || leaving.value
       || current.value?.status === 'recovery') return
   return current.value?.id
 })
@@ -226,6 +243,7 @@ async function select(id:string, replace=false, hit?:Destination) {
         }
       }
     }
+    rememberView()
     const hash = '#' + id
     if (replace) window.history.replaceState(null,'',hash)
     else if (location.hash !== hash) window.history.pushState(null,'',hash)
@@ -249,21 +267,59 @@ function backToReading() {
   if (trail?.restore) trail.restore()
   else if (trail?.origin) void select(trail.origin.id)
 }
+function pointHash() { return '#map/'+(selectedPoint.value || '') }
+
+function showCloud(id=selectedPoint.value, replace=false) {
+  if (!account.value || inDialog()) return
+  navigation++
+  waiting.value=''
+  void current.value?.flush()
+  openedMap.value = cloud.value = true
+  selectedPoint.value=id || undefined
+  rememberView()
+  if (replace) window.history.replaceState(null,'',pointHash())
+  else if (location.hash!==pointHash()) window.history.pushState(null,'',pointHash())
+}
+
+function choosePoint(id?:string) {
+  selectedPoint.value=id
+  if (cloud.value) window.history.replaceState(null,'',pointHash())
+}
+
+async function showNotes(binding?:Binding, destination?:string, replace=false) {
+  cloud.value = false
+  rememberView()
+  await nextTick()
+  if (cloud.value || !account.value) return
+  if (binding) await openLine(binding.note,binding.revision,binding.start)
+  else {
+    const id = destination || current.value?.id || notes.value[0]?.id
+    if (id) await select(id,replace)
+    else window.history.replaceState(null,'','/')
+  }
+  editor()?.view.requestMeasure()
+  refreshVisible()
+}
+
 function historyChanged(){
   if (!account.value) return
   if (inDialog()) {
-    window.history.replaceState(null,'',current.value ? '#'+current.value.id : '/')
+    window.history.replaceState(null,'',cloud.value ? pointHash() : current.value ? '#'+current.value.id : '/')
     return
   }
   const id = location.hash.slice(1)
-  if (id) void select(id,true)
+  if (id.startsWith('map/')) showCloud(id.slice(4),true)
+  else if (cloud.value) void showNotes(undefined,id,true)
+  else if (id) void select(id,true)
 }
 async function start(){
   try {
     await tree.refresh()
     const id = location.hash.slice(1)
     error.value = ''
-    if (notes.value.length) await select(byId.value.has(id) ? id : notes.value[0].id,true)
+    if (id.startsWith('map/') || (!id && notes.value.length && !pending.value && preferMap())) {
+      showCloud(id.slice(4),true)
+    } else if (notes.value.length) await select(byId.value.has(id) ? id : notes.value[0].id,true)
     else window.history.replaceState(null,'','/')
   } catch { error.value = '无法打开工作区，请检查服务或网络。' }
 }
@@ -298,7 +354,7 @@ async function checkTree() {
 const updates = new BroadcastChannel('mycloud-references')
 function refreshVisible() {
   const active = editor()
-  if (active && account.value && !document.hidden) refreshEmbeds(active.view)
+  if (active && !cloud.value && account.value && !document.hidden) refreshEmbeds(active.view)
 }
 updates.onmessage = event => {
   if (event.data==='tree' && account.value) void tree.refresh().catch(()=>warn('页面树已变化，请重新核对。'))
@@ -550,6 +606,13 @@ function download(){
 function onKey(e:KeyboardEvent){
   if (!account.value || e.isComposing) return
   const mod=e.ctrlKey || e.metaKey
+  if (cloud.value) {
+    if (mod && e.key.toLowerCase()==='s') e.preventDefault()
+    if (inDialog()) return
+    if (mod && e.key.toLowerCase()==='k') { e.preventDefault(); knowledge.value?.focus() }
+    if (e.key==='Escape') void showNotes()
+    return
+  }
   if (mod && e.key.toLowerCase()==='s') {
     e.preventDefault()
     if (!inDialog() && !closingBusy.value) save()
@@ -576,13 +639,13 @@ function beforeUnload(e:BeforeUnloadEvent) {
   e.returnValue=true
 }
 const hasUnsaved = computed(()=>[...sessions.values()].some(s=>s.status!=='clean' && s.status!=='recovery'))
-watch(()=>hasUnsaved.value || tree.onlyInMemory.value, dirty => {
+watch(()=>hasUnsaved.value || tree.onlyInMemory.value || graph.onlyInMemory.value, dirty => {
   if (dirty) window.addEventListener('beforeunload',beforeUnload)
   else window.removeEventListener('beforeunload',beforeUnload)
 })
 async function signOut() {
   if (leaving.value) return
-  if (tree.onlyInMemory.value && !window.confirm('页面树操作尚未核实，退出会丢失本机核对标识。仍要退出吗？')) return
+  if ((tree.onlyInMemory.value || graph.onlyInMemory.value) && !window.confirm('操作尚未核实，退出会丢失本机核对标识。仍要退出吗？')) return
   if (hasUnsaved.value && !window.confirm('未保存的内容将作为草稿保留在本机，不会发布。确定退出登录？')) return
   leaving.value = true
   try {
@@ -591,6 +654,7 @@ async function signOut() {
       warn('无法保留本机草稿。请先保存或导出未保存的内容。')
       return
     }
+    rememberView()
     await logout()
     window.removeEventListener('beforeunload',beforeUnload)
     window.history.replaceState(null, '', '/')
@@ -606,7 +670,8 @@ onDeactivated(() => {
   flushAll()
 })
 onActivated(() => {
-  document.title = title.value + ' · MyCloud'
+  document.title = windowTitle.value
+  if (cloud.value) return
   if (current.value) { editor()?.view.requestMeasure(); refreshVisible() }
   else void start()
 })
@@ -634,9 +699,10 @@ onUnmounted(()=>{
 
 <template>
   <div class="workspace" :inert="leaving" :class="{focusMode}">
-    <button v-if="!hidden && !focusMode" class="scrim" aria-label="关闭导航" @click="hidden=true"></button>
-    <aside v-show="!hidden && !focusMode">
+    <button v-if="!cloud && !hidden && !focusMode" class="scrim" aria-label="关闭导航" @click="hidden=true"></button>
+    <aside v-show="!cloud && !hidden && !focusMode">
       <div class="brand"><img src="/static/cloud.svg" alt="">MyCloud</div>
+      <button class="open-map" @click="showCloud()"><Network/>知识云图</button>
       <button class="quick-open" @click="searchDialog?.open()"><Search/>全局搜索<kbd>Ctrl K</kbd></button>
       <PageTree :notes="notes" :active="current?.id" :dirty="dirtyIds" :busy="busy || !!pending"
         @select="select" @refresh="refreshTree" @create="parent=>pageDialog?.open({kind:'create',parent})"
@@ -656,7 +722,9 @@ onUnmounted(()=>{
       <button class="hotkeys" @click="display('shortcuts')"><Keyboard/>快捷键</button>
       <button class="hotkeys" :title="account?.username" @click="signOut"><LogOut/>退出登录</button>
     </aside>
-    <main>
+    <Knowledge v-if="openedMap" v-show="cloud" ref="knowledge" :visible="cloud" :model="graph" :tree="tree"
+      :selected="selectedPoint" @select="choosePoint" @back="showNotes()" @logout="signOut" @read="item=>showNotes(item)" @repaired="published"/>
+    <main v-show="!cloud">
       <header>
         <button v-if="!focusMode" class="icon" title="切换侧栏" aria-label="切换侧栏" @click="hidden=!hidden"><PanelLeft/></button>
         <span v-if="focusMode" class="crumb">{{ title }}</span>
@@ -695,6 +763,10 @@ onUnmounted(()=>{
             @mousedown.prevent @click="tool(item.id)"><component :is="item.icon"/></button>
         </template>
         <input ref="picker" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden @change="attach">
+      </div>
+      <div v-if="graph.pending.value || graph.warning.value" role="alert" class="notice">
+        <CircleAlert/>{{ graph.warning.value || '知识点变更结果待核。' }}
+        <button @click="showCloud()">前往知识云图</button>
       </div>
       <div v-if="pending && !busy || warning" role="alert" class="notice">
         <CircleAlert/>
@@ -760,13 +832,14 @@ onUnmounted(()=>{
         <span class="status" :class="current.status" aria-live="polite">
           <CircleCheck v-if="current.status==='clean'"/><i v-else></i>{{ label }}
         </span>
+        <button v-if="selectedPoint" @click="showCloud()"><Network/>返回云图</button>
         <button class="links-trigger" @click="showBacklinks"><Link2/>反向链接</button>
         <span class="stat">{{ current.text.length.toLocaleString() }} 字符</span>
         <span>行 {{ line }}，列 {{ column }}</span>
         <button class="icon" title="下载 Markdown 正文（不含附图）" aria-label="下载 Markdown 正文" @click="download"><Download/></button>
       </footer>
     </main>
-    <SearchDialog ref="searchDialog" :tree="tree" @active="searching=$event" @pick="hit=>select(hit.id,false,hit)"/>
+    <SearchDialog ref="searchDialog" :tree="tree" @point="id=>showCloud(id)" @active="searching=$event" @pick="hit=>select(hit.id,false,hit)"/>
     <OrganizeDialog ref="organizer" :tree="tree" :unsafe="dirtyIds" @active="managing=$event" @completed="organized"/>
     <PageDialog ref="pageDialog" :tree="tree" @active="managing=$event" @created="created"/>
     <ReferenceDialog ref="referenceDialog" :tree="tree" @active="managing=$event"
@@ -790,13 +863,15 @@ onUnmounted(()=>{
           <p v-if="linkStatus">{{ linkStatus }}</p>
           <div class="link-list">
             <button v-for="(item,i) in backlinks" :key="i" @click="openLine(item.id,item.revision,item.line)">
-              <span>{{ item.title }}</span><small>{{ item.embed?'嵌入':'链接' }} · 第 {{ item.line+1 }} 行</small>
+              <span>{{ item.title }}</span>
+              <small v-if="item.point">知识点 · {{ item.anchor ? '第 '+(item.line+1)+' 行' : '整页' }}</small>
+              <small v-else>{{ item.embed?'嵌入':'链接' }} · 第 {{ item.line+1 }} 行</small>
             </button>
           </div>
         </template>
         <template v-else-if="dialog==='impact'">
           <h2>保存会影响现有引用</h2>
-          <p>以下 {{ current?.impact?.items.length }} 处引用将失效或需要重新定位。继续保存不会删除引用页。</p>
+          <p>以下 {{ current?.impact?.items.length }} 处引用或知识点依据将失效或需要重新定位。继续保存不会删除引用页或知识点。</p>
           <div class="link-list">
             <div v-for="(item,i) in current?.impact?.items" :key="i">
               <span>{{ item.title }}</span><small>{{ item.embed?'嵌入':'链接' }} · 第 {{ item.line+1 }} 行</small>

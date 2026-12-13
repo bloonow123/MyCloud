@@ -100,7 +100,8 @@ def _prepare(store, db, note, start, *, change=None, child="preview"):
     title = db.execute("SELECT title FROM active_notes WHERE id=?", (note,)).fetchone()[0]
     info = dict(library=store.library, treeVersion=tree.version(db), id=note, title=title,
                 revision=row["revision"], start=start, end=end, label=label,
-                backlinks=references.backlinks(store, db, note), blocked=None)
+                backlinks=references.backlinks(store, db, note) + references.point_links(db, note),
+                blocked=None)
 
     # Boundaries are LF line numbers. Keep the original bytes inside the
     # section and the separator after it, including mixed CRLF/LF documents.
