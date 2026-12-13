@@ -3,7 +3,7 @@ import { computed, nextTick, onDeactivated, reactive, ref, watch } from 'vue'
 import { QMenu } from 'quasar'
 import {
   ArrowDown, ArrowUp, ChevronDown, ChevronRight, Ellipsis, FileText,
-  FolderInput, FolderOpen, Plus, RefreshCw, SquarePen,
+  FolderInput, FolderOpen, Plus, RefreshCw, SquarePen, FileOutput, Trash2,
 } from '@lucide/vue'
 
 import type { Page } from './tree'
@@ -20,6 +20,7 @@ const emit = defineEmits<{
   rename: [id: string]
   move: [id: string]
   reorder: [id: string, direction: -1 | 1]
+  organize: [mode:'extract'|'delete', id:string]
 }>()
 
 const nav = ref<HTMLElement>()
@@ -96,12 +97,14 @@ onDeactivated(() => { menu.value = undefined })
           :aria-expanded="menu === page.id" @click="menu = menu === page.id ? undefined : page.id">
           <Ellipsis/>
           <QMenu v-if="menu === page.id" :model-value="true" no-parent-event auto-close
-            anchor="bottom end" self="top end" :offset="[0,4]" @hide="menu = undefined">
+            anchor="bottom end" self="top end" :offset="[0,4]" @before-hide="menu = undefined">
             <div class="page-menu">
               <button @click="emit('rename', page.id)"><SquarePen/>重命名</button>
               <button @click="emit('move', page.id)"><FolderInput/>移动到…</button>
               <button :disabled="first" @click="emit('reorder', page.id, -1)"><ArrowUp/>上移</button>
               <button :disabled="last" @click="emit('reorder', page.id, 1)"><ArrowDown/>下移</button>
+              <button @click="emit('organize','extract',page.id)"><FileOutput/>提取章节</button>
+              <button class="remove" @click="emit('organize','delete',page.id)"><Trash2/>删除页面</button>
             </div>
           </QMenu>
         </button>
@@ -140,4 +143,6 @@ nav { flex:none; overflow:auto; max-height:clamp(36px, 43dvh, 100% - 275px); mar
 .page-menu button { justify-content:flex-start; font-size:13px; gap:10px }
 .page-menu svg { width:15px; color:var(--muted) }
 .page-menu button:nth-child(3) { margin-top:5px }
+.page-menu .remove { color:#b03636; margin-top:4px }
+.page-menu .remove svg { color:inherit }
 </style>

@@ -1,4 +1,5 @@
 """Read saved Markdown links, expand embeds, and verify a detached copy."""
+from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -90,12 +91,30 @@ def image_names(text):
     return {link.image for link in _tokens(_lines(text)) if link.image}
 
 
+def check_new_links(db, old, new):
+    """A draft may predate deletion. Existing broken entries remain editable."""
+    if ".md" not in new or new == old:
+        return
+    deleted = {row[0] for row in db.execute("SELECT id FROM notes WHERE deleted_at IS NOT NULL")}
+    if not deleted:
+        return
+
+    def broken(text):
+        return Counter((link.note, link.anchor, link.embed) for link in _tokens(_lines(text))
+                       if link.note in deleted)
+
+    incoming = broken(new)
+    if incoming and incoming - broken(old):
+        raise Problem(422, "新增的引用指向回收站中的页面，请先恢复来源或移除新引用")
+
+
 def backlinks(store, db, note):
     """Recheck against the caller's snapshot, including for destructive edits."""
-    tree.note_id(note)
+    if not db.execute("SELECT 1 FROM active_notes WHERE id=?", (tree.note_id(note),)).fetchone():
+        raise Problem(404, "页面不存在")
     result = []
     try:
-        for row in db.execute("SELECT id,title,revision FROM notes ORDER BY id"):
+        for row in db.execute("SELECT id,title,revision FROM active_notes ORDER BY id"):
             text = store._document(db, row["id"])["text"]
             if f"{note}.md" not in text:
                 continue
@@ -131,7 +150,7 @@ class _Expansion:
         return True
 
     def expand(self, note, anchor, path=()):
-        row = self.db.execute("SELECT title,revision FROM notes WHERE id=?", (note,)).fetchone()
+        row = self.db.execute("SELECT title,revision FROM active_notes WHERE id=?", (note,)).fetchone()
         result = dict(id=note, title=row["title"] if row else note, revision=row["revision"] if row else None,
                       anchor=anchor, start=None, end=None, state="ok", parts=[], token=None)
         self.nodes -= 1

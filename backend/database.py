@@ -15,7 +15,7 @@ class Problem(Exception):
 
 DATABASE = "mycloud.sqlite3"
 APPLICATION = 0x4D59434C  # MYCL
-VERSION = 5
+VERSION = 6
 
 
 def checked(path: Path, *, directory=False) -> Path:
@@ -124,6 +124,28 @@ def _apply(db, version):
                 state TEXT NOT NULL CHECK(state IN ('ok','missing','unresolved'))
             )""")
             db.execute("CREATE INDEX anchor_source ON anchors(note,state)")
+        elif version == 6:
+            db.execute("ALTER TABLE notes ADD COLUMN deleted_at TEXT")
+            db.execute("CREATE VIEW active_notes AS SELECT * FROM notes WHERE deleted_at IS NULL")
+            db.execute("DROP INDEX sibling_titles")
+            db.execute("""CREATE UNIQUE INDEX sibling_titles ON notes(ifnull(parent,''),title)
+                          WHERE deleted_at IS NULL""")
+            db.execute("""CREATE TABLE operations_v6(
+                request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
+                action TEXT NOT NULL DEFAULT 'save' CHECK(
+                    action IN ('save','create','rename','move','delete','restore','extract')),
+                note TEXT REFERENCES notes(id), revision INTEGER, tree_version INTEGER UNIQUE,
+                pending TEXT, UNIQUE(note,revision),
+                CHECK ((action='save') = (revision IS NOT NULL)),
+                CHECK ((action='save') = (tree_version IS NULL)),
+                CHECK (pending IS NULL OR action IN ('save','create','extract')),
+                CHECK ((note IS NULL) = (action IN ('create','extract') AND pending IS NOT NULL))
+            )""")
+            db.execute("""INSERT INTO operations_v6
+                          SELECT request,fingerprint,action,note,revision,tree_version,pending FROM operations""")
+            db.execute("DROP TABLE operations")
+            db.execute("ALTER TABLE operations_v6 RENAME TO operations")
+            db.execute("CREATE INDEX unfinished ON operations(request) WHERE pending IS NOT NULL")
         else:
             raise Problem(503, "工作区升级步骤不存在")
         db.execute(f"PRAGMA user_version={version}")
@@ -171,6 +193,11 @@ def inspect(db):
         if db.execute("""SELECT 1 FROM anchors a JOIN notes n ON n.id=a.note
                          WHERE a.state='ok' AND a.revision<>n.revision LIMIT 1""").fetchone():
             raise Problem(503, "锚点与正文版本不一致")
+    if version >= 6:
+        db.execute("SELECT deleted_at FROM active_notes LIMIT 0")
+        if db.execute("""SELECT 1 FROM active_notes n JOIN notes p ON p.id=n.parent
+                         WHERE p.deleted_at IS NOT NULL LIMIT 1""").fetchone():
+            raise Problem(503, "页面树包含已移入回收站的父页")
     db.execute("SELECT request,fingerprint,note,revision,pending FROM operations LIMIT 0")
     db.execute("SELECT name FROM assets LIMIT 0")
     return version, tuple(identity)

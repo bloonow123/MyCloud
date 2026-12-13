@@ -5,7 +5,7 @@ import {
   AlignLeft, ArrowLeft, Bold, BookCopy, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CodeXml,
   Download, FilePlus2, FileText, LogOut, Plus, Heading1, Heading2, ImagePlus,
   Italic, Keyboard, Link2, List, Maximize2, Minimize2, Notebook, PanelLeft,
-  Redo2, Save, Search, Files, Sigma, SquareCode, Table2, TextQuote, Undo2, X,
+  Redo2, Save, Search, Files, Sigma, SquareCode, Table2, TextQuote, Trash2, Undo2, X,
 } from '@lucide/vue'
 import { createEditor, outline, pageLink, type Heading, type Tool } from './editor'
 import { openSession, type Backlink, type Session } from './session'
@@ -13,10 +13,11 @@ import { refreshEmbeds } from './live'
 import ReferenceDialog from './ReferenceDialog.vue'
 import PageTree from './PageTree.vue'
 import PageDialog from './PageDialog.vue'
+import OrganizeDialog from './OrganizeDialog.vue'
 import SearchDialog from './SearchDialog.vue'
 import { clearHighlight, locate, type Destination } from './searchNavigation'
 import { useVisits } from './visits'
-import { usePageTree } from './tree'
+import { usePageTree, type Change } from './tree'
 import { account, authorized, logout } from './access'
 import 'katex/dist/katex.min.css'
 
@@ -45,6 +46,7 @@ const tools: {id:Action, name:string, icon:typeof Bold, start?:boolean}[] = [
 const tree = usePageTree()
 const {notes, byId, busy, pending, warning, retry} = tree
 const pageDialog = ref<InstanceType<typeof PageDialog>>()
+const organizer = ref<InstanceType<typeof OrganizeDialog>>()
 const searchDialog = ref<InstanceType<typeof SearchDialog>>()
 const searching = ref(false)
 const managing = ref(false)
@@ -74,7 +76,14 @@ const outlinePane = ref<HTMLElement>()
 const line = ref(1)
 const column = ref(1)
 const topLine = ref(1)
-const title = computed(() => byId.value.get(current.value?.id || '')?.title || '我的笔记')
+const tabTitle = (id:string) => byId.value.get(id)?.title ?? '已移入回收站'
+const title = computed(() => current.value ? tabTitle(current.value.id) : '我的笔记')
+const removed = computed(()=>!!current.value && !byId.value.has(current.value.id))
+const awaitingChange = computed(()=>{
+  const change = pending.value?.command
+  return (change?.action==='extract' || change?.action==='delete') && change.id===current.value?.id
+})
+const readOnly = computed(()=>removed.value || awaitingChange.value)
 const ancestors = computed(() => tree.path(current.value?.id || null).slice(0,-1))
 const children = computed(() => notes.value.filter(n=>n.parent===current.value?.id))
 const dirtyIds = computed(() => new Set([...sessions.values()].filter(s=>s.status!=='clean').map(s=>s.id)))
@@ -104,7 +113,7 @@ const editor = () => current.value ? editors.get(current.value.id) : undefined
 const lookup = shallowRef<{ origin?:Session; message:string; restore?:()=>void }>()
 const leaving = ref(false)
 useVisits(() => {
-  if (!account.value || searching.value || managing.value || confirming.value || leaving.value
+  if (!account.value || readOnly.value || searching.value || managing.value || confirming.value || leaving.value
       || current.value?.status === 'recovery') return
   return current.value?.id
 })
@@ -178,8 +187,8 @@ async function select(id:string, replace=false, hit?:Destination) {
   waiting.value = id
   error.value = ''
   try {
-    if (!byId.value.has(id)) await tree.refresh()
-    if (!byId.value.has(id)) throw new Error('找不到链接指向的页面。')
+    if (!byId.value.has(id) && !sessions.has(id)) await tree.refresh()
+    if (!byId.value.has(id) && !sessions.has(id)) throw new Error('找不到链接指向的页面，可能已移入回收站。')
     if (ticket !== navigation) return
     const old = current.value
     if (old?.id !== id) {
@@ -253,7 +262,9 @@ async function start(){
   try {
     await tree.refresh()
     const id = location.hash.slice(1)
-    await select(byId.value.has(id) ? id : notes.value[0].id,true)
+    error.value = ''
+    if (notes.value.length) await select(byId.value.has(id) ? id : notes.value[0].id,true)
+    else window.history.replaceState(null,'','/')
   } catch { error.value = '无法打开工作区，请检查服务或网络。' }
 }
 async function refreshTree() {
@@ -276,7 +287,9 @@ async function checkTree() {
   try {
     const result = await tree.submit()
     if (!result) return
-    if (result.command.action === 'create') {
+    if (['delete','restore','extract'].includes(result.command.action)) {
+      await organized(result.command,result.id)
+    } else if (result.command.action === 'create') {
       await select(result.id)
       warn('已确认新页面。如需正文链接，请在原页使用「插入引用」。')
     } else warn('已确认页面树变更')
@@ -287,7 +300,10 @@ function refreshVisible() {
   const active = editor()
   if (active && account.value && !document.hidden) refreshEmbeds(active.view)
 }
-updates.onmessage = refreshVisible
+updates.onmessage = event => {
+  if (event.data==='tree' && account.value) void tree.refresh().catch(()=>warn('页面树已变化，请重新核对。'))
+  refreshVisible()
+}
 function published() {
   if (!account.value) return
   refreshVisible()
@@ -324,6 +340,7 @@ function repair(id:string,anchor:string) {
   void referenceDialog.value?.open({mode:'repair',id,anchor})
 }
 async function openReference(id:string, anchor?:string) {
+  if (sessions.has(id) && !byId.value.has(id)) return warn('来源页不在页面树中，请先核对回收站。')
   if (!anchor) return select(id)
   const ticket = ++navigation
   try {
@@ -375,6 +392,48 @@ async function created(id:string, link:boolean) {
   await select(id)
 }
 
+function releaseTab(s:Session) {
+  if (current.value===s) {
+    window.clearTimeout(outlineTimer)
+    current.value = undefined
+    headings.value = []
+  }
+  sessions.delete(s.id)
+  if (!current.value || lookup.value?.origin===s) lookup.value = undefined
+  editors.get(s.id)?.destroy()
+  editors.delete(s.id)
+  s.dispose()
+}
+
+async function organized(change:Change, resultId:string) {
+  if (change.action!=='extract' && change.action!=='restore' && change.action!=='delete') return
+  const old = sessions.get(change.id)
+  const active = old && current.value===old
+  // A recovered receipt may arrive after the user has edited a different
+  // revision. Never replace an editor holding a draft or an unresolved write.
+  if (old?.status==='clean') releaseTab(old)
+  updates.postMessage('tree')
+  refreshVisible()
+  if (change.action==='delete') {
+    if (active && !current.value) {
+      focusMode.value = false
+      const next = [...sessions.keys()].find(id=>byId.value.has(id)) ?? notes.value[0]?.id
+      if (next) await select(next,true)
+      else window.history.replaceState(null,'','/')
+    }
+    warn('已移入回收站，子页面与附件已保留。')
+    return
+  }
+  if (change.action==='extract' && active && !current.value && byId.value.has(change.id)) {
+    await select(change.id,true)
+    if (!sessions.has(change.id) || current.value!==sessions.get(change.id)) return
+  }
+  if (byId.value.has(resultId)) await select(resultId)
+  if (change.action==='restore' && old && old.status!=='clean') {
+    warn('页面已恢复。原输入仍在，保存前请对照当前版本。')
+  } else warn(change.action==='extract' ? '已提取章节，原位置已换成子页链接。' : '已恢复页面。')
+}
+
 function askClose(id:string) {
   const s = sessions.get(id)
   if (!s || closingBusy.value) return
@@ -400,16 +459,7 @@ async function closeTab(choice:'save'|'keep'|'discard') {
     const ids = [...sessions.keys()]
     const index = ids.indexOf(s.id)
     const next = ids[index+1] || ids[index-1]
-    if (current.value===s) {
-      window.clearTimeout(outlineTimer)
-      current.value = undefined
-      headings.value = []
-    }
-    sessions.delete(s.id)
-    if (current.value === undefined || lookup.value?.origin===s) lookup.value = undefined
-    editors.get(s.id)?.destroy()
-    editors.delete(s.id)
-    s.dispose()
+    releaseTab(s)
     closing.value = undefined
     modal.value?.close()
     if (!current.value) {
@@ -451,7 +501,7 @@ function jump(n:number) {
   editor()?.jump(n)
 }
 function save() {
-  if (!current.value || editor()?.view.composing) return
+  if (!current.value || editor()?.view.composing || (readOnly.value && current.value.status!=='unknown')) return
   if (current.value.status === 'clean') warn('当前内容已保存')
   else if (current.value.status === 'conflict') display('compare')
   else if (current.value.impact) display('impact')
@@ -511,7 +561,7 @@ function onKey(e:KeyboardEvent){
     void searchDialog.value?.open()
     return
   }
-  if (!current.value || current.value.status==='recovery') return
+  if (!current.value || readOnly.value || current.value.status==='recovery') return
   // CodeMirror binds Mod-/ to toggling comments. Never let a view switch edit text.
   if (mod && e.key==='/') { e.preventDefault(); e.stopPropagation(); mode(!source.value) }
   if (mod && e.key.toLowerCase()==='f') {e.preventDefault(); e.stopPropagation(); tool('find')}
@@ -591,7 +641,7 @@ onUnmounted(()=>{
       <PageTree :notes="notes" :active="current?.id" :dirty="dirtyIds" :busy="busy || !!pending"
         @select="select" @refresh="refreshTree" @create="parent=>pageDialog?.open({kind:'create',parent})"
         @rename="id=>pageDialog?.open({kind:'rename',id})" @move="id=>pageDialog?.open({kind:'move',id})"
-        @reorder="reorder"/>
+        @reorder="reorder" @organize="(mode,id)=>organizer?.open({mode,id})"/>
       <div class="rule"></div>
       <button class="side-label" :aria-expanded="outlineOpen" @click="outlineOpen=!outlineOpen">
         <AlignLeft/>文章大纲<component :is="outlineOpen ? ChevronDown : ChevronRight"/>
@@ -602,6 +652,7 @@ onUnmounted(()=>{
           :title="h.text" :style="{paddingLeft:(12 + 13*(h.level-1))+'px'}"
           @click="jump(h.line)">{{ h.text }}</button>
       </div>
+      <button class="hotkeys" :disabled="busy || !!pending" @click="organizer?.open({mode:'trash'})"><Trash2/>回收站</button>
       <button class="hotkeys" @click="display('shortcuts')"><Keyboard/>快捷键</button>
       <button class="hotkeys" :title="account?.username" @click="signOut"><LogOut/>退出登录</button>
     </aside>
@@ -612,12 +663,12 @@ onUnmounted(()=>{
         <template v-else>
           <div ref="tabs" class="tabs" role="tablist" aria-label="已打开的页面">
             <div class="tab" v-for="[id] in sessions" :key="id" :class="{chosen:id===current?.id}">
-              <button role="tab" :aria-selected="id===current?.id" :aria-label="byId.get(id)?.title"
+              <button role="tab" :aria-selected="id===current?.id" :aria-label="tabTitle(id)"
                 :title="tree.path(id).map(n=>n.title).join(' / ')" @click="select(id)">
                 <i v-if="dirtyIds.has(id)" title="未保存"></i><FileText v-else/>
-                <span>{{ byId.get(id)?.title }}</span>
+                <span>{{ tabTitle(id) }}</span>
               </button>
-              <button class="close-tab" :aria-label="'关闭：'+byId.get(id)?.title"
+              <button class="close-tab" :aria-label="'关闭：'+tabTitle(id)"
                 @click="askClose(id)"><X/></button>
             </div>
           </div>
@@ -631,7 +682,7 @@ onUnmounted(()=>{
           </div>
           <button class="icon" :title="focusMode?'退出专注  Esc':'专注写作'" aria-label="切换专注写作" @click="toggleFocus"><component :is="focusMode?Minimize2:Maximize2"/></button>
           <button class="save" title="Ctrl+S" @click="save"
-            :disabled="!current || current.status==='saving' || current.status==='recovery'">
+            :disabled="!current || current.status==='saving' || current.status==='recovery' || (readOnly && current.status!=='unknown')">
             <Save/>{{ current?.status==='unknown' ? current.retry?'重试原保存':'核对结果' : current?.status==='conflict'?'对照版本':'保存' }}
           </button>
         </div>
@@ -640,7 +691,7 @@ onUnmounted(()=>{
         <template v-for="item in tools" :key="item.id">
           <span v-if="item.start" class="split"></span>
           <button class="icon" :title="item.name" :aria-label="item.name"
-            :disabled="!current || current.status==='recovery' || (item.id==='child' && (busy || !!pending))"
+            :disabled="!current || readOnly || current.status==='recovery' || (item.id==='child' && (busy || !!pending))"
             @mousedown.prevent @click="tool(item.id)"><component :is="item.icon"/></button>
         </template>
         <input ref="picker" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden @change="attach">
@@ -659,7 +710,7 @@ onUnmounted(()=>{
       </div>
       <div v-if="lookup" class="lookup-bar">
         <button v-if="lookup.origin && (lookup.origin!==current || lookup.restore)" @click="backToReading">
-          <ArrowLeft/><span>{{ lookup.origin===current ? '返回原位置' : '返回「'+byId.get(lookup.origin.id)?.title+'」' }}</span>
+          <ArrowLeft/><span>{{ lookup.origin===current ? '返回原位置' : '返回「'+tabTitle(lookup.origin.id)+'」' }}</span>
         </button>
         <span>{{ lookup.message }}</span>
         <button @click="searchDialog?.open()">继续搜索</button>
@@ -671,11 +722,16 @@ onUnmounted(()=>{
         <button @click="download">下载正文</button>
         <button v-if="current.status==='conflict'" @click="display('compare')">对照原文</button>
       </div>
+      <div v-if="removed || awaitingChange" class="notice" role="alert">
+        <CircleAlert/><span>{{ removed ? '此页已不在页面树中。当前内容仍保留，可下载正文或到回收站恢复。' : '整理结果待核对，暂时停止编辑来源页。' }}</span>
+        <button @click="download">下载当前正文</button>
+      </div>
       <section class="paper">
-        <div ref="container" class="editors" :inert="current?.status==='recovery'"></div>
+        <div ref="container" class="editors" :inert="readOnly || current?.status==='recovery'"></div>
         <div class="empty" v-if="error">{{ error }}<button @click="start">重试</button></div>
-        <div class="empty" v-else-if="!current && !waiting && notes.length">
-          <button @click="searchDialog?.open()"><Search/>打开页面</button>
+        <div class="empty" v-else-if="!current && !waiting && tree.version.value">
+          <button v-if="notes.length" @click="searchDialog?.open()"><Search/>打开页面</button>
+          <button v-else :disabled="busy || !!pending" @click="organizer?.open({mode:'trash'})"><Trash2/>从回收站恢复</button>
           <button @click="pageDialog?.open({kind:'create',parent:null})" :disabled="busy || !!pending"><Plus/>新建页面</button>
         </div>
         <div v-if="current?.status==='recovery'" class="restore">
@@ -711,6 +767,7 @@ onUnmounted(()=>{
       </footer>
     </main>
     <SearchDialog ref="searchDialog" :tree="tree" @active="searching=$event" @pick="hit=>select(hit.id,false,hit)"/>
+    <OrganizeDialog ref="organizer" :tree="tree" :unsafe="dirtyIds" @active="managing=$event" @completed="organized"/>
     <PageDialog ref="pageDialog" :tree="tree" @active="managing=$event" @created="created"/>
     <ReferenceDialog ref="referenceDialog" :tree="tree" @active="managing=$event"
       @copied="warn('已复制 Markdown 引用入口')"
@@ -722,6 +779,7 @@ onUnmounted(()=>{
         <template v-if="dialog==='shortcuts'">
           <h2>键盘快捷键</h2>
           <div class="shortcut" v-for="[action,keys] in [
+            ['正文分段 / 段内换行','Enter / Shift + Enter'],
             ['插入链接或嵌入','[['],['全局搜索与最近访问','Ctrl + K'],['跳转到页面链接','Ctrl + 点击'],
             ['手动保存','Ctrl + S'],['切换即时渲染 / 源码','Ctrl + /'],['页内查找','Ctrl + F'],
             ['粗体 / 斜体','Ctrl + B / I'],['撤销 / 重做','Ctrl + Z / Ctrl + Shift + Z'],['退出专注','Esc']
@@ -751,7 +809,7 @@ onUnmounted(()=>{
         </template>
         <template v-else-if="dialog==='close' && closing">
           <h2>关闭未保存的页面？</h2>
-          <p>「{{ byId.get(closing.id)?.title }}」的修改尚未确认。保留草稿后，可在本机再次打开时恢复。</p>
+          <p>「{{ tabTitle(closing.id) }}」的修改尚未确认。保留草稿后，可在本机再次打开时恢复。</p>
           <p v-if="closing.unresolved">原保存结果待核，不能放弃待核信息。</p>
           <p v-if="closeError" role="alert">{{ closeError }}</p>
           <div class="row">

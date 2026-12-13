@@ -11,7 +11,7 @@ import sqlite3
 from threading import Lock
 from uuid import uuid4
 
-from . import anchors, database, references, tree
+from . import anchors, database, references, trash, tree
 from .database import DATABASE, Problem, checked, connect, sync_dir
 from .search import SearchIndex
 
@@ -121,7 +121,13 @@ def workspace(root: Path):
                 version, identity = database.inspect(db)
                 store = Store(root, identity)
                 store._check_paths()
+                # Old pending saves and creates must finish before the snapshot.
+                # Pre-v6 workspaces had no trash; all their pages are active.
+                if version < 6:
+                    db.execute("CREATE TEMP VIEW active_notes AS SELECT * FROM main.notes")
                 store._recover(db)
+                if version < 6:
+                    db.execute("DROP VIEW temp.active_notes")
                 database.upgrade(root, db, version, identity)
         except (sqlite3.Error, OSError) as exc:
             raise Problem(503, "工作区打开或升级失败，未重新初始化") from exc
@@ -148,16 +154,24 @@ def _decode_assets(items):
     return result
 
 
-def _publish(target, batch, expected, old=None):
-    current = sha256(checked(target).read_bytes()).hexdigest() if target.exists() else None
+def _publication_stage(target, batch, expected, old=None):
+    """Verify the published or staged bytes without changing either file."""
+    current = sha256(target.read_bytes()).hexdigest() if checked(target).exists() else None
     if current == expected:
+        return None
+    staged = checked(target.with_name(f".{batch}-{target.name}"))
+    if current != old or not staged.is_file() or sha256(staged.read_bytes()).hexdigest() != expected:
+        raise Problem(503, "无法核实未完成的保存，文件已保留")
+    return staged
+
+
+def _publish(target, batch, expected, old=None):
+    staged = _publication_stage(target, batch, expected, old)
+    if staged is None:
         # A crash may have happened after the rename but before directory sync.
         if expected != old:
             sync_dir(target.parent)
         return
-    staged = checked(target.with_name(f".{batch}-{target.name}"))
-    if current != old or not staged.is_file() or sha256(staged.read_bytes()).hexdigest() != expected:
-        raise Problem(503, "无法核实未完成的保存，文件已保留")
     checked(target)
     os.replace(staged, target)
     sync_dir(target.parent)
@@ -194,10 +208,16 @@ class Store:
     def _recover(self, db):
         for row in db.execute("SELECT * FROM operations WHERE pending IS NOT NULL").fetchall():
             # v1 and v2 have only save intents; settle them before schema upgrade.
-            if "action" in row.keys() and row["action"] == "create":
+            action = row["action"] if "action" in row.keys() else "save"
+            if action == "create":
                 self._finish_create(db, row)
-            else:
+            elif action == "extract":
+                from . import extract
+                extract.finish(self, db, row)
+            elif action == "save":
                 self._finish(db, row)
+            else:
+                raise Problem(503, "未完成操作的类型无效")
 
     def _check_paths(self):
         for folder in (self.root / "notes", self.root / "notes/assets"):
@@ -237,7 +257,7 @@ class Store:
             if not isinstance(plan, dict):
                 raise ValueError()
             note = tree.note_id(row["note"])
-            base = db.execute("SELECT revision,digest FROM notes WHERE id=?", (note,)).fetchone()
+            base = db.execute("SELECT revision,digest FROM active_notes WHERE id=?", (note,)).fetchone()
             if db.execute("PRAGMA user_version").fetchone()[0] >= 5:
                 # The edit text is deliberately not journaled. The seal covers
                 # the derived coordinates needed even after the file was replaced.
@@ -266,7 +286,17 @@ class Store:
 
     def notes(self):
         with self._session() as db:
-            rows = db.execute("SELECT id,title,parent,position,revision FROM notes ORDER BY parent,position,id")
+            rows = db.execute("SELECT id,title,parent,position,revision FROM active_notes ORDER BY parent,position,id")
+            return dict(library=self.library, treeVersion=tree.version(db), notes=[dict(row) for row in rows])
+
+    def deletion_preview(self, note):
+        with self._session() as db:
+            return trash.preview(self, db, note)
+
+    def trash(self):
+        with self._session() as db:
+            rows = db.execute("""SELECT id,title,parent,deleted_at AS deletedAt,revision FROM notes
+                                 WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC,id""")
             return dict(library=self.library, treeVersion=tree.version(db), notes=[dict(row) for row in rows])
 
     def search(self, q, offset=0, limit=20):
@@ -275,14 +305,17 @@ class Store:
     def rebuild_search(self):
         return self.index.rebuild(self)
 
+    def _verified_body(self, note, digest):
+        body = checked(self.root / "notes" / (note + ".md")).read_bytes()
+        if sha256(body).hexdigest() != digest:
+            raise Problem(409, "笔记已被外部修改")
+        return body
+
     def _current(self, db, note):
-        row = db.execute("SELECT revision,digest FROM notes WHERE id=?", (tree.note_id(note),)).fetchone()
+        row = db.execute("SELECT revision,digest FROM active_notes WHERE id=?", (tree.note_id(note),)).fetchone()
         if not row:
             raise Problem(404, "笔记不存在")
-        body = checked(self.root / "notes" / (note + ".md")).read_bytes()
-        if sha256(body).hexdigest() != row["digest"]:
-            raise Problem(409, "笔记已被外部修改")
-        return row, body
+        return row, self._verified_body(note, row["digest"])
 
     def _document(self, db, note):
         row, body = self._current(db, note)
@@ -357,6 +390,9 @@ class Store:
         return row
 
     def change_tree(self, change):
+        if isinstance(change, dict) and change.get("action") == "extract":
+            from . import extract
+            return extract.submit(self, change)
         request, base = self._request(change)
         tree.validate(change)
         fingerprint = _tree_fingerprint(change)
@@ -378,7 +414,12 @@ class Store:
                 pending = json.dumps(dict(batch=batch, change=change))
             with db:
                 if not creating:
-                    tree.edit_metadata(db, change)
+                    if change["action"] == "delete":
+                        trash.delete(self, db, change)
+                    elif change["action"] == "restore":
+                        trash.restore(self, db, change)
+                    else:
+                        tree.edit_metadata(db, change)
                     db.execute("UPDATE library SET tree_version=?", (base + 1,))
                 db.execute("""INSERT INTO operations(request,fingerprint,action,note,tree_version,pending)
                               VALUES (?,?,?,?,?,?)""",
@@ -431,11 +472,15 @@ class Store:
             previous = self._previous(db, request, fingerprint)
             if previous:
                 return self._receipt(previous)
+            if db.execute("SELECT 1 FROM notes WHERE id=? AND deleted_at IS NOT NULL", (note,)).fetchone():
+                raise Problem(409, "页面已移入回收站，请保留草稿并核对后再保存")
             row, old = self._current(db, note)
             if base != row["revision"]:
                 raise Problem(409, "服务器已有较新版本")
             intent = _fingerprint(note, base, digest, images, edits) if confirmation else fingerprint
-            bindings = anchors.plan(self, db, note, old.decode(), payload, intent)
+            old_text = old.decode()
+            references.check_new_links(db, old_text, text)
+            bindings = anchors.plan(self, db, note, old_text, payload, intent)
             for name in existing_images:
                 try:
                     self._image(db, name)

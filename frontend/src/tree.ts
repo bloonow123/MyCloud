@@ -6,11 +6,15 @@ export type Page = {
   title: string
   parent: string | null
   position: number
+  revision: number
 }
 export type Change =
   | { action: 'create'; parent: string | null; title: string }
   | { action: 'rename'; id: string; title: string }
   | { action: 'move'; id: string; parent: string | null; before: string | null }
+  | { action: 'delete'; id: string; revision: number; token: string; parent: string | null }
+  | { action: 'restore'; id: string; title: string; parent: string | null }
+  | { action: 'extract'; id: string; revision: number; start: number; title: string; token: string }
 
 type Command = Change & { requestId: string; library: string; base: number }
 type Pending = { command: Command; digest: string }
@@ -132,14 +136,16 @@ export function usePageTree() {
       }
       if (data?.requestId !== command.requestId || data.library !== library || data.action !== command.action
           || data.treeVersion !== command.base + 1 || typeof data.id !== 'string'
-          || (command.action !== 'create' && data.id !== command.id)) return
+          || (command.action !== 'create' && command.action !== 'extract' && data.id !== command.id)) return
       try {
         await refresh()
       } catch {
         warning.value = '变更已确认，暂时无法读取新页面树。'
         return
       }
-      if (version.value < data.treeVersion || !byId.value.has(data.id)) return
+      // A deletion removes the result from the live tree. A later operation
+      // may also remove a created page before its receipt is recovered.
+      if (version.value < data.treeVersion) return
       finish(command)
       return { command, id: data.id as string }
     } finally {

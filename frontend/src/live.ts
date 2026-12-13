@@ -11,7 +11,26 @@ export { refreshEmbeds } from './embeds'
 
 // Let Markdown consume escapes, inline code and fences before recognizing math.
 export const mathSyntax: MarkdownConfig = {
-  defineNodes: ['InlineMath', 'DisplayMath'],
+  defineNodes: ['InlineMath', 'DisplayMath', {name:'UnclosedMath',block:true}],
+  // Inline parsing stops at blank lines. A standalone math fence must
+  // protect those lines even when the closing delimiter is still missing.
+  parseBlock: [{
+    name: 'MathFence',
+    endLeaf: (cx,line) => cx.parentType().name==='Document' && line.text.trim()==='$$',
+    parse(cx,line) {
+      if (cx.parentType().name!=='Document' || line.text.trim()!=='$$') return false
+      const from = cx.lineStart + line.pos
+      while (cx.nextLine()) {
+        if (line.text.trim()!=='$$') continue
+        const to = cx.lineStart + line.pos + 2
+        cx.nextLine()
+        cx.addElement(cx.elt('DisplayMath',from,to))
+        return true
+      }
+      cx.addElement(cx.elt('UnclosedMath',from,cx.prevLineEnd()))
+      return true
+    },
+  }],
   parseInline: [{
     name: 'Math',
     parse(cx, next, pos) {
@@ -299,38 +318,94 @@ function decorate(state: EditorState, span: Span, assetUrl: AssetUrl, actions:Em
       }
     },
   })
-  // A collapsed gap is still a run of real source lines. Keep it out of
-  // literal blocks. Never collapse across the typing line: after Enter
-  // between paragraphs, hiding the cursor moves input to the end of the gap.
-  const gaps: Range<Decoration>[] = []
-  const tree = syntaxTree(state)
-  const lastLine = doc.lineAt(span.to).number
-  const typingLine = selection.main.empty ? doc.lineAt(selection.main.head).number : -1
-  let start = -1, end = -1
-  for (let n=doc.lineAt(span.from).number; n<=lastLine+1; n++) {
-    const row = n<=lastLine ? doc.line(n) : undefined
-    if (row && !(start>=0 && n===typingLine) &&
-        /^[ \t]*$/.test(row.text) && tree.resolve(row.from,1).name==='Document') {
-      if (start<0) start = row.to
-      end = row.to
-    } else if (start>=0) {
-      if (end>start) gaps.push(Decoration.replace({}).range(start,end))
-      start = -1
-    }
+  // Use the same separators for layout and for cursor/selection movement.
+  // Include the terminating LF so CodeMirror can reconstruct whitespace
+  // from the editable DOM after multiline input. The next line, even if
+  // empty, must remain outside the widget. Delete both LFs as a unit.
+  const boundaries: Range<Decoration>[] = []
+  for (const gap of paragraphGaps(state, doc.lineAt(span.from).number, doc.lineAt(span.to).number)) {
+    ranges.push(spacing.range(gap.from, gap.to+1))
+    boundaries.push(boundary.range(gap.from - 1, gap.to + 1))
   }
-  return { decorations:Decoration.set(ranges, true), gaps:Decoration.set(gaps) }
+  return { decorations:Decoration.set(ranges, true), boundaries:Decoration.set(boundaries) }
+}
+
+class ParagraphSpace extends WidgetType {
+  get estimatedHeight() { return 12 }
+  toDOM() {
+    const space = document.createElement('div')
+    space.style.height = this.estimatedHeight + 'px'
+    space.setAttribute('aria-hidden','true')
+    return space
+  }
+  ignoreEvent() { return false }
+}
+
+const spacing = Decoration.replace({block:true, inclusiveEnd:false, widget:new ParagraphSpace()})
+const boundary = Decoration.mark({})
+
+// "A\n\n\nB" may mean either "A↵|¶B" or "A¶|↵B". Remember the empty
+// line created by the edit, not the moving cursor, until text changes again.
+const typingLine = StateField.define<number>({
+  create:()=>-1,
+  update(previous,tr) {
+    if (!tr.docChanged) return previous
+    const {head,empty} = tr.newSelection.main
+    if (!empty) return -1
+    const row = tr.newDoc.lineAt(head)
+    return row.length===0 ? row.from : -1
+  },
+})
+
+// Pair line breaks only at Markdown document level. Counting from the next
+// paragraph leaves a lone soft break (Shift+Enter before a gap) editable.
+// Look past the viewport edge so scrolling can't change the pairing.
+function* paragraphGaps(state:EditorState, first:number, last:number) {
+  const { doc } = state
+  const tree = syntaxTree(state)
+  const typing = state.field(typingLine,false)
+  function blank(n:number) {
+    const row = doc.line(n)
+    return row.from!==typing && row.from<=tree.length &&
+      /^[ \t]*$/.test(row.text) && tree.resolve(row.from,1).name==='Document'
+  }
+  const limit = Math.min(last, doc.lines-1)
+  for (let n=Math.max(2,first); n<=limit; n++) {
+    if (!blank(n)) continue
+    let end = n
+    while (end+1 < doc.lines && blank(end+1)) end++
+    for (let gap=n+(end-n)%2; gap<=Math.min(end,limit); gap+=2) yield doc.line(gap)
+    n=end
+  }
+}
+
+// Direct programmatic jumps and a switch from source mode don't go through
+// CodeMirror's motion commands. Keep a cursor out of the spacer in those cases.
+export function liveCursor(state:EditorState) {
+  const {head,empty} = state.selection.main
+  if (!empty || state.selection.ranges.length!==1) return
+  const n = state.doc.lineAt(head).number
+  for (const gap of paragraphGaps(state,n,n)) return {anchor:gap.to+1}
 }
 
 function newParagraph(view:EditorView) {
   const { state } = view
   const { head, empty } = state.selection.main
+  if (view.composing || !empty || state.selection.ranges.length!==1) return false
   const row = state.doc.lineAt(head)
-  if (view.composing || !empty || state.selection.ranges.length!==1 || head!==row.to || !row.text.trim()) return false
-  // Leave lists, quotes, code, tables and explicit Markdown line breaks to
-  // the existing Markdown keymap. Shift+Enter always keeps a single newline.
-  let node = syntaxTree(state).resolve(head,-1)
-  while (node.parent && node.parent.name!=='Document') node = node.parent
-  if (node.name!=='Paragraph' || node.to!==head || /(?: {2}|\\)$/.test(row.text)) return false
+  const tree = syntaxTree(state)
+  if (head>tree.length) return false
+  // Structural blocks keep their own Enter rules. A blank editable paragraph
+  // is still a paragraph, including the one at the end of the document.
+  // At an empty final line, only the preceding side knows about an open fence.
+  let node = tree.resolve(head, head===row.from && row.length ? 1 : -1)
+  while (node.parent && node.parent.name!=='Document') {
+    if (node.name==='DisplayMath') return false
+    node = node.parent
+  }
+  if (!row.text.trim()) {
+    if (node.name!=='Document' || (row.number>1 && state.doc.line(row.number-1).text.trim())) return false
+  } else if (node.name!=='Paragraph' || (head===row.to && /(?: {2}|\\)$/.test(row.text))) return false
   view.dispatch({
     changes:{from:head,insert:'\n\n'}, selection:{anchor:head+2}, scrollIntoView:true,
     userEvent:'input.paragraph', annotations:isolateHistory.of('full'),
@@ -353,6 +428,15 @@ export function liveMarkdown(assetUrl: AssetUrl, openPage:OpenPage, repair:Embed
                             warn:EmbedActions['warn']): Extension {
   const actions:EmbedActions = {open:openPage,repair,warn,render:renderExcerpt}
   const navigation = EditorView.domEventHandlers({
+    beforeinput(event, view) {
+      // Native multiline insertText can reconstruct the whole contenteditable
+      // subtree, dropping breaks next to block previews. Apply the supplied
+      // text to the Markdown selection instead. Leave IME and paste to CM.
+      if (event.inputType!=='insertText' || !event.cancelable || event.isComposing || view.composing
+          || !event.data || !/[\r\n]/.test(event.data) || view.state.readOnly) return false
+      view.dispatch(view.state.replaceSelection(event.data), {scrollIntoView:true, userEvent:'input.type'})
+      return true
+    },
     mousedown(event, view) {
       if (event.button !== 0 || !(event.ctrlKey || event.metaKey) || view.compositionStarted) return false
       const link = (event.target as Element).closest<HTMLElement>('.mc-link[data-page-id]')
@@ -381,8 +465,7 @@ export function liveMarkdown(assetUrl: AssetUrl, openPage:OpenPage, repair:Embed
     },
     provide: f => [
       EditorView.decorations.from(f, value => value.decorations),
-      EditorView.decorations.from(f, value => value.gaps),
-      EditorView.atomicRanges.of(view => view.state.field(f).gaps),
+      EditorView.atomicRanges.of(view => view.state.field(f).boundaries),
     ],
   })
   const viewport = ViewPlugin.fromClass(class {
@@ -401,6 +484,11 @@ export function liveMarkdown(assetUrl: AssetUrl, openPage:OpenPage, repair:Embed
     }
     destroy() { cancelAnimationFrame(this.frame) }
   })
-  return [field, viewport, navigation, keymap.of([{key:'Enter',run:newParagraph}]),
+  const cursor = EditorState.transactionFilter.of(tr=>{
+    if (!tr.selection || tr.reconfigured) return tr
+    const selection = liveCursor(tr.state)
+    return selection ? [tr,{selection,sequential:true}] : tr
+  })
+  return [typingLine, field, viewport, navigation, cursor, keymap.of([{key:'Enter',run:newParagraph}]),
     EditorView.editorAttributes.of({ class: 'cm-live' })]
 }

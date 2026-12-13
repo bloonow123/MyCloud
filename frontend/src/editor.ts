@@ -6,7 +6,7 @@ import { markdown } from '@codemirror/lang-markdown'
 import { GFM } from '@lezer/markdown'
 import { tags } from '@lezer/highlight'
 import { openSearchPanel, search, searchKeymap } from '@codemirror/search'
-import { liveMarkdown, mathSyntax } from './live'
+import { liveCursor, liveMarkdown, mathSyntax } from './live'
 import { searchHighlight } from './searchNavigation'
 import type { Session } from './session'
 
@@ -228,7 +228,7 @@ export function createEditor(parent: HTMLElement, s: Session, source: boolean,
     },
     setSource(raw:boolean) {
       const scroll = view.scrollSnapshot()
-      view.dispatch({effects:[mode.reconfigure(display(raw)),scroll]})
+      view.dispatch({effects:[mode.reconfigure(display(raw)),scroll], selection:raw ? undefined : liveCursor(view.state)})
       view.focus()
     },
     jump(line:number) {

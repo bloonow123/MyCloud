@@ -114,7 +114,8 @@ class ApplicationTests(unittest.TestCase):
         with self.client() as client:
             self.assertIn("MyCloud", client.get("/").text)
             self.assertEqual(client.get("/static/app.js").text, "// public")
-            for path in (NOTE, "/api/notes", "/api/search?q=test", "/api/recent",
+            for path in (NOTE, "/api/notes", "/api/search?q=test", "/api/recent", "/api/trash",
+                         NOTE + "/deletion", NOTE + "/extraction?start=0",
                          f"/api/operations/{uuid4()}", "/assets/" + "a" * 64 + ".png"):
                 with self.subTest(path=path):
                     self.assertEqual(client.get(path).status_code, 401)
@@ -218,6 +219,43 @@ class ApplicationTests(unittest.TestCase):
                         text="原文变化", edits=[{"from":2,"to":2,"insert":"变化"}])
             self.assertEqual(client.post(NOTE, json=edit, headers=headers).status_code, 200)
             self.assertEqual(client.post(detach, headers=headers, json=copy).status_code, 409)
+
+    def test_extract_delete_and_restore_from_the_authenticated_browser_api(self):
+        with self.client() as client:
+            headers = self.login(client)
+            source = client.get(NOTE).json()
+            library = source["library"]
+            edit = dict(library=library, requestId=str(uuid4()), base=source["revision"],
+                        text="# 说明\n\n## 范例\n\n内容\n\n## 后文\n\n结论")
+            self.assertEqual(client.post(NOTE, headers=headers, json=edit).status_code, 200)
+            self.assertEqual(client.get(NOTE + "/extraction?start=bad").status_code, 400)
+            plan = client.get(NOTE + "/extraction?start=2").json()
+            self.assertFalse(plan["blocked"])
+            command = dict(action="extract", library=library, id="example", requestId=str(uuid4()),
+                           base=plan["treeVersion"], revision=plan["revision"], start=2,
+                           token=plan["token"], title="范例")
+            self.assertEqual(client.post("/api/tree", json=command).status_code, 403)
+            created = client.post("/api/tree", headers=headers, json=command).json()
+            child = created["id"]
+            content = client.get("/api/notes/" + child).json()
+            self.assertEqual(content["text"].strip(), "## 范例\n\n内容")
+            self.assertIn(f"({child}.md)", client.get(NOTE).json()["text"])
+            review = client.get(f"/api/notes/{child}/deletion").json()
+            self.assertEqual([item["id"] for item in review["backlinks"]], ["example"])
+            remove = dict(action="delete", library=library, id=child, requestId=str(uuid4()),
+                          base=review["treeVersion"], revision=review["revision"], token=review["token"], parent=None)
+            self.assertEqual(client.post("/api/tree", json=remove).status_code, 403)
+            self.assertEqual(client.post("/api/tree", json=remove, headers=headers).status_code, 200)
+            self.assertEqual(client.get("/api/notes/" + child).status_code, 404)
+            self.assertEqual(client.get(f"/api/references/{child}").json()["state"], "missing")
+            trash = client.get("/api/trash").json()
+            self.assertEqual([page["id"] for page in trash["notes"]], [child])
+            restore = dict(action="restore", library=library, id=child, requestId=str(uuid4()),
+                           base=trash["treeVersion"], title="范例", parent="example")
+            self.assertEqual(client.post("/api/tree", json=restore).status_code, 403)
+            self.assertEqual(client.post("/api/tree", json=restore, headers=headers).status_code, 200)
+            self.assertEqual(client.get("/api/notes/" + child).json()["text"], content["text"])
+            self.assertEqual(client.get("/api/trash").json()["notes"], [])
 
     def test_origin_and_csrf_checked_before_mutation(self):
         with self.client() as client:

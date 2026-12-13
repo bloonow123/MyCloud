@@ -36,7 +36,7 @@ def record(store: Store, data: dict):
         raise Problem(400, "访问记录格式无效")
 
     with store._session(write=True) as db, db:
-        if not db.execute("SELECT 1 FROM notes WHERE id=?", (note,)).fetchone():
+        if not db.execute("SELECT 1 FROM active_notes WHERE id=?", (note,)).fetchone():
             raise Problem(404, "页面不存在")
         end = time.time_ns() // 1_000_000
         # A delayed packet may lose a little time, never add an interval twice.
@@ -66,7 +66,7 @@ def recent(store: Store):
     with store._session() as db:
         rows = db.execute("""SELECT n.id, n.title, min(v.first_ms) AS first_ms, max(v.last_ms) AS last_ms,
                                     sum(v.entries) AS entries, sum(v.duration_ms) AS duration_ms
-                             FROM page_visits v JOIN notes n ON n.id=v.note
+                             FROM page_visits v JOIN active_notes n ON n.id=v.note
                              GROUP BY n.id ORDER BY last_ms DESC,n.id LIMIT 20""")
         return dict(library=store.library, results=[
             dict(id=row["id"], title=row["title"], firstAt=_stamp(row["first_ms"]),

@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import anchors, blocks, references, tree, visits
+from . import anchors, blocks, extract, references, tree, visits
 from .auth import Accounts
 from .storage import Problem, Store
 
@@ -142,6 +142,25 @@ def create_app(store: Store, origin: str, *, dist: Path | None = None, session_t
         payload = await read_json(request, 4096)
         accounts.require(request)
         return await run_in_threadpool(store.change_tree, payload)
+
+    @app.get("/api/trash")
+    async def trash(request: Request):
+        accounts.require(request)
+        return await run_in_threadpool(store.trash)
+
+    @app.get("/api/notes/{note}/deletion")
+    async def deletion(note: str, request: Request):
+        accounts.require(request)
+        return await run_in_threadpool(store.deletion_preview, note)
+
+    @app.get("/api/notes/{note}/extraction")
+    async def extraction(note: str, request: Request):
+        accounts.require(request)
+        try:
+            start = int(request.query_params.get("start", ""))
+        except ValueError as exc:
+            raise Problem(400, "请选择要提取的章节") from exc
+        return await run_in_threadpool(extract.preview, store, note, start)
 
     @app.get("/api/notes/{note}")
     async def read(note: str, request: Request):
