@@ -1,0 +1,272 @@
+import { shallowReactive } from 'vue'
+
+export type Asset = { name: string; data: string }
+type Note = { id: string; library: string; revision: number; text: string }
+type Submission = { library: string; base: number; text: string; requestId: string; assets: Asset[] }
+type Pending = { sequence: number; body: Submission }
+type Draft = { text: string; assets: Asset[]; revision: number; sequence: number; pending?: Pending }
+
+export type Session = {
+  id: string
+  text: string
+  serverText: string
+  draftText: string
+  assets: Asset[]
+  revision: number
+  status: 'clean' | 'dirty' | 'saving' | 'unknown' | 'conflict' | 'recovery'
+  message: string
+  draftSaved: boolean
+  unresolved: boolean
+  retry: boolean
+  edit(text: string, asset?: Asset): void
+  flush(): Promise<void>
+  save(): Promise<void>
+  restore(): void
+  discard(): Promise<void>
+}
+
+// Resolve only on transaction commit. A successful put can still be rolled back.
+function transaction<T>(db: IDBDatabase, mode: IDBTransactionMode,
+                        run: (store: IDBObjectStore) => Pick<IDBRequest<T>, 'result'>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('drafts', mode)
+    const request = run(tx.objectStore('drafts'))
+    tx.oncomplete = () => resolve(request.result)
+    tx.onabort = () => reject(tx.error)
+  })
+}
+
+// One draft per editing session. Another tab can read the same server note but
+// cannot take this slot until the owning document closes or reloads.
+function claim(key: string): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    navigator.locks.request(key, { ifAvailable: true }, lock => {
+      resolve(!!lock)
+      if (lock) return new Promise<void>(() => {})
+    }).catch(reject)
+  })
+}
+
+async function openSlot(note: Note) {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open('mycloud-p1', 1)
+    request.onupgradeneeded = () => request.result.createObjectStore('drafts')
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error)
+  })
+  const scope = 'mycloud-p1:' + note.library + ':' + note.id + ':'
+  const range = IDBKeyRange.bound(scope, scope + '\uffff')
+  const existing = await transaction(db, 'readonly', store => store.getAllKeys(range))
+  const preferred = sessionStorage.getItem(scope)
+  if (preferred && existing.includes(preferred)) existing.unshift(preferred)
+  const keys = new Set([...existing, scope + crypto.randomUUID()])
+  for (const key of keys) {
+    if (typeof key !== 'string' || !key.startsWith(scope) || !await claim(key)) continue
+    sessionStorage.setItem(scope, key)
+    const draft: Draft | undefined = await transaction(db, 'readonly', store => store.get(key))
+    return {
+      draft,
+      write: (data?: Draft) => transaction(db, 'readwrite',
+        store => data ? store.put(data, key) : store.delete(key)),
+    }
+  }
+  throw new Error('无法取得独立草稿')
+}
+
+async function readNote(id: string): Promise<Note> {
+  const result = await fetch('/api/notes/' + encodeURIComponent(id),
+    { cache: 'no-store', signal: AbortSignal.timeout(10000) })
+  const note = await result.json()
+  if (!result.ok) throw new Error(note.error || '无法读取笔记')
+  if (note.id !== id || typeof note.text !== 'string' || !Number.isSafeInteger(note.revision)
+      || typeof note.library !== 'string') throw new Error('笔记版本无效')
+  return note
+}
+
+async function receipt(response: Response, id: string, body: Submission) {
+  if (!response.ok) throw new Error('保存结果待核')
+  const saved = await response.json()
+  if (saved.id !== id || saved.library !== body.library || saved.requestId !== body.requestId
+      || saved.revision !== body.base + 1) throw new Error('凭据不匹配')
+  return body.base + 1
+}
+
+function lookup(body: Submission) {
+  return fetch('/api/operations/' + encodeURIComponent(body.requestId),
+    { cache: 'no-store', signal: AbortSignal.timeout(10000) })
+}
+
+const storageWarning = '本机草稿不可用，未保存的输入仅在当前页。请勿刷新，必要时先复制或导出。'
+
+export async function openSession(id: string): Promise<Session> {
+  const note = await readNote(id)
+  const slot = await openSlot(note).catch(() => null)
+  let recovery = slot?.draft
+  if (slot) slot.draft = undefined
+  let sequence = 0
+  let pending: Pending | undefined
+  let timer: number | undefined
+
+  const s = shallowReactive<Session>({
+    id, text: note.text, serverText: note.text, revision: note.revision, assets: [],
+    status: 'clean', message: slot ? '' : storageWarning, draftSaved: false, draftText: '',
+    unresolved: false, retry: false, edit, flush, save, restore, discard,
+  })
+
+  // A previous window may have closed between publication and the response.
+  // Confirm its exact request before offering a draft; never infer from text.
+  if (slot && recovery?.pending) {
+    const { body, sequence: sent } = recovery.pending
+    try {
+      const result = await lookup(body)
+      if (result.status === 404) s.retry = true
+      else {
+        const revision = await receipt(result, id, body)
+        if (revision > note.revision) {
+          note.revision = s.revision = revision
+          note.text = s.text = s.serverText = body.text
+        }
+        if (sent === recovery.sequence) recovery = undefined
+        else {
+          recovery.revision = revision
+          recovery.pending = undefined
+        }
+        await slot.write(recovery)
+      }
+    } catch {
+      s.message = recovery?.pending ? '上次保存尚未核实，请先恢复草稿。' : storageWarning
+    }
+  }
+  if (recovery) {
+    s.status = 'recovery'
+    s.draftText = recovery.text
+    s.unresolved = !!recovery.pending
+  }
+  return s
+
+  function restore() {
+    if (!recovery) return
+    s.text = recovery.text
+    s.assets = recovery.assets
+    sequence = recovery.sequence
+    pending = recovery.pending
+    s.revision = recovery.revision
+    s.status = pending ? 'unknown' : note.revision === s.revision ? 'dirty' : 'conflict'
+    s.message = pending ? (s.retry ? '未查到凭据，重试只发送上次保存的内容。' : '请核对上次保存结果。')
+      : s.status === 'conflict' ? '草稿基于旧版本，请与服务端正文对照。' : ''
+    s.draftSaved = true
+    s.draftText = ''
+    recovery = undefined
+  }
+
+  function edit(text: string, asset?: Asset) {
+    if (recovery || (s.text === text && !asset)) return
+    s.text = text
+    if (asset && !s.assets.some(item => item.name === asset.name)) s.assets = [...s.assets, asset]
+    sequence++
+    if (s.status === 'clean' || s.status === 'dirty') {
+      s.status = text === s.serverText ? 'clean' : 'dirty'
+    }
+    s.draftSaved = false
+    // Throttle rather than debounce: continuous typing must also be recoverable.
+    timer ??= window.setTimeout(flush, 250)
+  }
+
+  async function flush() {
+    window.clearTimeout(timer)
+    timer = undefined
+    if (recovery || !slot) return
+    const snapshot = s.status === 'clean' ? undefined
+      : { text: s.text, assets: s.assets, revision: s.revision, sequence, pending }
+    try {
+      await slot.write(snapshot)
+      if (!snapshot || (sequence === snapshot.sequence && pending === snapshot.pending)) {
+        s.draftSaved = !!snapshot
+      }
+      if (s.message === storageWarning) s.message = ''
+    } catch {
+      s.draftSaved = false
+      s.message = storageWarning
+    }
+  }
+
+  async function discard() {
+    if (pending || s.unresolved || s.status === 'saving') return
+    const before = sequence
+    try {
+      const latest = await readNote(id)
+      if (sequence !== before || pending) return
+      if (latest.library !== note.library) throw new Error()
+      recovery = undefined
+      sequence++
+      s.status = 'clean'
+      s.text = s.serverText = latest.text
+      s.revision = latest.revision
+      s.assets = []
+      s.draftText = ''
+      s.message = slot ? '' : storageWarning
+      await flush()
+    } catch {
+      s.message = '无法重新载入同一试写库，已保留本机内容。'
+    }
+  }
+
+  async function save() {
+    if (s.status !== 'dirty' && s.status !== 'unknown') return
+    const checking = !!pending
+    const retry = s.retry
+    s.retry = false
+    s.status = 'saving'
+    s.message = slot ? '' : storageWarning
+    pending ??= {
+      sequence,
+      body: { library: note.library, base: s.revision, requestId: crypto.randomUUID(),
+        text: s.text, assets: s.assets.filter(a => s.text.includes('assets/' + a.name)) },
+    }
+    s.unresolved = true
+    const { body, sequence: sent } = pending
+    await flush()
+    try {
+      // A retry sends the frozen request, never edits typed while it was in flight.
+      let result = checking ? await lookup(body) : null
+      if (result?.status === 404 && !retry) {
+        s.retry = true
+        s.status = 'unknown'
+        s.message = '未查到凭据。重试只会发送原保存内容，之后的修改仍需另存。'
+        return
+      }
+      if (!result || result.status === 404) {
+        result = await fetch('/api/notes/' + encodeURIComponent(id), {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-MyCloud': 'editor' },
+          body: JSON.stringify(body), signal: AbortSignal.timeout(30000),
+        })
+        if (result.status >= 400 && result.status < 500) {
+          const error = await result.json()
+          let reason = error.error || '保存未受理。'
+          if (result.status === 409) {
+            const latest = await readNote(id).catch(() => null)
+            if (latest?.library === note.library) s.serverText = latest.text
+            else reason += ' 无法取得新版本，当前仅能对照原始基线。'
+          }
+          s.message = reason
+          s.status = result.status === 409 ? 'conflict' : 'dirty'
+          pending = undefined
+          s.unresolved = false
+          return
+        }
+      }
+      s.revision = await receipt(result, id, body)
+      s.serverText = body.text
+      s.assets = s.assets.filter(a => !body.assets.some(saved => saved.name === a.name))
+      s.status = sent === sequence ? 'clean' : 'dirty'
+      pending = undefined
+      s.unresolved = false
+    } catch {
+      s.status = 'unknown'
+      s.message = '未收到有效保存凭据，请重新核对。'
+    } finally {
+      if (!slot) s.message = storageWarning
+      await flush()
+    }
+  }
+}

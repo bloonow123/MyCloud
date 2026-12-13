@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="152" viewBox="0 0 780 152" role="img" aria-label="16777217 正好落在两个相邻可表示数的中间">
+  <rect x="0.5" y="0.5" width="779" height="151" rx="9" fill="#f6f9ff" stroke="#e0e9f8"/>
+  <g fill="none" stroke-linecap="round">
+    <path d="M62 75H718m-7-5 7 5-7 5" stroke="#94a6c3" stroke-width="1.5"/>
+    <path d="M140 75H640" stroke="#477bea" stroke-width="2"/>
+    <path d="M390 46V78" stroke="#cd8332" stroke-width="1.5" stroke-dasharray="3 4"/>
+    <path d="M140 50V42H364M416 42H640V50" stroke="#96add7" stroke-width="1.2"/>
+    <g fill="#3367ce" stroke="#fff" stroke-width="2.5">
+      <circle cx="140" cy="75" r="7"/><circle cx="640" cy="75" r="7"/>
+      <circle cx="390" cy="75" r="7" fill="#de8c36"/>
+    </g>
+  </g>
+  <g text-anchor="middle" font-family="Segoe UI,Microsoft YaHei,sans-serif">
+    <g font-size="15" font-weight="600" fill="#305dba">
+      <text x="140" y="105">16777216</text><text x="390" y="105" fill="#ac6420">16777217</text><text x="640" y="105">16777218</text>
+    </g>
+    <g font-size="13" fill="#5a7091">
+      <text x="390" y="31">间距 = 2</text><text x="140" y="128">可精确表示</text>
+      <text x="390" y="128" fill="#ac6420">中点</text><text x="640" y="128">可精确表示</text>
+    </g>
+  </g>
+</svg>

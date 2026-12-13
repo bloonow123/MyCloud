@@ -1,0 +1,196 @@
+import { Compartment, EditorState } from '@codemirror/state'
+import { EditorView, keymap, lineNumbers, placeholder } from '@codemirror/view'
+import { defaultKeymap, history, historyKeymap, indentWithTab, redo, undo } from '@codemirror/commands'
+import { HighlightStyle, syntaxHighlighting, syntaxTree } from '@codemirror/language'
+import { markdown } from '@codemirror/lang-markdown'
+import { GFM } from '@lezer/markdown'
+import { tags } from '@lezer/highlight'
+import { openSearchPanel, search, searchKeymap } from '@codemirror/search'
+import { liveMarkdown, mathSyntax } from './live'
+import type { Session } from './session'
+
+export type Tool = 'undo'|'redo'|'find'|'h1'|'h2'|'bold'|'italic'|'code'|'quote'|'list'|'math'|'link'|'table'|'block'
+export type Heading = { text: string, level: number, line: number }
+
+export function outline(text: string) {
+  const headings: Heading[] = []
+  let fence = ''
+  for (const [index, line] of text.split('\n').entries()) {
+    if (fence) {
+      if (line.trim().startsWith(fence) && !line.trim().slice(fence.length).replace(/[`~]/g, '')) fence = ''
+      continue
+    }
+    const mark = /^ {0,3}(`{3,}|~{3,}|\$\$\s*$)/.exec(line)
+    if (mark) {
+      fence = mark[1].trim()
+      continue
+    }
+    const title = /^ {0,3}(#{1,6})\s+(.+?)\s*$/.exec(line)
+    if (title) headings.push({ line: index + 1, level: title[1].length, text: title[2].replace(/\s+#+$/, '') })
+  }
+  return headings
+}
+
+const highlights = syntaxHighlighting(HighlightStyle.define([
+  { tag: tags.heading, color: '#245dc2', fontWeight: '600' },
+  { tag: tags.strong, fontWeight: 'bold' },
+  { tag: tags.emphasis, fontStyle: 'italic' },
+  { tag: tags.link, color: '#2c60c6' },
+  { tag: tags.monospace, color: '#765199' },
+  { tag: tags.meta, color: '#77849a' },
+  { tag: tags.comment, color: '#7c8796' },
+]))
+const translated = EditorState.phrases.of({
+  Find: '查找', Replace: '替换', next: '下一个', previous: '上一个', all: '全部',
+  'match case': '区分大小写', regexp: '正则', 'by word': '整词',
+  replace: '替换', 'replace all': '全部替换', close: '关闭', 'Go to line': '跳到行',
+})
+
+type Asset = Session['assets'][number]
+const types: Record<string, string> = {png:'image/png', jpg:'image/jpeg', webp:'image/webp', gif:'image/gif'}
+function assetUrl(session: Session, path: string, inserted?: Asset): string | null {
+  if (path === 'static/precision.svg') return '/' + path
+  const match = /^assets\/([a-f0-9]{64}\.(png|jpg|webp|gif))$/.exec(path)
+  if (!match) return null
+  const item = inserted?.name === match[1] ? inserted : session.assets.find(a => a.name === match[1])
+  return item ? 'data:' + types[match[2]] + ';base64,' + item.data : '/' + path
+}
+
+function format(view: EditorView, action: Tool) {
+  const state = view.state
+  const {from, to} = state.selection.main
+  const chosen = state.sliceDoc(from, to)
+  if (action === 'undo') return undo(view)
+  if (action === 'redo') return redo(view)
+  if (action === 'find') return openSearchPanel(view)
+
+  const prefix = {h1:'# ', h2:'## ', quote:'> ', list:'- '}
+  if (action in prefix) {
+    const marker = prefix[action as keyof typeof prefix]
+    const line = state.doc.lineAt(from)
+    const end = state.doc.lineAt(to > from ? to - 1 : to)
+    const changes = []
+    for (let n = line.number; n <= end.number; n++) {
+      const current = state.doc.line(n)
+      const remove = current.text.startsWith(marker)
+      const old = remove ? marker : marker.startsWith('#') ? /^#{1,6} /.exec(current.text)?.[0] : ''
+      changes.push({from: current.from, to: current.from + (old?.length ?? 0), insert: remove ? '' : marker})
+    }
+    const description = state.changes(changes)
+    view.dispatch({changes:description, selection:state.selection.map(description,1),
+      userEvent: 'input.format', scrollIntoView: true})
+    return true
+  }
+  const surround: Partial<Record<Tool,[string,string,string]>> = {
+    bold: ['**','粗体','**'], italic: ['*','斜体','*'], code: ['`','代码','`'],
+    math: ['$', 'x^2', '$'], link: ['[', '链接文字', '](https://)'],
+    block: ['```\n','代码','\n```'], table:['| ','列一',' | 列二 |\n| --- | --- |\n| 内容 | 内容 |'],
+  }
+  const [left, fallback, right] = surround[action]!
+  const block = action === 'table' || action === 'block'
+  const before = block && from !== state.doc.lineAt(from).from ? '\n\n' : ''
+  const after = block ? '\n\n' : ''
+  // Adjacent asterisks alone might be part of **bold** or literal code.
+  const wrapType: Partial<Record<Tool,string>> = {
+    bold:'StrongEmphasis', italic:'Emphasis', code:'InlineCode', math:'InlineMath',
+  }
+  const node = syntaxTree(state).resolve(from,1)
+  const toggle = chosen.length > 0 && node.name === wrapType[action]
+    && node.from === from - left.length && node.to === to + right.length
+  const inner = chosen || fallback
+  const anchor = toggle ? from - left.length : from + before.length + left.length
+  view.dispatch({
+    changes: toggle
+      ? {from: anchor, to: to + right.length, insert: chosen}
+      : {from, to, insert: before + left + inner + right + after},
+    selection: {anchor, head: anchor + (toggle ? chosen.length : inner.length)},
+    userEvent: 'input.format', scrollIntoView: true,
+  })
+  return true
+}
+
+export function createEditor(parent: HTMLElement, s: Session, source: boolean,
+    changed: (view: EditorView, textChanged: boolean) => void, warn: (msg: string) => void) {
+  const mode = new Compartment()
+  const live = liveMarkdown(path => assetUrl(s, path, inserted))
+  const display = (raw: boolean) => raw ? [lineNumbers(), EditorView.editorAttributes.of({class:'raw'})] : live
+  let inserted: Asset | undefined
+  let destroyed = false
+
+  async function insertImage(file: File) {
+    const extension = Object.keys(types).find(key => types[key] === file.type)
+    if (!extension || file.size === 0 || file.size > 8 * 1024 * 1024) {
+      warn('请选择不超过 8 MB 的 PNG、JPEG、WebP 或 GIF 图片。')
+      return
+    }
+    const before = view.state
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+    const name = Array.from(digest, x => x.toString(16).padStart(2,'0')).join('') + '.' + extension
+    let binary = ''
+    for (let i = 0; i < bytes.length; i += 32768) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 32768))
+    }
+    if (destroyed || view.state.doc !== before.doc || !view.state.selection.eq(before.selection)) {
+      warn('图片处理期间光标已移动，请重新插入。')
+      return
+    }
+    const {from, to} = view.state.selection.main
+    const alt = file.name.replace(/\.[^.]+$/, '').replace(/[\[\]\r\n\\]/g,'') || '图片'
+    const text = (from === before.doc.lineAt(from).from ? '' : '\n\n') + '![' + alt + '](assets/' + name + ')\n\n'
+    inserted = {name, data: btoa(binary)}
+    try {
+      view.dispatch({changes:{from,to,insert:text}, selection:{anchor:from + text.length}, scrollIntoView:true, userEvent:'input.paste'})
+    } finally {
+      inserted = undefined
+    }
+  }
+
+  const view: EditorView = new EditorView({
+    parent, doc:s.text,
+    extensions:[
+      translated, history(), markdown({extensions:[GFM,mathSyntax]}), highlights, mode.of(display(source)),
+      search({top:true}), EditorView.lineWrapping, placeholder('在这里开始书写…'),
+      EditorView.contentAttributes.of({'aria-label':'笔记正文', spellcheck:'false'}),
+      keymap.of([
+        {key:'Mod-b',run:v=>format(v,'bold')}, {key:'Mod-i',run:v=>format(v,'italic')},
+        {key:'Mod-Shift-z',run:redo},
+        ...searchKeymap, ...historyKeymap, ...defaultKeymap, indentWithTab,
+      ]),
+      EditorView.domEventHandlers({
+        paste(event) {
+          const image = Array.from(event.clipboardData?.files ?? []).find(f => f.type.startsWith('image/'))
+          if (!image) return false
+          event.preventDefault()
+          void insertImage(image).catch(()=>warn('读取剪贴板图片失败。'))
+          return true
+        },
+      }),
+      EditorView.updateListener.of(update => {
+        if (update.docChanged) s.edit(update.state.doc.toString(),inserted)
+        if (update.docChanged || update.selectionSet || update.viewportChanged) changed(update.view,update.docChanged)
+      }),
+    ],
+  })
+  if (view.state.doc.lines > 1 && /^(?:# |!\[)/.test(view.state.doc.line(1).text)) {
+    view.dispatch({selection:{anchor:view.state.doc.line(2).from}})
+  }
+  return {
+    view, insertImage,
+    run(action: Tool) {
+      view.focus()
+      format(view, action)
+    },
+    setSource(raw:boolean) {
+      const scroll = view.scrollSnapshot()
+      view.dispatch({effects:[mode.reconfigure(display(raw)),scroll]})
+      view.focus()
+    },
+    jump(line:number) {
+      const pos=view.state.doc.line(Math.min(line,view.state.doc.lines)).from
+      view.dispatch({selection:{anchor:pos},effects:EditorView.scrollIntoView(pos,{y:'start',yMargin:32})})
+      view.focus()
+    },
+    destroy(){ destroyed=true; view.destroy() },
+  }
+}

@@ -1,42 +1,33 @@
 # MyCloud · 个人知识云图
 
-MyCloud 是个人知识管理项目。目标是在不同电脑上用浏览器读写同一份 Markdown 笔记，在文章与知识云图之间自由切换。
+MyCloud 的目标是在不同电脑上用浏览器读写同一份 Markdown 笔记，在文章与知识云图之间自由切换。
 
-**正式版处于设计阶段。** [设计与推进](docs/设计与推进.md#当前接手位置)说明已定方向和待验证项；[开发任务书](docs/开发任务书.md)从编辑、保存和引用的独立验证开始。当前根目录中的代码是[本地试验版](docs/试验版架构.md)，没有公网登录能力，请勿直接对外部署。
-
-## 仓库布局
-
-- [ExampleNotes/](ExampleNotes/)：原有笔记和附件。过渡期可继续用 Typora 编辑，正式迁入时再留存原稿。整理公式空行时请在此目录运行 `python normalize_markdown.py --dry-run` 预览，避免扫描整个仓库。
-- [docs/](docs/)：项目文档；[docs/AI/](docs/AI/) 存放 AI 协作规则和个人写作风格。
-- [samples/](samples/)：独立的体验和验收样例。
+目前只有 [P1 试写原型](p1/) 可以运行。它验证即时渲染和可靠保存，不是已部署的正式知识库。**仅限本机**，没有登录功能，不要对外开放或用于正式资料。原 M1–M5 试验程序已移除，历史测量见[试验版架构](docs/试验版架构.md)。
 
 ## 启动
 
-以下命令只适用于本地试验版：Python 提供网页和 API，浏览器打开云图，系统默认的 Markdown 编辑器负责编辑原文。
-
-仓库根目录本身就是 Python 包 `MyCloud`。在 **`MyCloud/` 的上一级目录**（例如 `<本地目录>`）执行以下命令。使用 Python 3.12 或更高版本，随 Python 提供的 SQLite 需支持 FTS5 trigram。前端资源随程序提供，无需安装 npm 依赖。
+需要 Python 3.12+、Node.js 24 和 npm。从仓库根目录执行：
 
 ```sh
-python -m MyCloud --demo
+cd p1
+npm ci
+npm run build
+npm start
 ```
 
-程序默认打开本机浏览器，按 Ctrl+C 停止。无图形界面时可加 `--no-browser --port 8765`，服务仅监听 `127.0.0.1`。体验库可搜索“监听端口”，或从 HTTPS 进入预置学习记录。发起新的 AI 任务需要[本机 AI 环境](docs/AI/AI使用规则.md#应用如何调用模型)。
+用浏览器打开 [http://127.0.0.1:8793/](http://127.0.0.1:8793/)。按 Ctrl+C 停止。依赖未变时无需重新安装，前端有修改时再构建。若要独立试验，在 `p1/` 下运行 `python -B server.py --port 0 --workspace "新的空目录"`，按终端输出的地址访问。不同端口的浏览器草稿不互通。
 
-| 模式 | 工作区与来源 |
-| --- | --- |
-| `--demo` | 从 [samples/](samples/) 初始化 `MyCloud/.cloud-demo/`，再次打开沿用已有进度。 |
-| `--trial` | 从 [ExampleNotes/](ExampleNotes/) 只读复制[白名单](demo.py)中的四篇长文及配图，在 `MyCloud/.cloud-trial/` 隔离试迁，不是正式入库。 |
-| `--workspace "工作区目录" [--source "旧稿目录"]` | 自选工作区。旧稿目录可选，须与工作区相互独立；相对路径从运行命令的位置计算。 |
+## 试写
 
-备份时停止程序并保存整个工作区，包括 Markdown、图片、隐藏目录 `.cloud/` 中的数据库及原稿快照。只复制正文无法恢复知识关系与个人判断。
+- **浮点数的有效精度**：点击行内公式、公式块、表格或图片，直接在原位置编辑源码。光标移出后重新渲染。切换源码模式用 `Ctrl+/`，页内查找用 `Ctrl+F`。
+- **自由书写**：试试中文输入、粘贴图片、撤销和重做。点击「保存」或按 `Ctrl+S` 才写入工作区。未保存内容尽力留在当前浏览器的 IndexedDB，刷新后可选择恢复。清理站点数据会丢失本机草稿。
+- **长文试写**：用 `Ctrl+End` 到末尾，试写一行，再切到其他笔记返回。左侧大纲可直接定位。
+- 保存结果待核时先核对；确实查不到凭据后可用同一请求重试，之后的新输入仍需另存。服务端版本已变时先对照并保留需要的内容。下载按钮只导出 Markdown 正文，不打包图片。
+
+首次运行从[独立材料](samples/examples/)和[合成样例](p1/fixtures.py)生成三份可编辑副本。之后沿用 `p1/.workspace/` 中的 Markdown、附件和 SQLite；不要在服务运行时直接改这些文件。示意图是[随应用提供的资源](p1/public/static/precision.svg)。原型不扫描或修改 `ExampleNotes/`，不接入 AI 或公网。
 
 ## 验证
 
-同样从 `MyCloud/` 的上一级目录运行。Python 测试使用临时工作区，完整测试中的试迁用例需要上述四篇笔记及配图。前端测试使用 Node.js。
+构建后在 `p1/` 运行 `npm test`。测试在临时目录创建独立库并启动随机本机端口，不使用个人试写工作区。浏览器测试默认使用已安装的 Edge；使用 Chrome 时可在 PowerShell 中先设置 `$env:P1_BROWSER = 'chrome'`。
 
-```sh
-python -B -m unittest discover -s MyCloud/tests
-node --test MyCloud/tests/test_m3_frontend.mjs
-```
-
-程序入口见 [cli.py](cli.py)，HTTP 服务见 [server.py](server.py)，界面见 [web/](web/)。项目进展、架构和使用场景见[文档导航](docs/README.md)，协作约定见 [AGENTS.md](AGENTS.md)。
+单独检查存储和恢复：`python -B -m unittest -v test_storage`。具体范围和验证结果见[设计与推进](docs/设计与推进.md#当前接手位置)。
