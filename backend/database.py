@@ -15,7 +15,7 @@ class Problem(Exception):
 
 DATABASE = "mycloud.sqlite3"
 APPLICATION = 0x4D59434C  # MYCL
-VERSION = 4
+VERSION = 5
 
 
 def checked(path: Path, *, directory=False) -> Path:
@@ -113,6 +113,17 @@ def _apply(db, version):
             db.execute("""CREATE TABLE visit_sources(
                 source TEXT PRIMARY KEY NOT NULL, sequence INTEGER NOT NULL, updated_ms INTEGER NOT NULL
             )""")
+        elif version == 5:
+            # A missing or ambiguous target keeps its last verified coordinates.
+            db.execute("""CREATE TABLE anchors(
+                anchor TEXT PRIMARY KEY NOT NULL, note TEXT NOT NULL REFERENCES notes(id),
+                kind TEXT NOT NULL CHECK(kind IN ('section','element','range')),
+                start_line INTEGER NOT NULL CHECK(start_line>=0),
+                stop_line INTEGER NOT NULL CHECK(stop_line>start_line),
+                revision INTEGER NOT NULL CHECK(revision>0),
+                state TEXT NOT NULL CHECK(state IN ('ok','missing','unresolved'))
+            )""")
+            db.execute("CREATE INDEX anchor_source ON anchors(note,state)")
         else:
             raise Problem(503, "工作区升级步骤不存在")
         db.execute(f"PRAGMA user_version={version}")
@@ -155,6 +166,11 @@ def inspect(db):
     if version >= 4:
         db.execute("SELECT note,day,first_ms,last_ms,entries,duration_ms FROM page_visits LIMIT 0")
         db.execute("SELECT source,sequence,updated_ms FROM visit_sources LIMIT 0")
+    if version >= 5:
+        db.execute("SELECT anchor,note,kind,start_line,stop_line,revision,state FROM anchors LIMIT 0")
+        if db.execute("""SELECT 1 FROM anchors a JOIN notes n ON n.id=a.note
+                         WHERE a.state='ok' AND a.revision<>n.revision LIMIT 1""").fetchone():
+            raise Problem(503, "锚点与正文版本不一致")
     db.execute("SELECT request,fingerprint,note,revision,pending FROM operations LIMIT 0")
     db.execute("SELECT name FROM assets LIMIT 0")
     return version, tuple(identity)

@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import visits
+from . import anchors, blocks, references, tree, visits
 from .auth import Accounts
 from .storage import Problem, Store
 
@@ -82,7 +82,10 @@ def create_app(store: Store, origin: str, *, dist: Path | None = None, session_t
 
     @app.exception_handler(Problem)
     async def problem(request: Request, exc: Problem):
-        return JSONResponse({"error":str(exc)}, status_code=exc.status)
+        detail = {"error": str(exc)}
+        if isinstance(exc, anchors.Impact):
+            detail["impact"] = {"token": exc.token, "items": exc.items}
+        return JSONResponse(detail, status_code=exc.status)
 
     @app.get("/api/session")
     async def status(request: Request, response: Response):
@@ -144,6 +147,45 @@ def create_app(store: Store, origin: str, *, dist: Path | None = None, session_t
     async def read(note: str, request: Request):
         accounts.require(request)
         return await run_in_threadpool(store.read, note)
+
+    @app.get("/api/notes/{note}/targets")
+    async def targets(note: str, request: Request):
+        accounts.require(request)
+        doc = await run_in_threadpool(store.read, note)
+        doc["text"] = doc["text"].replace("\r\n", "\n").replace("\r", "\n")
+        return doc | {"choices": await run_in_threadpool(blocks.choices, doc["text"])}
+
+    def links_for(note):
+        with store._session() as db:
+            return dict(library=store.library, items=references.backlinks(store, db, tree.note_id(note)))
+
+    @app.get("/api/notes/{note}/backlinks")
+    async def backlinks(note: str, request: Request):
+        accounts.require(request)
+        return await run_in_threadpool(links_for, note)
+
+    @app.post("/api/notes/{note}/anchors")
+    async def bind(note: str, request: Request):
+        accounts.require(request)
+        data = await read_json(request, 4096)
+        accounts.require(request)
+        return await run_in_threadpool(anchors.bind, store, note, data)
+
+    @app.get("/api/references/{note}")
+    async def preview(note: str, request: Request):
+        accounts.require(request)
+        return await run_in_threadpool(references.preview, store, note, request.query_params.get("anchor"))
+
+    @app.post("/api/references/{note}/detach")
+    async def detach(note: str, request: Request):
+        accounts.require(request)
+        data = await read_json(request, 4096)
+        accounts.require(request)
+        if data.get("library") != store.library:
+            raise Problem(409, "工作区已切换，未转换引用")
+        if not isinstance(data.get("token"), str) or not data["token"]:
+            raise Problem(400, "请先查看完整的引用预览")
+        return await run_in_threadpool(references.preview, store, note, data.get("anchor"), detach=data["token"])
 
     @app.post("/api/notes/{note}")
     async def save(note: str, request: Request):

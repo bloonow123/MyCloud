@@ -1,9 +1,13 @@
 import { EditorState, StateEffect, StateField, type Extension, type Range } from '@codemirror/state'
-import { Decoration, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from '@codemirror/view'
+import { Decoration, EditorView, keymap, ViewPlugin, WidgetType, type ViewUpdate } from '@codemirror/view'
+import { isolateHistory } from '@codemirror/commands'
 import { syntaxTree } from '@codemirror/language'
-import type { MarkdownConfig } from '@lezer/markdown'
+import { GFM, parser, type MarkdownConfig } from '@lezer/markdown'
 import katex from 'katex'
+import { Embed, type EmbedActions, type OpenPage } from './embeds'
 import './live.css'
+
+export { refreshEmbeds } from './embeds'
 
 // Let Markdown consume escapes, inline code and fences before recognizing math.
 export const mathSyntax: MarkdownConfig = {
@@ -127,7 +131,80 @@ const marks: Record<string, string> = {
   InlineCode: 'mc-inline-code', Autolink: 'mc-link',
 }
 
-function decorate(state: EditorState, span: Span, assetUrl: AssetUrl) {
+const pageURL = /^([a-z][a-z0-9_-]{0,63})\.md(?:#mc-([a-f0-9]{32}))?$/
+const excerptParser = parser.configure([GFM,mathSyntax])
+
+// Reuse the same Markdown grammar without creating nested editors. Only
+// backend-provided embed nodes may expand; unknown HTML stays literal text.
+function renderExcerpt(root:HTMLElement, text:string, open:OpenPage) {
+  const block = document.createElement('div')
+  block.className = 'mc-embed-text'
+  root.append(block)
+  if (text.length > 120000) {
+    block.textContent = text
+    return
+  }
+  const tree = excerptParser.parse(text)
+  type Node = typeof tree.topNode
+  function render(parent:HTMLElement, node:Node) {
+    const { name, from, to } = node
+    const raw = () => text.slice(from,to)
+    if (['EmphasisMark','StrikethroughMark','HeaderMark','CodeMark'].includes(name)) return
+    if (name === 'Escape') return parent.append(raw().slice(1))
+    if (name === 'Link' || name === 'Image') {
+      const url = node.getChild('URL')
+      const [start,end] = node.getChildren('LinkMark')
+      if (!url || !start || !end) return parent.append(raw())
+      const path = text.slice(url.from,url.to)
+      const label = text.slice(start.to,end.from).replace(/\\(.)/g,'$1')
+      const page = pageURL.exec(path)
+      if (name === 'Link' && page) {
+        const link = document.createElement('button')
+        link.type = 'button'
+        link.className = 'mc-link'
+        link.textContent = label
+        link.onclick = ()=>open(page[1],page[2])
+        return parent.append(link)
+      }
+      if (name === 'Image' && /^assets\/[a-f0-9]{64}\.(png|jpg|webp|gif)$/.test(path)) {
+        const img = document.createElement('img')
+        img.alt = label
+        img.loading = 'lazy'
+        img.onerror = () => img.replaceWith('图片无法加载：'+label)
+        img.src = '/' + path
+        return parent.append(img)
+      }
+      return parent.append(raw())
+    }
+    const span = document.createElement('span')
+    if (name === 'InlineMath' || name === 'DisplayMath') {
+      const display = name==='DisplayMath'
+      const n = display ? 2 : 1
+      span.className = display ? 'mc-displaymath' : 'mc-inlinemath'
+      formula(span,raw().slice(n,-n).trim(),display)
+    } else if (name==='Table') {
+      span.className = 'mc-table'
+      renderTable(span,raw())
+    } else if (name==='FencedCode' || name==='CodeBlock') {
+      span.className = 'mc-embed-code'
+      span.textContent = node.getChildren('CodeText').map(c=>text.slice(c.from,c.to)).join('\n')
+    } else if (node.firstChild) {
+      span.className = name.startsWith('ATXHeading') ? 'mc-embed-heading' : (marks[name] || '')
+      let at = from
+      for (let child:Node|null = node.firstChild; child; child=child.nextSibling) {
+        const gap = text.slice(at,child.from)
+        span.append(name==='Document' ? gap.replace(/\n(?:[ \t]*\n){2,}/g,'\n\n') : gap)
+        render(span,child)
+        at = child.to
+      }
+      span.append(text.slice(at,to))
+    } else return parent.append(raw())
+    parent.append(span)
+  }
+  render(block,tree.topNode)
+}
+
+function decorate(state: EditorState, span: Span, assetUrl: AssetUrl, actions:EmbedActions) {
   const { doc, selection } = state
   const ranges: Range<Decoration>[] = []
   const active = (from: number, to: number) => selection.ranges.some(r => r.from <= to && r.to >= from)
@@ -170,8 +247,17 @@ function decorate(state: EditorState, span: Span, assetUrl: AssetUrl) {
         // Lezer also emits Link for unmatched reference labels such as [0, 1].
         const url = ref.node.getChild('URL')
         if (!url) return
-        const page = /^([a-z][a-z0-9_-]{0,63})\.md$/.exec(doc.sliceString(url.from, url.to))
-        const attributes = page ? { 'data-page-id': page[1], title: 'Ctrl / ⌘ + 点击打开页面' } : undefined
+        const page = pageURL.exec(doc.sliceString(url.from, url.to))
+        const row = doc.lineAt(from)
+        if (page && to <= row.to && /^ {0,3}$/.test(doc.sliceString(row.from,from))
+            && /^[ \t]*$/.test(doc.sliceString(to,row.to))
+            && doc.sliceString(url.to,to)===' "mc:embed")'
+            && !selection.ranges.some(r=>r.from < row.to && r.to > row.from)) {
+          const widget = new Embed(row.text,page[1],page[2] || null,actions)
+          ranges.push(Decoration.replace({widget,block:true}).range(row.from,row.to))
+          return false
+        }
+        const attributes = page ? { 'data-page-id':page[1], 'data-anchor':page[2] || '', title:'Ctrl / ⌘ + 点击打开页面' } : undefined
         ranges.push(Decoration.mark({ class: 'mc-link', attributes }).range(from, to))
         if (active(from, to)) return
         const [start, end] = ref.node.getChildren('LinkMark')
@@ -213,7 +299,43 @@ function decorate(state: EditorState, span: Span, assetUrl: AssetUrl) {
       }
     },
   })
-  return Decoration.set(ranges, true)
+  // A collapsed gap is still a run of real source lines. Keep it out of
+  // literal blocks. Never collapse across the typing line: after Enter
+  // between paragraphs, hiding the cursor moves input to the end of the gap.
+  const gaps: Range<Decoration>[] = []
+  const tree = syntaxTree(state)
+  const lastLine = doc.lineAt(span.to).number
+  const typingLine = selection.main.empty ? doc.lineAt(selection.main.head).number : -1
+  let start = -1, end = -1
+  for (let n=doc.lineAt(span.from).number; n<=lastLine+1; n++) {
+    const row = n<=lastLine ? doc.line(n) : undefined
+    if (row && !(start>=0 && n===typingLine) &&
+        /^[ \t]*$/.test(row.text) && tree.resolve(row.from,1).name==='Document') {
+      if (start<0) start = row.to
+      end = row.to
+    } else if (start>=0) {
+      if (end>start) gaps.push(Decoration.replace({}).range(start,end))
+      start = -1
+    }
+  }
+  return { decorations:Decoration.set(ranges, true), gaps:Decoration.set(gaps) }
+}
+
+function newParagraph(view:EditorView) {
+  const { state } = view
+  const { head, empty } = state.selection.main
+  const row = state.doc.lineAt(head)
+  if (view.composing || !empty || state.selection.ranges.length!==1 || head!==row.to || !row.text.trim()) return false
+  // Leave lists, quotes, code, tables and explicit Markdown line breaks to
+  // the existing Markdown keymap. Shift+Enter always keeps a single newline.
+  let node = syntaxTree(state).resolve(head,-1)
+  while (node.parent && node.parent.name!=='Document') node = node.parent
+  if (node.name!=='Paragraph' || node.to!==head || /(?: {2}|\\)$/.test(row.text)) return false
+  view.dispatch({
+    changes:{from:head,insert:'\n\n'}, selection:{anchor:head+2}, scrollIntoView:true,
+    userEvent:'input.paragraph', annotations:isolateHistory.of('full'),
+  })
+  return true
 }
 
 // Multiline replacements must be supplied directly by a state field, not a
@@ -227,19 +349,21 @@ function buffered(state: EditorState, { from, to }: Span) {
   }
 }
 
-export function liveMarkdown(assetUrl: AssetUrl, openPage: (id: string) => void): Extension {
+export function liveMarkdown(assetUrl: AssetUrl, openPage:OpenPage, repair:EmbedActions['repair'],
+                            warn:EmbedActions['warn']): Extension {
+  const actions:EmbedActions = {open:openPage,repair,warn,render:renderExcerpt}
   const navigation = EditorView.domEventHandlers({
     mousedown(event, view) {
       if (event.button !== 0 || !(event.ctrlKey || event.metaKey) || view.compositionStarted) return false
       const link = (event.target as Element).closest<HTMLElement>('.mc-link[data-page-id]')
       if (!link) return false
       event.preventDefault()
-      openPage(link.dataset.pageId!)
+      openPage(link.dataset.pageId!,link.dataset.anchor || undefined)
       return true
     },
   })
   function build(state: EditorState, span: Span) {
-    return { span, decorations: decorate(state, span, assetUrl) }
+    return { span, ...decorate(state, span, assetUrl, actions) }
   }
   const field = StateField.define<ReturnType<typeof build>>({
     create: state => build(state, buffered(state, { from: 0, to: 0 })),
@@ -255,7 +379,11 @@ export function liveMarkdown(assetUrl: AssetUrl, openPage: (id: string) => void)
       }
       return build(tr.state, { from, to })
     },
-    provide: f => EditorView.decorations.from(f, value => value.decorations),
+    provide: f => [
+      EditorView.decorations.from(f, value => value.decorations),
+      EditorView.decorations.from(f, value => value.gaps),
+      EditorView.atomicRanges.of(view => view.state.field(f).gaps),
+    ],
   })
   const viewport = ViewPlugin.fromClass(class {
     frame = 0
@@ -273,5 +401,6 @@ export function liveMarkdown(assetUrl: AssetUrl, openPage: (id: string) => void)
     }
     destroy() { cancelAnimationFrame(this.frame) }
   })
-  return [field, viewport, navigation, EditorView.editorAttributes.of({ class: 'cm-live' })]
+  return [field, viewport, navigation, keymap.of([{key:'Enter',run:newParagraph}]),
+    EditorView.editorAttributes.of({ class: 'cm-live' })]
 }

@@ -192,6 +192,33 @@ class ApplicationTests(unittest.TestCase):
             self.assertEqual(client.post("/api/tree", headers=headers, json=stale).status_code, 409)
             self.assertEqual(client.get("/api/notes").json(), current)
 
+    def test_private_references_resolve_only_confirmed_revisions(self):
+        endpoint = "/api/references/example"
+        with self.client() as client:
+            for path in (NOTE + "/targets", NOTE + "/backlinks", endpoint):
+                self.assertEqual(client.get(path).status_code, 401)
+            for path in (NOTE + "/anchors", endpoint + "/detach"):
+                self.assertEqual(client.post(path, json={}).status_code, 401)
+            headers = self.login(client)
+            source = client.get(NOTE + "/targets").json()
+            request = dict(library=source["library"], base=source["revision"], kind="range",
+                           start=0, end=1, anchor=uuid4().hex)
+            bind = NOTE + "/anchors"
+            self.assertEqual(client.post(bind, json=request).status_code, 403)
+            self.assertEqual(client.post(bind, headers=headers, json=request | {"base": 99}).status_code, 409)
+            self.assertEqual(client.post(bind, headers=headers, json=request).json()["state"], "ok")
+            result = client.get(endpoint, params={"anchor": request["anchor"]}).json()
+            self.assertEqual(result["parts"], [{"text":"原文"}])
+            copy = dict(library=source["library"], anchor=request["anchor"], token=result["token"])
+            detach = endpoint + "/detach"
+            self.assertEqual(client.post(detach, json=copy).status_code, 403)
+            self.assertEqual(client.post(detach, headers=headers, json=copy).json()["text"], "原文")
+            self.assertEqual(client.get(NOTE).json()["revision"], source["revision"])
+            edit = dict(library=source["library"], base=source["revision"], requestId=str(uuid4()),
+                        text="原文变化", edits=[{"from":2,"to":2,"insert":"变化"}])
+            self.assertEqual(client.post(NOTE, json=edit, headers=headers).status_code, 200)
+            self.assertEqual(client.post(detach, headers=headers, json=copy).status_code, 409)
+
     def test_origin_and_csrf_checked_before_mutation(self):
         with self.client() as client:
             token = client.get("/api/session").json()["csrf"]

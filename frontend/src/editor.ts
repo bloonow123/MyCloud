@@ -13,9 +13,9 @@ import type { Session } from './session'
 export type Tool = 'undo'|'redo'|'find'|'h1'|'h2'|'bold'|'italic'|'code'|'quote'|'list'|'math'|'link'|'table'|'block'
 export type Heading = { text: string, level: number, line: number }
 
-export function pageLink(id: string, title: string) {
+export function pageLink(id: string, title: string, anchor?: string, embed = false) {
   const label = title.replace(/[\\[\]`*_~<>&$|]/g, '\\$&')
-  return `[${label}](${id}.md)`
+  return `[${label}](${id}.md${anchor ? '#mc-'+anchor : ''}${embed ? ' "mc:embed"' : ''})`
 }
 
 export function outline(text: string) {
@@ -116,9 +116,10 @@ function format(view: EditorView, action: Tool) {
 
 export function createEditor(parent: HTMLElement, s: Session, source: boolean,
     changed: (view: EditorView, textChanged: boolean) => void, warn: (msg: string) => void,
-    openPage: (id: string) => void) {
+    openPage: (id:string, anchor?:string) => void, repair: (id:string, anchor:string) => void,
+    pickReference: () => void) {
   const mode = new Compartment()
-  const live = liveMarkdown(path => assetUrl(s, path, inserted), openPage)
+  const live = liveMarkdown(path => assetUrl(s, path, inserted), openPage, repair, warn)
   const display = (raw: boolean) => raw ? [lineNumbers(), EditorView.editorAttributes.of({class:'raw'})] : live
   let inserted: Asset | undefined
   let destroyed = false
@@ -184,7 +185,20 @@ export function createEditor(parent: HTMLElement, s: Session, source: boolean,
         ...searchKeymap, ...historyKeymap, ...defaultKeymap, indentWithTab,
       ]),
       EditorView.updateListener.of(update => {
-        if (update.docChanged) s.edit(update.state.doc.toString(),inserted)
+        if (update.docChanged) {
+          const {doc, selection} = update.state
+          s.edit(doc.toString(),update.changes,inserted)
+          const at = selection.main.head
+          if (at >= 2 && selection.main.empty && doc.sliceString(at-2,at)==='[['
+              && update.transactions.some(tr=>tr.isUserEvent('input.type')) && !update.view.composing) {
+            const node = syntaxTree(update.state).resolveInner(at-1,-1)
+            if (!node.name.includes('Code') && !node.name.includes('Math')) {
+              queueMicrotask(() => {
+                if (!destroyed && view.hasFocus && view.state.doc===doc && view.state.selection.eq(selection)) pickReference()
+              })
+            }
+          }
+        }
         if (update.docChanged || update.selectionSet || update.viewportChanged) changed(update.view,update.docChanged)
       }),
     ],
@@ -194,13 +208,16 @@ export function createEditor(parent: HTMLElement, s: Session, source: boolean,
   }
   return {
     view, insertImage,
-    insertPageLink(id: string, title: string) {
+    insertLink(markdown:string, embed=false, trigger=false) {
       const { head } = view.state.selection.main
       // A preceding "!" or backslash could turn the link into an image or literal text.
-      const previous = head ? view.state.sliceDoc(head - 1, head) : ''
-      const insert = (/[!\\]/.test(previous) ? ' ' : '') + pageLink(id, title)
+      const from = trigger ? head - 2 : head
+      const previous = from ? view.state.sliceDoc(from - 1, from) : ''
+      const insert = embed
+        ? (view.state.doc.lineAt(from).from === from ? '' : '\n\n') + markdown + '\n\n'
+        : (/[!\\]/.test(previous) ? ' ' : '') + markdown
       view.dispatch({
-        changes: { from: head, insert }, selection: { anchor: head + insert.length },
+        changes: { from, to: head, insert }, selection: { anchor: from + insert.length },
         userEvent: 'input.pageLink', annotations: isolateHistory.of('full'), scrollIntoView: true,
       })
       view.focus()

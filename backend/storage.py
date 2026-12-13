@@ -11,14 +11,13 @@ import sqlite3
 from threading import Lock
 from uuid import uuid4
 
-from . import database, tree
+from . import anchors, database, references, tree
 from .database import DATABASE, Problem, checked, connect, sync_dir
 from .search import SearchIndex
 
 
 REQUEST = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 IMAGE = re.compile(r"([0-9a-f]{64})\.(png|jpg|webp|gif)")
-ATTACHED = re.compile(r"!\[[^\]\n]*\]\(assets/(" + IMAGE.pattern + r")\)")
 PROJECT = Path(__file__).resolve().parents[1]
 EMPTY_DIGEST = sha256(b"").hexdigest()
 
@@ -89,7 +88,7 @@ def initialize(root: Path, username: str, password_hash: str, notes: dict[str, t
         _verify_image(name, data)
     for note, (_, text) in notes.items():
         tree.note_id(note)
-        if any(m[1] not in assets for m in ATTACHED.finditer(text)):
+        if references.image_names(text) - assets.keys():
             raise Problem(422, "初始笔记缺少图片")
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
     with _writer(root, create=True):
@@ -166,8 +165,12 @@ def _publish(target, batch, expected, old=None):
         raise Problem(503, "文件发布校验失败")
 
 
-def _fingerprint(note, base, digest, names):
-    return sha256(json.dumps([note, base, digest, sorted(names)]).encode()).hexdigest()
+def _fingerprint(note, base, digest, names, edits=None, confirmation=None):
+    fields = [note, base, digest, sorted(names)]
+    # Preserve request identity for pre-v5 drafts and their receipts.
+    if edits is not None or confirmation is not None:
+        fields.extend([edits, confirmation])
+    return anchors.checksum(fields)
 
 
 def _tree_fingerprint(change):
@@ -231,14 +234,23 @@ class Store:
     def _finish(self, db, row):
         try:
             plan = json.loads(row["pending"])
+            if not isinstance(plan, dict):
+                raise ValueError()
             note = tree.note_id(row["note"])
             base = db.execute("SELECT revision,digest FROM notes WHERE id=?", (note,)).fetchone()
+            if db.execute("PRAGMA user_version").fetchone()[0] >= 5:
+                # The edit text is deliberately not journaled. The seal covers
+                # the derived coordinates needed even after the file was replaced.
+                seal = plan.pop("seal")
+                if seal != anchors.checksum([row["request"], row["fingerprint"], plan]):
+                    raise Problem(503, "未完成的保存记录校验失败")
             if (not base or base["revision"] + 1 != row["revision"] or plan["old"] != base["digest"]
                     or not re.fullmatch("[0-9a-f]{32}", plan["batch"])
                     or not re.fullmatch("[0-9a-f]{64}", plan["new"])
                     or not isinstance(plan["images"], list)
                     or not all(IMAGE.fullmatch(name) for name in plan["images"])
-                    or row["fingerprint"] != _fingerprint(note, base["revision"], plan["new"], plan["images"])):
+                    or row["fingerprint"] != _fingerprint(note, base["revision"], plan["new"], plan["images"],
+                                                         plan.get("edits"), plan.get("confirmation"))):
                 raise Problem(503, "未完成的保存与原版本不符")
         except (Problem, KeyError, ValueError, TypeError, RecursionError) as exc:
             raise Problem(503, "未完成的保存记录无效") from exc
@@ -249,6 +261,7 @@ class Store:
             db.executemany("INSERT OR IGNORE INTO assets(name) VALUES (?)", [(n,) for n in plan["images"]])
             db.execute("UPDATE notes SET revision=?,digest=? WHERE id=?",
                        (row["revision"], plan["new"], note))
+            anchors.apply(db, note, row["revision"], plan.get("anchors", []))
             db.execute("UPDATE operations SET pending=NULL WHERE request=?", (row["request"],))
 
     def notes(self):
@@ -410,15 +423,20 @@ class Store:
         except UnicodeEncodeError as exc:
             raise Problem(400, "正文含无效字符") from exc
         digest = sha256(body).hexdigest()
-        fingerprint = _fingerprint(note, base, digest, images)
+        existing_images = references.image_names(text) - images.keys()
+        edits = anchors.intent(payload)
+        confirmation = payload.get("confirmation")
+        fingerprint = _fingerprint(note, base, digest, images, edits, confirmation)
         with self._session(write=True) as db:
             previous = self._previous(db, request, fingerprint)
             if previous:
                 return self._receipt(previous)
-            row, _ = self._current(db, note)
+            row, old = self._current(db, note)
             if base != row["revision"]:
                 raise Problem(409, "服务器已有较新版本")
-            for name in {m[1] for m in ATTACHED.finditer(text)} - images.keys():
+            intent = _fingerprint(note, base, digest, images, edits) if confirmation else fingerprint
+            bindings = anchors.plan(self, db, note, old.decode(), payload, intent)
+            for name in existing_images:
                 try:
                     self._image(db, name)
                 except Problem as exc:
@@ -439,7 +457,9 @@ class Store:
             if digest != row["digest"]:
                 _write(self.root / "notes" / f".{batch}-{note}.md", body)
             sync_dir(self.root / "notes")
-            plan = dict(batch=batch, old=row["digest"], new=digest, images=sorted(images))
+            plan = dict(batch=batch, old=row["digest"], new=digest, images=sorted(images),
+                        edits=edits, confirmation=confirmation, anchors=bindings)
+            plan["seal"] = anchors.checksum([request, fingerprint, plan])
             # An uncertain commit must be reconciled from a new connection,
             # not guessed from the file or compensated by deleting staged data.
             with db:

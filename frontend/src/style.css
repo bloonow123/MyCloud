@@ -142,6 +142,12 @@ footer { padding:0 18px 0 26px; border-top:1px solid var(--line); font-size:12px
   font-variant-numeric:tabular-nums; color:#69768c; height:39px; gap:20px }
 footer .status { gap:7px }
 footer .status svg { width:15px; height:15px; color:#46866f }
+.links-trigger { height:26px; padding:0 6px; color:#52698e }
+.links-trigger svg { width:14px }
+.link-list { max-height:46vh; overflow:auto }
+.link-list>* { width:100%; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px }
+.link-list span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.link-list small { flex:none; color:var(--muted); font-size:12px }
 i { width:6px; height:6px; background:#dc952a; border-radius:50%; display:inline-block }
 .stat { margin-left:auto }
 footer .icon svg { width:15px }

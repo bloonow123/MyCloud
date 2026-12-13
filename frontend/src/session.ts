@@ -1,11 +1,43 @@
 import { shallowReactive } from 'vue'
+import { ChangeSet } from '@codemirror/state'
 import { account, authorized } from './access'
 
 export type Asset = { name: string; data: string }
 type Note = { id: string; library: string; revision: number; text: string }
-type Submission = { library: string; base: number; text: string; requestId: string; assets: Asset[] }
+type Edit = { from:number; to:number; insert:string }
+type Submission = { library: string; base: number; text: string; requestId: string; assets: Asset[];
+  edits?: Edit[]; confirmation?: string }
 type Pending = { sequence: number; body: Submission; digest: string }
-type Draft = { text: string; assets: Asset[]; revision: number; sequence: number; pending?: Pending }
+type Draft = { text: string; assets: Asset[]; revision: number; sequence: number; pending?: Pending;
+  changes?: unknown; tail?: unknown }
+export type Backlink = { id:string; title:string; revision:number; line:number; embed:boolean; anchor:string|null }
+
+function editsOf(changes?: ChangeSet) {
+  if (!changes) return
+  const edits: Edit[] = []
+  changes.iterChanges((from,to,_a,_b,insert)=>edits.push({from,to,insert:insert.toString()}))
+  return edits
+}
+
+// Identical text can still move an original span: delete the first of two
+// identical lines and append a copy. Only unchanged positions are a no-op.
+function shifted(changes?: ChangeSet) {
+  let moved = false
+  changes?.iterChangedRanges((from,to,newFrom,newTo) => {
+    if (from !== newFrom || to !== newTo) moved = true
+  })
+  return moved
+}
+
+function loadChanges(json:unknown, length:number) {
+  if (json === undefined) return
+  try {
+    const changes = ChangeSet.fromJSON(json)
+    if (changes.newLength === length) return changes
+  } catch {
+    // A legacy or damaged trace must not prevent recovering the text itself.
+  }
+}
 
 export type Session = {
   id: string
@@ -19,10 +51,11 @@ export type Session = {
   draftSaved: boolean
   unresolved: boolean
   retry: boolean
-  edit(text: string, asset?: Asset): void
+  impact?: {token:string; items:Backlink[]}
+  edit(text: string, changes: ChangeSet, asset?: Asset): void
   flush(): Promise<void>
   dispose(): void
-  save(): Promise<void>
+  save(confirmation?: string): Promise<void>
   restore(): void
   discard(): Promise<void>
 }
@@ -92,6 +125,7 @@ async function readNote(id: string): Promise<Note> {
   if (!result.ok) throw new Error(note.error || '无法读取笔记')
   if (note.id !== id || typeof note.text !== 'string' || !Number.isSafeInteger(note.revision)
       || note.library !== account.value?.library) throw new Error('笔记版本或工作区无效')
+  note.text = note.text.replace(/\r\n?/g,'\n')
   return note
 }
 
@@ -119,13 +153,17 @@ async function lookup(id: string, pending: Pending) {
 
 const storageWarning = '本机草稿不可用，未保存的输入仅在当前页。请勿刷新，必要时先复制或导出。'
 
-export async function openSession(id: string): Promise<Session> {
+export async function openSession(id: string, published: () => void): Promise<Session> {
   const note = await readNote(id)
   const slot = await openSlot(note).catch(() => null)
   let recovery = slot?.draft
   if (slot) slot.draft = undefined
   let sequence = 0
   let pending: Pending | undefined
+  // One compact edit map against the last acknowledged text. While a save is
+  // pending, also track edits relative to the frozen request in case it succeeds.
+  let changes: ChangeSet | undefined = ChangeSet.empty(note.text.length)
+  let tail: ChangeSet | undefined
   let timer: number | undefined
 
   const s = shallowReactive<Session>({
@@ -154,8 +192,12 @@ export async function openSession(id: string): Promise<Session> {
         if (sent === recovery.sequence && recovery.text === body.text) recovery = undefined
         else {
           recovery.revision = revision
+          recovery.changes = recovery.tail
+          recovery.tail = undefined
           recovery.pending = undefined
         }
+        changes = ChangeSet.empty(note.text.length)
+        queueMicrotask(published)
         await slot.write(recovery)
       }
     } catch {
@@ -175,6 +217,8 @@ export async function openSession(id: string): Promise<Session> {
     s.assets = recovery.assets
     sequence = recovery.sequence
     pending = recovery.pending
+    changes = loadChanges(recovery.changes, s.text.length)
+    tail = loadChanges(recovery.tail, s.text.length)
     s.revision = recovery.revision
     s.status = pending ? 'unknown' : note.revision === s.revision ? 'dirty' : 'conflict'
     s.message = pending ? (s.retry ? '未查到凭据，重试只发送上次保存的内容。' : '请核对上次保存结果。')
@@ -184,13 +228,20 @@ export async function openSession(id: string): Promise<Session> {
     recovery = undefined
   }
 
-  function edit(text: string, asset?: Asset) {
-    if (recovery || (s.text === text && !asset)) return
+  function edit(text: string, delta: ChangeSet, asset?: Asset) {
+    if (recovery) return
+    changes = changes?.compose(delta)
+    tail = tail?.compose(delta)
+    if (s.impact) {
+      s.impact = undefined
+      s.message = slot ? '' : storageWarning
+    }
     s.text = text
     if (asset && !s.assets.some(item => item.name === asset.name)) s.assets = [...s.assets, asset]
     sequence++
     if (s.status === 'clean' || s.status === 'dirty') {
-      s.status = text === s.serverText ? 'clean' : 'dirty'
+      s.status = text === s.serverText && !shifted(changes) ? 'clean' : 'dirty'
+      if (s.status === 'clean') changes = ChangeSet.empty(text.length)
     }
     s.draftSaved = false
     // Throttle rather than debounce: continuous typing must also be recoverable.
@@ -202,7 +253,8 @@ export async function openSession(id: string): Promise<Session> {
     timer = undefined
     if (recovery || !slot) return
     const snapshot = s.status === 'clean' ? undefined
-      : { text: s.text, assets: s.assets, revision: s.revision, sequence, pending }
+      : { text: s.text, assets: s.assets, revision: s.revision, sequence, pending,
+          changes: changes?.toJSON(), tail: tail?.toJSON() }
     try {
       await slot.write(snapshot)
       if (!snapshot || (sequence === snapshot.sequence && pending === snapshot.pending)) {
@@ -226,6 +278,9 @@ export async function openSession(id: string): Promise<Session> {
       sequence++
       s.status = 'clean'
       s.text = s.serverText = latest.text
+      changes = ChangeSet.empty(latest.text.length)
+      tail = undefined
+      s.impact = undefined
       s.revision = latest.revision
       s.assets = []
       s.draftText = ''
@@ -236,8 +291,10 @@ export async function openSession(id: string): Promise<Session> {
     }
   }
 
-  async function save() {
+  async function save(confirmation?:string) {
     if (s.status !== 'dirty' && s.status !== 'unknown') return
+    if (confirmation && s.impact?.token !== confirmation) return
+    s.impact = undefined
     const checking = !!pending
     const retry = s.retry
     s.retry = false
@@ -245,11 +302,14 @@ export async function openSession(id: string): Promise<Session> {
     s.message = slot ? '' : storageWarning
     if (!pending) {
       const sent = sequence
+      tail = ChangeSet.empty(s.text.length)
       const body = { library: note.library, base: s.revision, requestId: crypto.randomUUID(),
+        edits:editsOf(changes), confirmation,
         text: s.text, assets: s.assets.filter(a => s.text.includes('assets/' + a.name)) }
       try {
         pending = { sequence:sent, body, digest:await digest(id, sent, body) }
       } catch {
+        tail = undefined
         s.status = 'dirty'
         s.message = '无法生成保存摘要，未发送请求。请先导出正文。'
         return
@@ -282,19 +342,24 @@ export async function openSession(id: string): Promise<Session> {
             if (latest?.library === note.library) s.serverText = latest.text
             else reason += ' 无法取得新版本，当前仅能对照原始基线。'
           }
+          if (result.status === 412 && error.impact && sent === sequence) s.impact = error.impact
           s.message = reason
           s.status = result.status === 409 ? 'conflict' : 'dirty'
           pending = undefined
+          tail = undefined
           s.unresolved = false
           return
         }
       }
       s.revision = await receipt(result, id, body)
       s.serverText = body.text
+      changes = sent === sequence ? ChangeSet.empty(body.text.length) : tail
+      tail = undefined
       s.assets = s.assets.filter(a => !body.assets.some(saved => saved.name === a.name))
       s.status = sent === sequence ? 'clean' : 'dirty'
       pending = undefined
       s.unresolved = false
+      queueMicrotask(published)
     } catch (e) {
       s.status = 'unknown'
       s.message = e instanceof DamagedSubmission

@@ -2,23 +2,25 @@
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, shallowReactive, shallowRef, watch } from 'vue'
 import type { EditorView } from '@codemirror/view'
 import {
-  AlignLeft, ArrowLeft, Bold, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CodeXml,
+  AlignLeft, ArrowLeft, Bold, BookCopy, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CodeXml,
   Download, FilePlus2, FileText, LogOut, Plus, Heading1, Heading2, ImagePlus,
   Italic, Keyboard, Link2, List, Maximize2, Minimize2, Notebook, PanelLeft,
   Redo2, Save, Search, Files, Sigma, SquareCode, Table2, TextQuote, Undo2, X,
 } from '@lucide/vue'
-import { createEditor, outline, type Heading, type Tool } from './editor'
-import { openSession, type Session } from './session'
+import { createEditor, outline, pageLink, type Heading, type Tool } from './editor'
+import { openSession, type Backlink, type Session } from './session'
+import { refreshEmbeds } from './live'
+import ReferenceDialog from './ReferenceDialog.vue'
 import PageTree from './PageTree.vue'
 import PageDialog from './PageDialog.vue'
 import SearchDialog from './SearchDialog.vue'
 import { clearHighlight, locate, type Destination } from './searchNavigation'
 import { useVisits } from './visits'
 import { usePageTree } from './tree'
-import { account, logout } from './access'
+import { account, authorized, logout } from './access'
 import 'katex/dist/katex.min.css'
 
-type Action = Tool|'image'|'child'|'pageLink'
+type Action = Tool|'image'|'child'|'pageLink'|'copyLink'
 type Editor = ReturnType<typeof createEditor>
 const tools: {id:Action, name:string, icon:typeof Bold, start?:boolean}[] = [
   {id:'undo',name:'撤销  Ctrl+Z',icon:Undo2},
@@ -31,7 +33,8 @@ const tools: {id:Action, name:string, icon:typeof Bold, start?:boolean}[] = [
   {id:'quote',name:'引用',icon:TextQuote,start:true},
   {id:'list',name:'列表',icon:List},
   {id:'link',name:'链接',icon:Link2,start:true},
-  {id:'pageLink',name:'插入页面链接',icon:Files},
+  {id:'pageLink',name:'插入引用',icon:Files},
+  {id:'copyLink',name:'复制引用',icon:BookCopy},
   {id:'child',name:'新建子页面并插入链接',icon:FilePlus2},
   {id:'image',name:'插入图片',icon:ImagePlus},
   {id:'table',name:'表格',icon:Table2},
@@ -46,6 +49,7 @@ const searchDialog = ref<InstanceType<typeof SearchDialog>>()
 const searching = ref(false)
 const managing = ref(false)
 const confirming = ref(false)
+const referenceDialog = ref<InstanceType<typeof ReferenceDialog>>()
 const tabs = ref<HTMLElement>()
 const childList = ref(false)
 const sessions = shallowReactive(new Map<string,Session>())
@@ -58,7 +62,7 @@ const outlineOpen = ref(true)
 const container = ref<HTMLElement>()
 const picker = ref<HTMLInputElement>()
 const modal = ref<HTMLDialogElement>()
-const dialog = ref<'shortcuts'|'discard'|'compare'|'close'>('shortcuts')
+const dialog = ref<'shortcuts'|'discard'|'compare'|'close'|'impact'|'links'>('shortcuts')
 const closing = shallowRef<Session>()
 const closingBusy = ref(false)
 const closeError = ref('')
@@ -143,14 +147,16 @@ function show(s: Session, reset = false) {
   }
   current.value = s
   let entry = editors.get(s.id)
+  const reused = !!entry
   if (!entry) {
-    entry = createEditor(container.value!, s, source.value, update, warn, select)
+    entry = createEditor(container.value!, s, source.value, update, warn, openReference, repair, ()=>pickReference(true))
     editors.set(s.id, entry)
     const view = entry.view
     view.scrollDOM.addEventListener('scroll', () => markPosition(view),{passive:true})
   }
   const view = entry.view
   view.dom.hidden = false
+  if (reused) refreshEmbeds(view)
   if (view.dom.classList.contains('raw') !== source.value) entry.setSource(source.value)
   window.clearTimeout(outlineTimer)
   headings.value=outline(s.text)
@@ -180,7 +186,7 @@ async function select(id:string, replace=false, hit?:Destination) {
       void old?.flush()
       let session = sessions.get(id)
       if (!session) {
-        const load = opening.get(id) || openSession(id)
+        const load = opening.get(id) || openSession(id, published)
         opening.set(id,load)
         try { session = await load }
         finally { opening.delete(id) }
@@ -272,19 +278,98 @@ async function checkTree() {
     if (!result) return
     if (result.command.action === 'create') {
       await select(result.id)
-      warn('已确认新页面。如需正文链接，请在原页使用「插入页面链接」。')
+      warn('已确认新页面。如需正文链接，请在原页使用「插入引用」。')
     } else warn('已确认页面树变更')
   } catch(e) { warn(e instanceof Error ? e.message : '请刷新后核对页面树。') }
 }
-function insertLink(id:string) {
+const updates = new BroadcastChannel('mycloud-references')
+function refreshVisible() {
+  const active = editor()
+  if (active && account.value && !document.hidden) refreshEmbeds(active.view)
+}
+updates.onmessage = refreshVisible
+function published() {
+  if (!account.value) return
+  refreshVisible()
+  updates.postMessage('refresh')
+}
+
+// A source picker may outlive a login or a change in the original editor.
+function pickReference(trigger=false) {
+  const original = editor()
+  if (!original || inDialog() || !account.value) return
+  const {doc, selection} = original.view.state
+  const accept = (markdown:string,embed:boolean) => {
+    const now = original.view.state
+    if (!account.value || editor()!==original || doc!==now.doc || !now.selection.eq(selection)) {
+      warn('编辑位置已变，请重新插入。')
+      return
+    }
+    original.insertLink(markdown,embed,trigger)
+  }
+  void referenceDialog.value?.open({mode:'insert',accept})
+}
+function copyReference() {
+  const s = current.value, active = editor()
+  if (!active || !s) return
+  if (s.status!=='clean') return warn('请先保存来源页，再复制引用。')
+  const {doc,selection} = active.view.state
+  const {from,to} = selection.main
+  const start = doc.lineAt(from).number-1
+  const end = doc.lineAt(to>from ? to-1 : to).number
+  void referenceDialog.value?.open({mode:'copy',id:s.id,revision:s.revision,start,end})
+}
+function repair(id:string,anchor:string) {
+  if (!account.value || inDialog()) return
+  void referenceDialog.value?.open({mode:'repair',id,anchor})
+}
+async function openReference(id:string, anchor?:string) {
+  if (!anchor) return select(id)
+  const ticket = ++navigation
+  try {
+    const response = await authorized('/api/references/'+id+'?anchor='+encodeURIComponent(anchor))
+    const data = await response.json()
+    if (ticket!==navigation || !account.value || inDialog()) return
+    if (!response.ok || data.library!==account.value.library || data.id!==id || data.anchor!==anchor) throw new Error()
+    if (data.state==='missing' || data.state==='unresolved') {
+      if (window.confirm('此引用已失效或需要重新定位。要为共用这个入口的页面重新选择来源范围吗？')) repair(id,anchor)
+      return
+    }
+    await openLine(id,data.revision,data.start)
+  } catch { if (ticket===navigation) warn('无法核实引用来源，原页保持不变。') }
+}
+async function openLine(id:string, revision:number, start:number) {
+  modal.value?.close()
+  const selected = select(id)
+  const ticket = navigation
+  await selected
+  if (ticket!==navigation || current.value?.id!==id) return
+  if (current.value.revision!==revision || current.value.status!=='clean' || !Number.isSafeInteger(start)) {
+    warn('当前内容与引用版本不同，已保留原位置。')
+    return
+  }
+  jump(start+1)
+}
+const backlinks = shallowRef<Backlink[]>([])
+const linkStatus = ref('')
+async function showBacklinks() {
   const s = current.value
-  const page = byId.value.get(id)
-  if (!s || !page || !account.value || s.status==='recovery') return
-  editor()?.insertPageLink(id,page.title)
+  if (!s) return
+  backlinks.value = []
+  linkStatus.value = '正在核对已保存的页面…'
+  display('links')
+  try {
+    const response = await authorized('/api/notes/'+s.id+'/backlinks')
+    const data = await response.json()
+    if (s!==current.value || !account.value) return
+    if (!response.ok || data.library!==account.value.library) throw new Error()
+    backlinks.value = data.items
+    linkStatus.value = data.items.length ? '' : '暂时没有已保存的页面引用这里。'
+  } catch { linkStatus.value = '未能完整核对反链，请稍后再试。' }
 }
 async function created(id:string, link:boolean) {
   if (link && byId.value.get(id)?.parent === current.value?.id) {
-    insertLink(id)
+    editor()?.insertLink(pageLink(id,byId.value.get(id)!.title))
     await current.value?.flush()
   }
   await select(id)
@@ -347,7 +432,8 @@ function toggleFocus() {
 }
 function tool(id:Action) {
   if (id === 'child' && current.value) void pageDialog.value?.open({kind:'create',parent:current.value.id,link:true})
-  else if (id === 'pageLink') void pageDialog.value?.open({kind:'link'})
+  else if (id === 'pageLink') pickReference()
+  else if (id === 'copyLink') copyReference()
   else if (id === 'image') picker.value?.click()
   else if (id !== 'child') editor()?.run(id)
 }
@@ -368,7 +454,16 @@ function save() {
   if (!current.value || editor()?.view.composing) return
   if (current.value.status === 'clean') warn('当前内容已保存')
   else if (current.value.status === 'conflict') display('compare')
+  else if (current.value.impact) display('impact')
   else void current.value.save()
+}
+watch(()=>current.value?.impact, impact=>{
+  if (impact && account.value && !inDialog()) display('impact')
+})
+function acceptImpact() {
+  const s = current.value
+  modal.value?.close()
+  if (s?.impact) void s.save(s.impact.token)
 }
 function display(kind:typeof dialog.value) {
   dialog.value=kind
@@ -462,18 +557,21 @@ onDeactivated(() => {
 })
 onActivated(() => {
   document.title = title.value + ' · MyCloud'
-  if (current.value) editor()?.view.requestMeasure()
+  if (current.value) { editor()?.view.requestMeasure(); refreshVisible() }
   else void start()
 })
 onMounted(()=>{
   window.addEventListener('keydown',onKey,true)
   window.addEventListener('popstate',historyChanged)
+  document.addEventListener('visibilitychange',refreshVisible)
   document.addEventListener('visibilitychange',flushAll)
   window.addEventListener('pagehide',flushAll)
 })
 onUnmounted(()=>{
   window.removeEventListener('keydown',onKey,true)
   window.removeEventListener('popstate',historyChanged)
+  document.removeEventListener('visibilitychange',refreshVisible)
+  updates.close()
   window.removeEventListener('pagehide',flushAll)
   document.removeEventListener('visibilitychange',flushAll)
   window.removeEventListener('beforeunload',beforeUnload)
@@ -569,6 +667,7 @@ onUnmounted(()=>{
       </div>
       <div v-if="current?.message && current.status!=='recovery'" role="alert" class="notice">
         <CircleAlert/><span>{{ current.message }}</span>
+        <button v-if="current.impact" @click="display('impact')">查看影响</button>
         <button @click="download">下载正文</button>
         <button v-if="current.status==='conflict'" @click="display('compare')">对照原文</button>
       </div>
@@ -605,13 +704,17 @@ onUnmounted(()=>{
         <span class="status" :class="current.status" aria-live="polite">
           <CircleCheck v-if="current.status==='clean'"/><i v-else></i>{{ label }}
         </span>
+        <button class="links-trigger" @click="showBacklinks"><Link2/>反向链接</button>
         <span class="stat">{{ current.text.length.toLocaleString() }} 字符</span>
         <span>行 {{ line }}，列 {{ column }}</span>
         <button class="icon" title="下载 Markdown 正文（不含附图）" aria-label="下载 Markdown 正文" @click="download"><Download/></button>
       </footer>
     </main>
     <SearchDialog ref="searchDialog" :tree="tree" @active="searching=$event" @pick="hit=>select(hit.id,false,hit)"/>
-    <PageDialog ref="pageDialog" :tree="tree" @active="managing=$event" @created="created" @linked="insertLink"/>
+    <PageDialog ref="pageDialog" :tree="tree" @active="managing=$event" @created="created"/>
+    <ReferenceDialog ref="referenceDialog" :tree="tree" @active="managing=$event"
+      @copied="warn('已复制 Markdown 引用入口')"
+      @repaired="published(); warn('已更新引用范围')"/>
     <dialog ref="modal" :class="{compare:dialog==='compare'}" @click.self="!closingBusy && modal?.close()"
       @close="confirming=false" @cancel="closingBusy && $event.preventDefault()">
       <div class="card">
@@ -619,10 +722,32 @@ onUnmounted(()=>{
         <template v-if="dialog==='shortcuts'">
           <h2>键盘快捷键</h2>
           <div class="shortcut" v-for="[action,keys] in [
-            ['全局搜索与最近访问','Ctrl + K'],['跳转到页面链接','Ctrl + 点击'],
+            ['插入链接或嵌入','[['],['全局搜索与最近访问','Ctrl + K'],['跳转到页面链接','Ctrl + 点击'],
             ['手动保存','Ctrl + S'],['切换即时渲染 / 源码','Ctrl + /'],['页内查找','Ctrl + F'],
             ['粗体 / 斜体','Ctrl + B / I'],['撤销 / 重做','Ctrl + Z / Ctrl + Shift + Z'],['退出专注','Esc']
           ]" :key="action"><span>{{action}}</span><kbd>{{keys}}</kbd></div>
+        </template>
+        <template v-else-if="dialog==='links'">
+          <h2>反向链接</h2>
+          <p v-if="linkStatus">{{ linkStatus }}</p>
+          <div class="link-list">
+            <button v-for="(item,i) in backlinks" :key="i" @click="openLine(item.id,item.revision,item.line)">
+              <span>{{ item.title }}</span><small>{{ item.embed?'嵌入':'链接' }} · 第 {{ item.line+1 }} 行</small>
+            </button>
+          </div>
+        </template>
+        <template v-else-if="dialog==='impact'">
+          <h2>保存会影响现有引用</h2>
+          <p>以下 {{ current?.impact?.items.length }} 处引用将失效或需要重新定位。继续保存不会删除引用页。</p>
+          <div class="link-list">
+            <div v-for="(item,i) in current?.impact?.items" :key="i">
+              <span>{{ item.title }}</span><small>{{ item.embed?'嵌入':'链接' }} · 第 {{ item.line+1 }} 行</small>
+            </div>
+          </div>
+          <div class="row">
+            <button @click="modal?.close()">取消</button>
+            <button class="danger" @click="acceptImpact">确认影响并保存</button>
+          </div>
         </template>
         <template v-else-if="dialog==='close' && closing">
           <h2>关闭未保存的页面？</h2>
