@@ -1,0 +1,135 @@
+"""Workspace identity, schema and upgrade snapshots. The writer lock is held by storage."""
+from contextlib import closing, contextmanager
+import os
+from pathlib import Path
+import sqlite3
+import stat
+from uuid import uuid4
+
+
+class Problem(Exception):
+    def __init__(self, status: int, message: str):
+        self.status = status
+        super().__init__(message)
+
+
+DATABASE = "mycloud.sqlite3"
+APPLICATION = 0x4D59434C  # MYCL
+VERSION = 2
+
+
+def checked(path: Path, *, directory=False) -> Path:
+    """Reject existing redirects, hard-linked files and special devices, including broken links."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    regular = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not (stat.S_ISDIR(info.st_mode) if directory else regular)):
+        raise Problem(503, "工作区存在异常链接或文件类型")
+    return path
+
+
+def sync_dir(folder):
+    if os.name == "posix":
+        fd = os.open(folder, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def connect(path, *, create=False):
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        checked(path.with_name(path.name + suffix))
+    if create:
+        path.touch(mode=0o600, exist_ok=False)
+    # Never recreate a missing database during startup or interrupted writes.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+            raise Problem(503, "工作区必须使用 SQLite 默认回滚日志")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA synchronous=FULL")
+        yield db
+
+
+def _apply(db, version):
+    # Each DDL step and its version must survive or roll back together.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if version == 1:
+            db.execute(f"PRAGMA application_id={APPLICATION}")
+            db.execute("""CREATE TABLE library(
+                singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+                id TEXT NOT NULL, username TEXT NOT NULL, password_hash TEXT NOT NULL
+            )""")
+            db.execute("""CREATE TABLE notes(
+                id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision>0), digest TEXT NOT NULL
+            )""")
+            db.execute("CREATE TABLE assets(name TEXT PRIMARY KEY NOT NULL)")
+            db.execute("""CREATE TABLE operations(
+                request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
+                note TEXT NOT NULL REFERENCES notes(id), revision INTEGER NOT NULL,
+                pending TEXT, UNIQUE(note,revision)
+            )""")
+        elif version == 2:
+            db.execute("ALTER TABLE notes ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
+            db.execute("UPDATE notes SET position = rowid")
+            db.execute("CREATE INDEX unfinished ON operations(request) WHERE pending IS NOT NULL")
+        else:
+            raise Problem(503, "工作区升级步骤不存在")
+        db.execute(f"PRAGMA user_version={version}")
+
+
+def create_database(path, username, password_hash, records, assets):
+    with connect(path, create=True) as db:
+        _apply(db, 1)
+        with db:
+            db.execute("INSERT INTO library VALUES (1,?,?,?)", (str(uuid4()), username, password_hash))
+            db.executemany("INSERT INTO notes VALUES (?,?,1,?)", records)
+            db.executemany("INSERT INTO assets VALUES (?)", [(name,) for name in assets])
+        for version in range(2, VERSION + 1):
+            _apply(db, version)
+
+
+def inspect(db):
+    if db.execute("PRAGMA application_id").fetchone()[0] != APPLICATION:
+        raise Problem(409, "不是 MyCloud 正式工作区")
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if not 1 <= version <= VERSION:
+        raise Problem(409, "不支持此工作区版本，请检查程序版本")
+    identity = db.execute("SELECT id, username, password_hash FROM library WHERE singleton=1").fetchone()
+    if (not identity or not all(identity) or db.execute("PRAGMA quick_check").fetchone()[0] != "ok"
+            or db.execute("PRAGMA foreign_key_check").fetchone()):
+        raise Problem(503, "数据库完整性检查未通过")
+    # Verify required columns before a migration or a recovery can write.
+    db.execute("SELECT id,title,revision,digest FROM notes LIMIT 0")
+    if version >= 2:
+        db.execute("SELECT position FROM notes LIMIT 0")
+    db.execute("SELECT request,fingerprint,note,revision,pending FROM operations LIMIT 0")
+    db.execute("SELECT name FROM assets LIMIT 0")
+    return version, tuple(identity)
+
+
+def upgrade(root, db, version, identity):
+    if version == VERSION:
+        return
+    # Only schema changes are allowed here; this is not a full library backup.
+    folder = checked(root.with_name(root.name + ".backups"), directory=True)
+    folder.mkdir(mode=0o700, exist_ok=True)
+    name = f"before-v{version}-{uuid4().hex}"
+    temp = folder / (name + ".part")
+    with connect(temp, create=True) as backup:
+        db.backup(backup)
+        if inspect(backup) != (version, identity):
+            raise Problem(503, "升级前的数据库快照校验失败")
+    temp.rename(folder / (name + ".sqlite3"))
+    sync_dir(folder)
+    sync_dir(folder.parent)
+    for step in range(version + 1, VERSION + 1):
+        _apply(db, step)

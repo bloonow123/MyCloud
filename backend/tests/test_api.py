@@ -1,0 +1,158 @@
+"""Exercise the same-origin application using a fresh library and static bundle."""
+from base64 import b64decode, b64encode
+from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+from backend.app import create_app
+from backend.auth import hash_password
+from backend.storage import initialize, workspace
+
+
+ORIGIN = "https://notes.test"
+NOTE = "/api/notes/example"
+
+
+class ApplicationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.account = {"username": "reader", "password": str(uuid4())}
+        cls.password_hash = hash_password(cls.account["password"])
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "library"
+        self.dist = Path(tmp.name) / "dist"
+        (self.dist / "static").mkdir(parents=True)
+        (self.dist / "index.html").write_text("<title>MyCloud</title>", encoding="utf-8")
+        (self.dist / "static/app.js").write_text("// public", encoding="utf-8")
+        initialize(self.root, self.account["username"], self.password_hash, {"example": ("试读", "原文")})
+
+    @contextmanager
+    def client(self, origin=ORIGIN, **options):
+        with workspace(self.root) as store:
+            app = create_app(store, origin, dist=self.dist, **options)
+            with TestClient(app, base_url=ORIGIN) as client:
+                yield client
+
+    def login(self, client):
+        anonymous = client.get("/api/session").json()
+        self.assertFalse(anonymous["authenticated"])
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": anonymous["csrf"]}
+        response = client.post("/api/login", headers=headers, json=self.account)
+        self.assertEqual(response.status_code, 200)
+        session = response.json()
+        self.assertTrue(session["authenticated"])
+        self.assertNotEqual(session["csrf"], anonymous["csrf"])
+        self.assertEqual(session["username"], self.account["username"])
+        return {"Origin": ORIGIN, "X-CSRF-Token": session["csrf"]}
+
+    def test_host_must_match_the_canonical_origin(self):
+        with self.client("https://Notes.test:443") as client:
+            self.login(client)
+            self.assertEqual(client.get(NOTE, headers={"Host": "other.test"}).status_code, 400)
+
+    def test_public_shell_does_not_expose_private_files(self):
+        with self.client() as client:
+            self.assertIn("MyCloud", client.get("/").text)
+            self.assertEqual(client.get("/static/app.js").text, "// public")
+            for path in (NOTE, "/api/notes", f"/api/operations/{uuid4()}", "/assets/" + "a" * 64 + ".png"):
+                with self.subTest(path=path):
+                    self.assertEqual(client.get(path).status_code, 401)
+            self.login(client)
+            for path in ("/mycloud.sqlite3", "/notes/example.md", "/static/%2e%2e/%2e%2e/library/notes/example.md",
+                         "/assets/..%5cnotes%5cexample.md", "/api/notes/..%5cexample"):
+                with self.subTest(path=path):
+                    response = client.get(path)
+                    self.assertIn(response.status_code, (400, 403, 404))
+                    self.assertNotIn("原文", response.text)
+                    self.assertNotIn(str(self.root), response.text)
+
+    def test_login_rotates_identifier_and_protects_https_cookie(self):
+        with self.client() as client:
+            anonymous = client.get("/api/session").json()
+            headers = {"Origin": ORIGIN, "X-CSRF-Token": anonymous["csrf"]}
+            login = client.post("/api/login", headers=headers, json=self.account)
+            self.assertEqual(login.status_code, 200)
+            flags = login.headers["set-cookie"].lower()
+            self.assertIn("httponly", flags)
+            self.assertIn("secure", flags)
+            self.assertRegex(flags, r"samesite=(strict|lax)")
+            self.assertEqual(client.get(NOTE).status_code, 200)
+            old_cookie = login.request.headers["cookie"]
+            self.assertEqual(client.get(NOTE, headers={"cookie": old_cookie}).status_code, 401)
+
+    def test_origin_and_csrf_checked_before_mutation(self):
+        with self.client() as client:
+            token = client.get("/api/session").json()["csrf"]
+            for headers in ({"Origin": ORIGIN}, {"X-CSRF-Token": token},
+                            {"X-CSRF-Token": token, "Origin": "https://unrelated.test"}):
+                self.assertEqual(client.post("/api/login", headers=headers, json=self.account).status_code, 403)
+            headers = self.login(client)
+            note = client.get(NOTE).json()
+            edit = dict(requestId=str(uuid4()), library=note["library"], base=note["revision"], text="修改")
+            for invalid in (headers | {"Origin": "null"}, headers | {"X-CSRF-Token": token}):
+                self.assertEqual(client.post(NOTE, headers=invalid, json=edit).status_code, 403)
+                self.assertEqual(client.post("/api/logout", headers=invalid, json={}).status_code, 403)
+            self.assertEqual(client.get(NOTE).json(), note)
+
+    def test_password_failures_are_rate_limited(self):
+        with patch("backend.auth.now", return_value=100) as clock, self.client() as client:
+            csrf = client.get("/api/session").json()["csrf"]
+            headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+            for expected in (401, 401, 401, 401, 401, 429):
+                result = client.post("/api/login", headers=headers, json=self.account | {"password": "wrong"})
+                self.assertEqual(result.status_code, expected)
+                self.assertTrue(result.json()["error"])
+            self.assertEqual(client.get(NOTE).status_code, 401)
+            clock.return_value += 61
+            self.login(client)
+
+    def test_expired_session_cannot_read_or_write(self):
+        with patch("backend.auth.now", return_value=100) as clock, self.client(session_ttl=10) as client:
+            headers = self.login(client)
+            note = client.get(NOTE).json()
+            clock.return_value += 11
+            change = dict(requestId=str(uuid4()), library=note["library"], base=note["revision"], text="过期")
+            self.assertEqual(client.post(NOTE, headers=headers, json=change).status_code, 401)
+            self.assertEqual(client.get(NOTE).status_code, 401)
+            self.login(client)
+            self.assertEqual(client.get(NOTE).json(), note)
+
+    def test_save_receipt_and_attachment_survive_restart_but_logout_revokes_access(self):
+        png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yD9sAAAAASUVORK5CYII=")
+        name = sha256(png).hexdigest() + ".png"
+        asset = "/assets/" + name
+        key = str(uuid4())
+        operation = "/api/operations/" + key
+        with self.client() as client:
+            headers = self.login(client)
+            notes = client.get("/api/notes").json()
+            self.assertEqual([n["title"] for n in notes["notes"]], ["试读"])
+            request = dict(library=notes["library"], requestId=key, base=notes["notes"][0]["revision"],
+                           text=f"试写\n\n![图](assets/{name})", assets=[dict(name=name, data=b64encode(png).decode())])
+            response = client.post(NOTE, headers=headers, json=request)
+            self.assertEqual(response.status_code, 200)
+            receipt = response.json()
+            self.assertEqual(receipt["revision"], request["base"] + 1)
+            self.assertEqual(client.get(asset).content, png)
+            old_cookie = response.request.headers["Cookie"]
+            self.assertEqual(client.post("/api/logout", headers=headers, json={}).status_code, 204)
+            for path in (NOTE, asset, operation):
+                self.assertEqual(client.get(path, headers={"Cookie": old_cookie}).status_code, 401)
+
+        with self.client() as client:
+            headers = self.login(client)
+            self.assertEqual(client.get(operation).json(), receipt)
+            self.assertEqual(client.post(NOTE, headers=headers, json=request).json(), receipt)
+            stale = request | {"requestId": str(uuid4()), "text": "旧页面"}
+            self.assertEqual(client.post(NOTE, headers=headers, json=stale).status_code, 409)
+            self.assertEqual(client.get(NOTE).json()["text"], request["text"])
+            self.assertEqual(client.get(asset).content, png)

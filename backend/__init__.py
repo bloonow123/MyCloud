@@ -1,0 +1,1 @@
+"""MyCloud single-user application."""
