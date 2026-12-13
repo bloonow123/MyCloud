@@ -82,16 +82,20 @@ test('map layout: equally populated domains and subdomains form spaced islands, 
   })
   const graph=layoutPoints(points,tree)
   verify(graph,points.length)
-  for (const areas of [graph.regions,graph.groups.filter(g=>g.region==='root0')]) {
+  function nearestGaps(areas) {
     assert.equal(areas.length,12)
     for (const key of ['x','y']) assert.ok(new Set(areas.map(a=>a[key])).size>areas.length/2)
-    for (const [i,a] of areas.entries()) {
-      for (const b of areas.slice(i+1)) {
-        const gap=Math.max(b.left-a.right,a.left-b.right,b.top-a.bottom,a.top-b.bottom)
-        assert.ok(gap>=Math.min(a.right-a.left,a.bottom-a.top)*.15)
-      }
-    }
+    return areas.map(a=>{
+      const gaps=areas.filter(b=>b!==a).map(b=>Math.max(b.left-a.right,a.left-b.right,b.top-a.bottom,a.top-b.bottom))
+      return Math.min(...gaps)/Math.min(a.right-a.left,a.bottom-a.top)
+    })
   }
+  const domains=nearestGaps(graph.regions)
+  const siblings=nearestGaps(graph.groups.filter(g=>g.region==='root0'))
+  assert.ok(Math.min(...domains)>=.15)
+  assert.ok(Math.min(...siblings)>0)
+  assert.ok(Math.max(...siblings)<Math.min(...domains),'nearby siblings should read as a family')
+  assert.deepEqual(layoutPoints(points,tree,graph),graph)
 })
 
 test('map layout: irregular clusters preserve clearance and repeat without a cached layout',()=>{

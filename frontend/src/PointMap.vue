@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { ListTree, Maximize, Minus, Plus } from '@lucide/vue'
 import { layoutPoints, type Area, type Layout, type Position } from './mapLayout'
-import { clouds, paintCloud, type Cloud } from './mapClouds'
+import { clouds, paintCloud, shorelines, type Cloud } from './mapClouds'
 import { connections, type Connection, type Layer } from './citations'
 import type { KnowledgePoint } from './points'
 import type { PageTreeState } from './tree'
@@ -20,13 +20,14 @@ const emit = defineEmits<{
   level:[layer:Layer]
   trace:[edges:Connection[]]
 }>()
-const layers = {region:'领域',group:'子领域',point:'知识点',excerpt:'原文'}
+const layers = {region:'领域',group:'方向',point:'知识',excerpt:'原文'}
 const levels=Object.keys(layers) as Layer[]
 const canvas=ref<HTMLCanvasElement>()
 const layout=shallowRef<Layout>({dots:new Map(),regions:[],groups:[]})
 const colors=new Map<string,string>()
-const regions=computed(()=>clouds(layout.value.regions,colors))
-const groups=computed(()=>clouds(layout.value.groups,colors))
+const coasts=computed(()=>shorelines(layout.value))
+const regions=computed(()=>clouds(coasts.value.regions,colors))
+const groups=computed(()=>clouds(coasts.value.groups,colors))
 const regionEdges=computed(()=>connections(layout.value,'region'))
 const groupEdges=computed(()=>connections(layout.value,'group'))
 const pointEdges=computed(()=>connections(layout.value,'point'))
@@ -202,10 +203,10 @@ function draw(now:number) {
   const {depth}=view.value
   const dot=selected()
   for (const cloud of regions.value) {
-    drawBackdrop(ctx,cloud,Math.max(.08,1-depth*.77),dot?.region)
+    drawBackdrop(ctx,cloud,Math.max(.06,1-depth*.28-Math.max(0,depth-1)*.35),dot?.region)
   }
   if (depth>0) for (const cloud of groups.value) {
-    drawBackdrop(ctx,cloud,Math.min(depth,Math.max(.12,1.72-depth*.83)),dot?.group)
+    drawBackdrop(ctx,cloud,Math.min(depth*.66,Math.max(.1,1.22-depth*.56)),dot?.group)
   }
 
   hits=[]
@@ -285,7 +286,7 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
     if (edge.from===edge.to) continue
     const active=edge.from===focus || edge.to===focus || hovered?.edge===edge
     if (active) {nearby.add(edge.from);nearby.add(edge.to)}
-    if (!active && (focus || centers.size>120)) continue
+    if (!active && ((grouped && focus) || centers.size>120)) continue
     const source=centers.get(edge.from),target=centers.get(edge.to)
     if (!source && !target || !active && (!source || !target)) continue
     const a=source ?? project(dots.get(edge.from)!)

@@ -1439,7 +1439,7 @@ test('map: a new layer, a reversed wheel and a drag interrupt zoom without repla
   assert.equal(await canvas.getAttribute('data-transitioning'),null)
   assert.ok(await zoom()<start)
 
-  await button(p,'知识点').dispatchEvent('click')
+  await button(p,'知识').dispatchEvent('click')
   await p.clock.runFor(1000)
   const before=await zoom()
   await canvas.dispatchEvent('wheel',{clientX,clientY,deltaY:-120})
@@ -1462,6 +1462,37 @@ test('map: a new layer, a reversed wheel and a drag interrupt zoom without repla
   assert.equal(await canvas.getAttribute('data-transitioning'),null)
   assert.equal(await zoom(),interrupted)
   assert.equal((await pointList(p)).version,version)
+})
+
+test('map: hovering a point highlights its citations without removing the other visible curves',async t=>{
+  const {p}=await setup(t,'scratch',{initializer:['-m','backend.tests.map_sample','12']})
+  await button(p,'知识云图').click()
+  const levels=p.getByRole('group',{name:'云图层级'})
+  assert.deepEqual(await levels.getByRole('button').allTextContents(),['领域','方向','知识','原文'])
+  const canvas=p.locator('canvas[data-count="12"]')
+  await canvas.waitFor()
+  await button(p,'领域').click()
+  await mapSettled(p,'region')
+  // Record the actual citation curves per frame, independent of palette and layout.
+  await canvas.evaluate(el=>{
+    const ctx=el.getContext('2d')
+    const {clearRect,quadraticCurveTo}=ctx
+    ctx.clearRect=(...args)=>{el.curves={};clearRect.apply(ctx,args)}
+    ctx.quadraticCurveTo=(...args)=>{
+      el.curves[args.join(',')]=ctx.strokeStyle
+      quadraticCurveTo.apply(ctx,args)
+    }
+  })
+  await button(p,'知识').click()
+  await mapSettled(p,'point')
+  const before=await canvas.evaluate(el=>el.curves)
+  const box=await canvas.boundingBox()
+  await canvas.hover({position:{x:box.width/2,y:(box.height-44)/2}})
+  const after=await canvas.evaluate(el=>new Promise(resolve=>requestAnimationFrame(()=>resolve(el.curves))))
+  const keys=Object.keys(before)
+  assert.ok(keys.every(k=>k in after))
+  assert.ok(keys.some(k=>before[k]!==after[k]))
+  assert.ok(keys.some(k=>before[k]===after[k]))
 })
 
 test('map: reduced motion draws the requested layer on the next frame',async t=>{
@@ -1509,7 +1540,7 @@ test('map: aggregate multiple citations without losing their source, return at t
   assert.equal(links.length,2)
   assert.ok(links[0].evidence.anchor)
   assert.equal(links[1].evidence.anchor,null)
-  await button(p,'子领域').click()
+  await button(p,'方向').click()
   await mapSettled(p,'group')
   await button(p,'领域').click()
   await mapSettled(p,'region')

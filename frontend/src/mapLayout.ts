@@ -26,12 +26,13 @@ function move(box:Area, x:number, y:number) {
 // Build an archipelago around the largest area, not a row of tiles. The
 // grid is only a collision index. A stable golden-angle walk avoids lanes,
 // while the gutter scales with the island rather than disappearing at 5k.
-function pack(boxes:Area[], previous:Map<string,Area>, gap:number, parent?:Area) {
+function pack(boxes:Area[], previous:Map<string,Area>, level:'region'|'group', parent?:Area) {
+  const siblings=level==='group'
   const cell=52, goldenAngle=Math.PI*(3-Math.sqrt(5))
   const left=parent ? parent.left+inset : 0, top=parent ? parent.top+regionTitle : 0
   const rows=new Map<number,Set<number>>()
   const items=boxes.map(box=>{
-    const margin=Math.max(gap,Math.min(box.right,box.bottom)*(parent ? .16 : .27))
+    const margin=Math.max(siblings?16:56,Math.min(box.right,box.bottom)*(siblings ? .035 : .27))
     const w=Math.ceil((box.right+margin)/cell),h=Math.ceil((box.bottom+margin)/cell)
     const old=previous.get(box.id)
     if (!old || old.region!==box.region) return {box,w,h}
@@ -77,8 +78,8 @@ function pack(boxes:Area[], previous:Map<string,Area>, gap:number, parent?:Area)
     if (w!==lastWidth || h!==lastHeight) cursor=0
     lastWidth=w; lastHeight=h
     for (;;) {
-      const angle=cursor*goldenAngle+(parent ? .12 : 1.8)
-      const radius=Math.sqrt(cursor++)*Math.min(w,h)*.33
+      const angle=cursor*goldenAngle+(siblings ? .36 : 1.8)
+      const radius=Math.sqrt(cursor++)*Math.min(w,h)*(siblings ? .16 : .33)
       const x=Math.round(ox+Math.cos(angle)*radius*1.36-w/2)
       const y=Math.round(oy+Math.sin(angle)*radius-h/2)
       if (anchored && (x<0 || y<0)) continue
@@ -87,9 +88,13 @@ function pack(boxes:Area[], previous:Map<string,Area>, gap:number, parent?:Area)
       break
     }
   }
-  if (anchored) return {width:right,height:bottom}
-  for (const box of boxes) move(box,-minX,-minY)
-  return {width:right-minX,height:bottom-minY}
+  if (!boxes.length) return {width:0,height:0}
+  // Keep most of the breathing room around a family, not between siblings.
+  // Padding is in whole cells so a later layout can recover the exact slots.
+  const bank=siblings && boxes.length>1 ? Math.ceil(Math.min(right-minX,bottom-minY)*.09/cell)*cell : 0
+  if (anchored) return {width:right+Math.min(bank,minX),height:bottom+Math.min(bank,minY)}
+  for (const box of boxes) move(box,bank-minX,bank-minY)
+  return {width:right-minX+2*bank,height:bottom-minY+2*bank}
 }
 
 function sizeGroup(group:Area, old?:Area) {
@@ -204,12 +209,12 @@ export function layoutPoints(points:readonly KnowledgePoint[], tree:Pick<PageTre
   }
   for (const group of groups.values()) sizeGroup(group,oldGroups.get(group.id))
   for (const region of regions.values()) {
-    const {width,height}=pack(children.get(region.id)!,oldGroups,24,oldRegions.get(region.id))
+    const {width,height}=pack(children.get(region.id)!,oldGroups,'group',oldRegions.get(region.id))
     region.right=width+2*inset
     region.bottom=height+regionTitle+inset
   }
   const all=[...regions.values()]
-  pack(all,oldRegions,56)
+  pack(all,oldRegions,'region')
   for (const region of all) {
     const list=children.get(region.id)!
     for (const group of list) {
