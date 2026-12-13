@@ -260,6 +260,47 @@ test('empty library: save, restart the process, reauthenticate and read the same
   assert.deepEqual(await saved(),before)
 })
 
+test('restore on the same port rejects the old tab and isolates its pending save after login',async t=>{
+  const {p,saved,login,restart}=await setup(t,'scratch',{samples:false})
+  // The stale save, not a background heartbeat, should be the first request after restore.
+  await p.route('**/api/visits',route=>route.abort())
+  await type(p,'备份时的原文')
+  await button(p,'保存').click()
+  await status(p,'clean')
+  const before=await saved()
+  await type(p,'，旧标签的修改')
+  await draft(p)
+  await restart({restore:true})
+
+  // Send the actual write but lose its response, leaving a pending request in IndexedDB.
+  let rejected
+  await p.route('**/api/notes/scratch',async route=>{
+    rejected=(await route.fetch()).status()
+    await route.abort()
+  },{times:1})
+  await button(p,'保存').click()
+  await status(p,'unknown')
+  assert.equal(rejected,401)
+
+  const replays=[]
+  p.on('request',request=>{
+    if (request.url().includes('/api/operations/') ||
+        (request.method()==='POST' && request.url().endsWith('/api/notes/scratch'))) replays.push(request.url())
+  })
+  await p.reload()
+  await login(p)
+  await status(p,'clean')
+  assert.deepEqual(replays,[])
+  const restored=await saved()
+  assert.notEqual(restored.library,before.library)
+  assert.deepEqual(restored,{...before,library:restored.library})
+  assert.equal(await content(p).innerText(),'备份时的原文')
+  await type(p,'，恢复后新写')
+  await button(p,'保存').click()
+  await status(p,'clean')
+  assert.deepEqual(await saved(),{...restored,revision:restored.revision+1,text:'备份时的原文，恢复后新写'})
+})
+
 const pageTab = (p, name) => p.getByRole('tab',{name,exact:true})
 const activeTab = (p, name) => p.getByRole('tab',{name,exact:true,selected:true}).waitFor()
 const branch = (p,name) => p.locator('nav .node').filter({has:p.getByRole('button',{name,exact:true})})
@@ -1467,10 +1508,10 @@ test('map: a new layer, a reversed wheel and a drag interrupt zoom without repla
 test('map: hovering a point highlights its citations without removing the other visible curves',async t=>{
   const {p}=await setup(t,'scratch',{initializer:['-m','backend.tests.map_sample','12']})
   await button(p,'知识云图').click()
-  const levels=p.getByRole('group',{name:'云图层级'})
-  assert.deepEqual(await levels.getByRole('button').allTextContents(),['领域','方向','知识','原文'])
   const canvas=p.locator('canvas[data-count="12"]')
   await canvas.waitFor()
+  const levels=p.getByRole('group',{name:'云图层级'})
+  assert.deepEqual(await levels.getByRole('button').allTextContents(),['领域','方向','知识','原文'])
   await button(p,'领域').click()
   await mapSettled(p,'region')
   // Record the actual citation curves per frame, independent of palette and layout.

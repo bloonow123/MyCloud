@@ -31,6 +31,7 @@ after(async () => browser?.close())
 
 export async function setup(t, id = 'scratch', { beforeLoad, samples = true, initializer } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'mycloud-web-test-'))
+  let workspace = join(root,'library')
   const errors = []
   const contexts = new Set()
   let server, closed
@@ -47,9 +48,9 @@ export async function setup(t, id = 'scratch', { beforeLoad, samples = true, ini
   const password = randomUUID()
   const init = initializer || ['-m','backend','init',...(samples ? ['--samples'] : []),
     '--username','reader','--password-stdin','--workspace']
-  execFileSync(python, ['-B',...init,root], {...options, input:password+'\n'})
+  execFileSync(python, ['-B',...init,workspace], {...options, input:password+'\n'})
   async function serve(port) {
-    server = spawn(python, ['-B','-m','backend','serve','--port',port,'--workspace',root],
+    server = spawn(python, ['-B','-m','backend','serve','--port',port,'--workspace',workspace],
       {...options,stdio:['ignore','pipe','inherit']})
     closed = once(server,'close')
     const lines = createInterface({input:server.stdout})
@@ -57,9 +58,17 @@ export async function setup(t, id = 'scratch', { beforeLoad, samples = true, ini
   }
   const url = await serve('0')
   assert.match(url || '',/^http:\/\/127\.0\.0\.1:\d+\/$/)
-  async function restart() {
+  async function restart({restore = false} = {}) {
     server.kill()
     await closed
+    if (restore) {
+      const snapshot = join(root,'snapshot')
+      const cli = ['-B','-m','backend']
+      execFileSync(python, [...cli,'backup','--workspace',workspace,'--snapshot',snapshot], options)
+      execFileSync(python, [...cli,'verify','--snapshot',snapshot], options)
+      workspace = join(root,'restored')
+      execFileSync(python, [...cli,'restore','--snapshot',snapshot,'--workspace',workspace], options)
+    }
     assert.equal(await serve(new URL(url).port), url)
   }
   async function login(page) {
@@ -88,7 +97,7 @@ export async function setup(t, id = 'scratch', { beforeLoad, samples = true, ini
     assert.equal(response.status(),200)
     return response.json()
   }
-  return {p, open, saved, root:join(root,'notes'), login, restart}
+  return {p, open, saved, get root() { return join(workspace,'notes') }, login, restart}
 }
 
 export const content = p => p.locator('.cm-editor:visible .cm-content')

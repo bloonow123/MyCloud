@@ -125,16 +125,21 @@ def _verified_edits(old, new, edits):
     return result
 
 
-def _follow(before, after, new, binding, edits):
-    """Map ordinary content as a span; let complete structures grow after reparse."""
+def check_range(structure, binding):
     start, end = binding["start_line"], binding["stop_line"]
-    lines = before.lines
-    kind = binding["kind"]
     try:
-        if before.target(kind, start, end) != (start, end):
+        if structure.target(binding["kind"], start, end) != (start, end):
             raise ValueError()
     except ValueError as exc:
         raise Problem(503, "锚点的原始范围无法核实") from exc
+
+
+def _follow(before, after, new, binding, edits):
+    """Map ordinary content as a span; let complete structures grow after reparse."""
+    check_range(before, binding)
+    start, end = binding["start_line"], binding["stop_line"]
+    lines = before.lines
+    kind = binding["kind"]
     if edits is None:
         return "unresolved", start, end
     a = sum(len(line) + 1 for line in lines[:start])

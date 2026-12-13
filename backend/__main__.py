@@ -10,6 +10,7 @@ import uvicorn
 
 from .app import BUILD, create_app, public_origin
 from .auth import hash_password
+from .backup import backup, restore, verify
 from .storage import Problem, initialize, workspace
 
 
@@ -67,17 +68,35 @@ def main():
     run = commands.add_parser("serve", help="启动本机服务")
     run.add_argument("--port", type=int, default=8795)
     run.add_argument("--origin", help="使用 HTTPS 反向代理时，指定浏览器访问的完整源，不含末尾斜杠")
-    for command in (init, run):
+    save = commands.add_parser("backup", help="停服后将整库备份到新目录")
+    check = commands.add_parser("verify", help="只读校验整库快照")
+    recover = commands.add_parser("restore", help="将快照恢复到新工作区，不覆盖原库")
+    for command in (init, run, save, recover):
         command.add_argument("--workspace", required=True, type=Path, help="仓库外独立工作区")
+    for command in (save, check, recover):
+        command.add_argument("--snapshot", required=True, type=Path, help="仓库外独立快照目录")
     args = parser.parse_args()
     try:
         if args.command == "init":
             create_library(args)
-        else:
+        elif args.command == "serve":
             serve(args)
+        else:
+            if args.command == "backup":
+                manifest = backup(args.workspace, args.snapshot)
+                result = "整库备份已完成并校验"
+            elif args.command == "verify":
+                manifest = verify(args.snapshot)
+                result = "整库快照校验通过"
+            else:
+                manifest = restore(args.snapshot, args.workspace)
+                result = "已恢复到新工作区，请核对后切换服务并重新登录"
+            print(f"{result}。快照时间：{manifest['createdAt']}（UTC+08:00），共 {len(manifest['files'])} 个数据文件。")
     except Problem as exc:
         parser.error(str(exc))
     except (OSError, sqlite3.Error, ValueError):
+        if args.command in ("backup", "verify", "restore"):
+            parser.error("整库操作未能确认完成，请核对目录、文件完整性、权限和磁盘空间")
         parser.error("无法初始化或启动，请检查目录、访问地址和端口")
 
 

@@ -41,13 +41,15 @@ def sync_dir(folder):
 
 
 @contextmanager
-def connect(path, *, create=False):
+def connect(path, *, create=False, immutable=False):
     for suffix in ("", "-journal", "-wal", "-shm"):
         checked(path.with_name(path.name + suffix))
     if create:
         path.touch(mode=0o600, exist_ok=False)
     # Never recreate a missing database during startup or interrupted writes.
-    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
+    # Only an offline snapshot with no sidecars may bypass locking and recovery.
+    options = "?mode=ro&immutable=1" if immutable else "?mode=rw"
+    with closing(sqlite3.connect(path.as_uri() + options, uri=True)) as db:
         db.row_factory = sqlite3.Row
         if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
             raise Problem(503, "工作区必须使用 SQLite 默认回滚日志")
@@ -234,14 +236,15 @@ def create_database(path, username, password_hash, records, assets):
             _apply(db, version)
 
 
-def inspect(db):
+def inspect(db, *, full=False):
     if db.execute("PRAGMA application_id").fetchone()[0] != APPLICATION:
         raise Problem(409, "不是 MyCloud 正式工作区")
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if not 1 <= version <= VERSION:
         raise Problem(409, "不支持此工作区版本，请检查程序版本")
     identity = db.execute("SELECT id, username, password_hash FROM library WHERE singleton=1").fetchone()
-    if (not identity or not all(identity) or db.execute("PRAGMA quick_check").fetchone()[0] != "ok"
+    check = "PRAGMA integrity_check" if full else "PRAGMA quick_check"
+    if (not identity or not all(identity) or db.execute(check).fetchone()[0] != "ok"
             or db.execute("PRAGMA foreign_key_check").fetchone()):
         raise Problem(503, "数据库完整性检查未通过")
     # Verify required columns before a migration or a recovery can write.
@@ -259,6 +262,7 @@ def inspect(db):
             raise Problem(503, "页面树存在循环，已停止打开工作区")
     if version >= 4:
         db.execute("SELECT note,day,first_ms,last_ms,entries,duration_ms FROM page_visits LIMIT 0")
+        db.execute("SELECT source,sequence,updated_ms FROM visit_sources LIMIT 0")
         db.execute("SELECT source,sequence,updated_ms FROM visit_sources LIMIT 0")
     if version >= 5:
         db.execute("SELECT anchor,note,kind,start_line,stop_line,revision,state FROM anchors LIMIT 0")

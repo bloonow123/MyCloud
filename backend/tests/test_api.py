@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from backend.__main__ import main
 from backend.app import create_app
 from backend.auth import hash_password, hasher
+from backend.backup import backup, restore
 from backend.storage import Problem, initialize, workspace
 
 
@@ -429,6 +430,30 @@ class ApplicationTests(unittest.TestCase):
             self.assertEqual(client.get(NOTE).status_code, 401)
             self.login(client)
             self.assertEqual(client.get(NOTE).json(), note)
+
+    def test_restored_generation_rejects_old_writes_even_with_a_fresh_session(self):
+        with self.client() as client:
+            headers = self.login(client)
+            note = client.get(NOTE).json()
+            edit = dict(requestId=str(uuid4()), library=note["library"], base=note["revision"], text="已保存")
+            response = client.post(NOTE, headers=headers, json=edit)
+            self.assertEqual(response.status_code, 200)
+            cookie = response.request.headers["Cookie"]
+            stale = edit | dict(requestId=str(uuid4()), base=response.json()["revision"], text="旧标签")
+        snapshot = self.root.parent / "snapshot"
+        backup(self.root, snapshot)
+        self.root = self.root.parent / "restored"
+        restore(snapshot, self.root)
+        with self.client() as client:
+            self.assertEqual(client.get(NOTE, headers={"Cookie": cookie}).status_code, 401)
+            headers = self.login(client)
+            self.assertEqual(client.get("/api/operations/" + edit["requestId"]).status_code, 404)
+            for request in (edit, stale):
+                self.assertEqual(client.post(NOTE, headers=headers, json=request).status_code, 409)
+            current = client.get(NOTE).json()
+            self.assertEqual(current["revision"], stale["base"])
+            self.assertEqual(current["text"], "已保存")
+            self.assertNotEqual(current["library"], edit["library"])
 
     def test_save_receipt_and_attachment_survive_restart_but_logout_revokes_access(self):
         png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yD9sAAAAASUVORK5CYII=")
