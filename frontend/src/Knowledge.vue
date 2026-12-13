@@ -208,7 +208,8 @@ function repaired() {
       </div>
       <div class="map">
         <PointMap ref="map" :points="points" :selected="selected" :tree="tree" :matches="matches"
-          :excerpt="layer==='excerpt' && preview && !snippet ? '指定的摘录已失效' : excerpt" :local-count="local?.size || 0" @select="choose" @level="layer=$event" @trace="edges=>trace?.open(edges)"/>
+          :excerpt="layer==='excerpt' && preview && !snippet ? '指定的摘录已失效' : excerpt || excerptIssue"
+          :local-count="local?.size || 0" @select="choose" @level="layer=$event" @trace="edges=>trace?.open(edges)"/>
         <div v-if="!points.length" class="empty-map">
           <template v-if="loading || error">{{ loading?'正在读取知识点…':'暂时无法读取知识点' }}</template>
           <template v-else>

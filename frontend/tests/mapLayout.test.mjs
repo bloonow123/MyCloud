@@ -34,7 +34,7 @@ function verify(layout, count) {
       const p=dots.get(id)
       assert.equal(p.group,g.id)
       assert.equal(p.region,parent.id)
-      assert.ok(g.left<p.x && p.x<g.right && g.top<p.y && p.y<g.bottom)
+      assert.ok(Math.min(p.x-g.left,g.right-p.x,p.y-g.top,g.bottom-p.y)>=40)
       slots.add(p.x+','+p.y)
     }
   }
@@ -73,6 +73,41 @@ test('map layout: reserve old positions and choose a local slot next to an expli
   const [hx,hy]=position(next,'h')
   assert.ok(Math.hypot(ex-hx,ey-hy)<=184)
   for (const p of peers) assert.deepEqual(position(next,p.id),position(first,p.id))
+})
+
+test('map layout: equally populated domains and subdomains form spaced islands, not rows',()=>{
+  const points=Array.from({length:12*12*4},(_,i)=>{
+    const group=Math.floor(i/4)
+    return point(String(i),'root'+Math.floor(group/12)+'/branch'+group)
+  })
+  const graph=layoutPoints(points,tree)
+  verify(graph,points.length)
+  for (const areas of [graph.regions,graph.groups.filter(g=>g.region==='root0')]) {
+    assert.equal(areas.length,12)
+    for (const key of ['x','y']) assert.ok(new Set(areas.map(a=>a[key])).size>areas.length/2)
+    for (const [i,a] of areas.entries()) {
+      for (const b of areas.slice(i+1)) {
+        const gap=Math.max(b.left-a.right,a.left-b.right,b.top-a.bottom,a.top-b.bottom)
+        assert.ok(gap>=Math.min(a.right-a.left,a.bottom-a.top)*.15)
+      }
+    }
+  }
+})
+
+test('map layout: irregular clusters preserve clearance and repeat without a cached layout',()=>{
+  const points=Array.from({length:96},(_,i)=>point('id'+i,'science/math',{
+    references:i ? [{target:'id'+(i-1)}] : [],
+  }))
+  const first=layoutPoints(points,tree)
+  verify(first,points.length)
+  const dots=[...first.dots.values()]
+  // A rectangular or uniformly staggered lattice would repeat most rows and columns.
+  assert.ok(new Set(dots.map(p=>p.x)).size>points.length/2)
+  assert.ok(new Set(dots.map(p=>p.y)).size>points.length/2)
+  for (const [i,a] of dots.entries()) {
+    for (const b of dots.slice(0,i)) assert.ok(Math.hypot(a.x-b.x,a.y-b.y)>100)
+  }
+  assert.deepEqual(layoutPoints(points,tree),first)
 })
 
 for (const size of [500,5000]) {

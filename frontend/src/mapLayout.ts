@@ -23,71 +23,73 @@ function move(box:Area, x:number, y:number) {
   box.y=(box.top+box.bottom)/2
 }
 
-// Pack both levels in coarse cells, with the original rectangle as first
-// choice. Reuse holes after a move or expansion; a skyline alone would leave
-// them below the next rows and stretch the map on each round of growth.
+// Build an archipelago around the largest area, not a row of tiles. The
+// grid is only a collision index. A stable golden-angle walk avoids lanes,
+// while the gutter scales with the island rather than disappearing at 5k.
 function pack(boxes:Area[], previous:Map<string,Area>, gap:number, parent?:Area) {
-  const cell=52
+  const cell=52, goldenAngle=Math.PI*(3-Math.sqrt(5))
   const left=parent ? parent.left+inset : 0, top=parent ? parent.top+regionTitle : 0
-  let total=0, width=0, height=0, columns=0
+  const rows=new Map<number,Set<number>>()
   const items=boxes.map(box=>{
-    const w=Math.ceil((box.right+gap)/cell), h=Math.ceil((box.bottom+gap)/cell)
-    total+=w*h
-    columns=Math.max(columns,w)
+    const margin=Math.max(gap,Math.min(box.right,box.bottom)*(parent ? .16 : .27))
+    const w=Math.ceil((box.right+margin)/cell),h=Math.ceil((box.bottom+margin)/cell)
     const old=previous.get(box.id)
     if (!old || old.region!==box.region) return {box,w,h}
-    const x=(old.left-left)/cell, y=(old.top-top)/cell
+    const x=(old.left-left)/cell,y=(old.top-top)/cell
     const fits=box.right<=old.right-old.left && box.bottom<=old.bottom-old.top
-    if (fits) columns=Math.max(columns,x+w)
     return {box,w,h,prior:{x,y,fits}}
   })
-  columns=Math.max(columns,Math.ceil(Math.sqrt(total*(parent ? 1.85 : 1.7))))
-  const rows:Uint32Array[]=[]
-  function place(box:Area, w:number, h:number, x:number, y:number) {
-    move(box,x*cell,y*cell)
-    width=Math.max(width,box.right)
-    height=Math.max(height,box.bottom)
+  function free(x:number,y:number,w:number,h:number) {
     for (let r=y;r<y+h;r++) {
-      rows[r] ??= new Uint32Array(columns)
-      rows[r].fill(x+w,x,x+w)
+      const row=rows.get(r)
+      if (row) for (let c=x;c<x+w;c++) if (row.has(c)) return false
     }
+    return true
   }
-  // Occupied cells hold the right edge of their owner, so a scan can
-  // skip the whole blocking rectangle rather than testing every offset.
-  function blocker(x:number, y:number, w:number, h:number) {
-    for (let r=y;r<y+h && r<rows.length;r++) {
-      const row=rows[r]
-      if (row) for (let c=x;c<x+w;c++) if (row[c]) return row[c]
+  let minX=Infinity,minY=Infinity,right=-Infinity,bottom=-Infinity
+  function place(box:Area,x:number,y:number,w:number,h:number) {
+    move(box,x*cell,y*cell)
+    minX=Math.min(minX,box.left);minY=Math.min(minY,box.top)
+    right=Math.max(right,box.right);bottom=Math.max(bottom,box.bottom)
+    for (let r=y;r<y+h;r++) {
+      let row=rows.get(r)
+      if (!row) rows.set(r,row=new Set())
+      for (let c=x;c<x+w;c++) row.add(c)
     }
-    return 0
   }
   const pending:typeof items=[]
   for (const item of items) {
     const {box,w,h,prior}=item
-    if (prior?.fits) place(box,w,h,prior.x,prior.y)
+    if (prior?.fits) place(box,prior.x,prior.y,w,h)
     else pending.push(item)
   }
-  pending.sort((a,b)=>b.h-a.h || b.w-a.w || a.box.id.localeCompare(b.box.id))
-  let cursor=0, lastWidth=0, lastHeight=0
+  const anchored=rows.size>0
+  const ox=anchored?(minX+right)/(2*cell):0,oy=anchored?(minY+bottom)/(2*cell):0
+  pending.sort((a,b)=>b.w*b.h-a.w*a.h || b.w-a.w || a.box.id.localeCompare(b.box.id))
+  let cursor=0,lastWidth=0,lastHeight=0
   for (const {box,w,h,prior} of pending) {
-    if (prior && prior.x+w<=columns && !blocker(prior.x,prior.y,w,h)) {
-      place(box,w,h,prior.x,prior.y)
+    if (prior && free(prior.x,prior.y,w,h)) {
+      place(box,prior.x,prior.y,w,h)
       continue
     }
-    // Equal-sized areas share a forward-only scan through the free cells.
+    // Equal-size patches share a cursor; a failed candidate cannot become
+    // free later in this pass, even for thousands of singleton areas.
     if (w!==lastWidth || h!==lastHeight) cursor=0
     lastWidth=w; lastHeight=h
     for (;;) {
-      const x=cursor%columns, y=Math.floor(cursor/columns)
-      if (x+w>columns) { cursor+=columns-x; continue }
-      const next=blocker(x,y,w,h)
-      if (next) { cursor+=next-x; continue }
-      place(box,w,h,x,y)
-      cursor+=w
+      const angle=cursor*goldenAngle+(parent ? .12 : 1.8)
+      const radius=Math.sqrt(cursor++)*Math.min(w,h)*.33
+      const x=Math.round(ox+Math.cos(angle)*radius*1.36-w/2)
+      const y=Math.round(oy+Math.sin(angle)*radius-h/2)
+      if (anchored && (x<0 || y<0)) continue
+      if (!free(x,y,w,h)) continue
+      place(box,x,y,w,h)
       break
     }
   }
-  return {width,height}
+  if (anchored) return {width:right,height:bottom}
+  for (const box of boxes) move(box,-minX,-minY)
+  return {width:right-minX,height:bottom-minY}
 }
 
 function sizeGroup(group:Area, old?:Area) {
@@ -114,8 +116,16 @@ function fillGroup(group:Area, previous:Layout|undefined, old:Area|undefined,
     slots.set(id,slot)
     used[slot]=1
     const dot=dots.get(id)!
-    dot.x=group.left+(slot%cols+0.5)*dx
-    dot.y=group.top+groupTitle+(Math.floor(slot/cols)+0.5)*dy
+    const col=slot%cols, row=Math.floor(slot/cols)
+    // Stagger the grid and vary each point by stable ID, not by visit, status
+    // or insertion order. Offsets stay within ±50/±26, so the old slot is
+    // recoverable by division and neighbours stay over 100 units apart.
+    let hash=2166136261
+    for (let i=0;i<id.length;i++) hash=Math.imul(hash^id.charCodeAt(i),16777619)
+    const offsetX=(row%2 ? 29 : -29)+(hash>>>0)%43-21
+    const offsetY=(col%2 ? 11 : -11)+(hash>>>8)%31-15
+    dot.x=group.left+(col+0.5)*dx+offsetX
+    dot.y=group.top+groupTitle+(row+0.5)*dy+offsetY
   }
   if (previous && old) {
     for (const id of group.members) {
@@ -125,22 +135,32 @@ function fillGroup(group:Area, previous:Layout|undefined, old:Area|undefined,
       if (col<cols && row<rows) put(id,row*cols+col)
     }
   }
-  // Try adjacent slots of already placed references, then consume the
-  // first remaining hole. The fallback cursor only walks the grid once.
+  // Fill from the centre so spare capacity rounds off the cluster rather
+  // than leaving a ragged last row. Linked neighbours still take priority.
+  function radiusSquared(slot:number) {
+    const x=(slot%cols+0.5)/cols-0.5
+    const y=(Math.floor(slot/cols)+0.5)/rows-0.5
+    return x*x+y*y
+  }
+  const free=Array.from(used.keys()).filter(slot=>!used[slot]).sort((a,b)=>radiusSquared(a)-radiusSquared(b))
   let cursor=0
   next: for (const id of group.members) {
     if (slots.has(id)) continue
     for (const other of neighbours.get(id)!) {
       const slot=slots.get(other)
       if (slot===undefined) continue
-      for (const candidate of [slot+1,slot-1,slot+cols,slot-cols]) {
-        if (used[candidate]!==0 || Math.abs(candidate%cols-slot%cols)>1) continue
-        put(id,candidate)
+      const col=slot%cols
+      let best=-1
+      for (const candidate of [col ? slot-1 : -1,col+1<cols ? slot+1 : -1,slot-cols,slot+cols]) {
+        if (used[candidate]===0 && (best<0 || radiusSquared(candidate)<radiusSquared(best))) best=candidate
+      }
+      if (best>=0) {
+        put(id,best)
         continue next
       }
     }
-    while (used[cursor]) cursor++
-    put(id,cursor)
+    while (used[free[cursor]]) cursor++
+    put(id,free[cursor])
   }
   if (group.members.length===1) {
     const dot=dots.get(group.members[0])!
