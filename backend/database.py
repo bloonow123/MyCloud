@@ -15,7 +15,7 @@ class Problem(Exception):
 
 DATABASE = "mycloud.sqlite3"
 APPLICATION = 0x4D59434C  # MYCL
-VERSION = 3
+VERSION = 4
 
 
 def checked(path: Path, *, directory=False) -> Path:
@@ -102,6 +102,17 @@ def _apply(db, version):
             db.execute("DROP TABLE operations")
             db.execute("ALTER TABLE operations_v3 RENAME TO operations")
             db.execute("CREATE INDEX unfinished ON operations(request) WHERE pending IS NOT NULL")
+        elif version == 4:
+            db.execute("""CREATE TABLE page_visits(
+                note TEXT NOT NULL REFERENCES notes(id), day TEXT NOT NULL,
+                first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL,
+                entries INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+                PRIMARY KEY(note,day)
+            )""")
+            # One short-lived high-water mark per browser document, not a click log.
+            db.execute("""CREATE TABLE visit_sources(
+                source TEXT PRIMARY KEY NOT NULL, sequence INTEGER NOT NULL, updated_ms INTEGER NOT NULL
+            )""")
         else:
             raise Problem(503, "工作区升级步骤不存在")
         db.execute(f"PRAGMA user_version={version}")
@@ -141,6 +152,9 @@ def inspect(db):
                 UNION ALL SELECT n.id FROM notes n JOIN reachable r ON n.parent=r.id
             ) SELECT (SELECT count(*) FROM reachable) <> (SELECT count(*) FROM notes)""").fetchone()[0]:
             raise Problem(503, "页面树存在循环，已停止打开工作区")
+    if version >= 4:
+        db.execute("SELECT note,day,first_ms,last_ms,entries,duration_ms FROM page_visits LIMIT 0")
+        db.execute("SELECT source,sequence,updated_ms FROM visit_sources LIMIT 0")
     db.execute("SELECT request,fingerprint,note,revision,pending FROM operations LIMIT 0")
     db.execute("SELECT name FROM assets LIMIT 0")
     return version, tuple(identity)

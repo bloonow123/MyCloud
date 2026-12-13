@@ -5,21 +5,21 @@ import type { Change, PageTreeState } from './tree'
 
 type Form = { kind:'create'; parent:string|null; link?:boolean }
   | { kind:'rename'|'move'; id:string }
-  | { kind:'open'|'link' }
+  | { kind:'link' }
 const props = defineProps<{tree:PageTreeState}>()
-const emit = defineEmits<{ selected:[id:string]; linked:[id:string]; created:[id:string,link:boolean] }>()
+const emit = defineEmits<{ active:[value:boolean]; linked:[id:string]; created:[id:string,link:boolean] }>()
 const { notes, byId, path, submit, busy } = props.tree
 const modal = ref<HTMLDialogElement>()
-const form = shallowRef<Form>({kind:'open'})
+const form = shallowRef<Form>({kind:'link'})
 const title = ref('')
 const parent = ref<string|null>(null)
 const error = ref('')
 let base = 0
-const picking = computed(() => form.value.kind === 'open' || form.value.kind === 'link')
+const picking = computed(() => form.value.kind === 'link')
 const heading = computed(() => {
   const f = form.value
   if (f.kind === 'create') return f.parent ? '新建子页面' : '新建根页面'
-  return {rename:'重命名',move:'移动页面',open:'快速打开',link:'插入页面链接'}[f.kind]
+  return {rename:'重命名',move:'移动页面',link:'插入页面链接'}[f.kind]
 })
 const fullTitle = (id:string) => path(id).map(p=>p.title).join(' / ')
 const choices = computed(() => {
@@ -38,6 +38,7 @@ async function open(value:Form) {
   title.value = value.kind === 'rename' ? byId.value.get(value.id)!.title : ''
   await nextTick()
   modal.value!.showModal()
+  emit('active',true)
   modal.value!.querySelector('input')?.select()
 }
 defineExpose({ open })
@@ -45,8 +46,7 @@ onDeactivated(()=>modal.value?.close())
 
 function pick(id:string) {
   modal.value?.close()
-  if (form.value.kind === 'link') emit('linked',id)
-  else emit('selected',id)
+  emit('linked',id)
 }
 
 async function confirm() {
@@ -74,13 +74,13 @@ async function confirm() {
 </script>
 
 <template>
-  <dialog ref="modal" :aria-label="heading" @cancel="busy && $event.preventDefault()"
+  <dialog ref="modal" :aria-label="heading" @close="emit('active',false)" @cancel="busy && $event.preventDefault()"
     @click.self="!busy && modal?.close()">
     <form class="card" @submit.prevent="confirm">
       <button type="button" aria-label="关闭" class="icon close" :disabled="busy" @click="modal?.close()"><X/></button>
       <h2>{{ heading }}</h2>
       <template v-if="picking">
-        <label class="find"><Search/><input aria-label="按标题查找" placeholder="输入页面标题…" v-model="title" autofocus></label>
+        <label class="find"><Search/><input aria-label="按标题选择链接" placeholder="输入页面标题…" v-model="title" autofocus></label>
         <div class="options">
           <button v-for="page in choices" type="button" :key="page.id" @click="pick(page.id)">
             <FileText/><span>{{ page.title }}<small>{{ page.parent ? fullTitle(page.parent) : '我的笔记' }}</small></span>

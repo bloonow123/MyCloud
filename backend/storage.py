@@ -1,5 +1,6 @@
 """Single-writer Markdown workspace. Only the service publishes files in this tree."""
 from base64 import b64decode
+from collections import deque
 from contextlib import contextmanager
 from hashlib import sha256
 import json
@@ -12,6 +13,7 @@ from uuid import uuid4
 
 from . import database, tree
 from .database import DATABASE, Problem, checked, connect, sync_dir
+from .search import SearchIndex
 
 
 REQUEST = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
@@ -130,6 +132,7 @@ def workspace(root: Path):
             # Do not release the process lock while a worker is still writing.
             with store.lock:
                 store.closed = True
+            store.index.close()
 
 
 def _decode_assets(items):
@@ -182,6 +185,7 @@ class Store:
         self.root = root
         self.library, self.username, self.password_hash = identity
         self.lock = Lock()
+        self.index = SearchIndex()
         self.closed = False
 
     def _recover(self, db):
@@ -252,6 +256,12 @@ class Store:
             rows = db.execute("SELECT id,title,parent,position,revision FROM notes ORDER BY parent,position,id")
             return dict(library=self.library, treeVersion=tree.version(db), notes=[dict(row) for row in rows])
 
+    def search(self, q, offset=0, limit=20):
+        return self.index.search(self, q, offset, limit)
+
+    def rebuild_search(self):
+        return self.index.rebuild(self)
+
     def _current(self, db, note):
         row = db.execute("SELECT revision,digest FROM notes WHERE id=?", (tree.note_id(note),)).fetchone()
         if not row:
@@ -261,10 +271,32 @@ class Store:
             raise Problem(409, "笔记已被外部修改")
         return row, body
 
+    def _document(self, db, note):
+        row, body = self._current(db, note)
+        return dict(id=note, library=self.library, revision=row["revision"], text=body.decode())
+
     def read(self, note):
         with self._session() as db:
-            row, body = self._current(db, note)
-            return dict(id=note, library=self.library, revision=row["revision"], text=body.decode())
+            return self._document(db, note)
+
+    def index_sources(self, ids):
+        # Amortize connection and path checks, but never parse or index while
+        # holding the main database's read lock. Unreadable pages stay missing.
+        pending = deque(ids)
+        while pending:
+            batch = []
+            size = 0
+            with self._session() as db:
+                for _ in range(min(16, len(pending))):
+                    try:
+                        doc = self._document(db, pending.popleft())
+                    except (Problem, OSError, UnicodeError):
+                        continue
+                    batch.append(doc)
+                    size += len(doc["text"])
+                    if size >= 1_000_000:
+                        break
+            yield from batch
 
     def _image(self, db, name):
         if not isinstance(name, str) or not IMAGE.fullmatch(name) or not db.execute(

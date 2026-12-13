@@ -25,12 +25,13 @@ def create_library(args):
             raise Problem(400, "两次输入的密码不一致")
     else:
         raise Problem(400, "请在终端交互输入密码，或使用 --password-stdin")
-    if args.samples:
+    password_hash = hash_password(password, local_only=args.preview)
+    if args.preview or args.samples:
         from .fixtures import examples
         notes, assets = examples()
     else:
         notes, assets = {"scratch": ("我的第一篇笔记", "")}, {}
-    initialize(args.workspace, username, hash_password(password), notes, assets)
+    initialize(args.workspace, username, password_hash, notes, assets)
     print("MyCloud 工作区已初始化。")
 
 
@@ -60,6 +61,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="在新的独立目录创建工作区")
     init.add_argument("--username", required=True)
+    init.add_argument("--preview", action="store_true", help="创建仅限本机使用的样例库")
     init.add_argument("--samples", action="store_true", help="用独立样例代替空白笔记")
     init.add_argument("--password-stdin", action="store_true", help="从标准输入读取一行密码")
     run = commands.add_parser("serve", help="启动本机服务")

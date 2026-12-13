@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from . import visits
 from .auth import Accounts
 from .storage import Problem, Store
 
@@ -99,6 +100,38 @@ def create_app(store: Store, origin: str, *, dist: Path | None = None, session_t
     async def notes(request: Request):
         accounts.require(request)
         return await run_in_threadpool(store.notes)
+
+    @app.get("/api/search")
+    async def search(request: Request):
+        accounts.require(request)
+        params = request.query_params
+        try:
+            offset = int(params.get("offset", "0"))
+            limit = int(params.get("limit", "20"))
+        except ValueError as exc:
+            raise Problem(400, "分页参数无效") from exc
+        return await run_in_threadpool(store.search, params.get("q", ""), offset, limit)
+
+    @app.post("/api/search/rebuild")
+    async def rebuild_search(request: Request):
+        accounts.require(request)
+        data = await read_json(request, 1024)
+        accounts.require(request)
+        if data.get("library") != store.library:
+            raise Problem(409, "工作区已切换，请重新登录")
+        return await run_in_threadpool(store.rebuild_search)
+
+    @app.get("/api/recent")
+    async def recent(request: Request):
+        accounts.require(request)
+        return await run_in_threadpool(visits.recent, store)
+
+    @app.post("/api/visits", status_code=204)
+    async def record_visit(request: Request):
+        accounts.require(request)
+        data = await read_json(request, 1024)
+        accounts.require(request)
+        await run_in_threadpool(visits.record, store, data)
 
     @app.post("/api/tree")
     async def change_tree(request: Request):

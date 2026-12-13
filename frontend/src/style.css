@@ -80,6 +80,13 @@ header>.icon { flex:none }
 .path span { white-space:nowrap; margin-left:6px }
 .path button { color:inherit; height:27px; padding-inline:6px }
 .path + .paper .cm-content { padding-top:20px }
+.lookup-bar { display:flex; align-items:center; flex:none; gap:10px; padding:5px 18px; background:#f5f8ff;
+  font-size:13px; color:var(--muted); border-bottom:1px solid var(--line) }
+.lookup-bar button { color:var(--accent); height:28px; padding:0 6px; flex:none }
+.lookup-bar button span { max-width:24vw; text-overflow:ellipsis; overflow:hidden }
+.lookup-bar > span { margin-right:auto; font-size:12px }
+.lookup-bar button svg { width:15px }
+.editors .lookup-match { background:#ffe298; box-shadow:0 0 0 2px #ffe298; border-radius:2px }
 .child-pages { border-top:1px solid var(--line); padding:3px 16px; font-size:13px; color:var(--muted); max-height:23vh; overflow:auto }
 .child-pages button { height:31px }
 .child-pages div button { color:var(--accent) }

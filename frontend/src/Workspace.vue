@@ -2,7 +2,7 @@
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, shallowReactive, shallowRef, watch } from 'vue'
 import type { EditorView } from '@codemirror/view'
 import {
-  AlignLeft, Bold, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CodeXml,
+  AlignLeft, ArrowLeft, Bold, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CodeXml,
   Download, FilePlus2, FileText, LogOut, Plus, Heading1, Heading2, ImagePlus,
   Italic, Keyboard, Link2, List, Maximize2, Minimize2, Notebook, PanelLeft,
   Redo2, Save, Search, Files, Sigma, SquareCode, Table2, TextQuote, Undo2, X,
@@ -11,6 +11,9 @@ import { createEditor, outline, type Heading, type Tool } from './editor'
 import { openSession, type Session } from './session'
 import PageTree from './PageTree.vue'
 import PageDialog from './PageDialog.vue'
+import SearchDialog from './SearchDialog.vue'
+import { clearHighlight, locate, type Destination } from './searchNavigation'
+import { useVisits } from './visits'
 import { usePageTree } from './tree'
 import { account, logout } from './access'
 import 'katex/dist/katex.min.css'
@@ -39,6 +42,10 @@ const tools: {id:Action, name:string, icon:typeof Bold, start?:boolean}[] = [
 const tree = usePageTree()
 const {notes, byId, busy, pending, warning, retry} = tree
 const pageDialog = ref<InstanceType<typeof PageDialog>>()
+const searchDialog = ref<InstanceType<typeof SearchDialog>>()
+const searching = ref(false)
+const managing = ref(false)
+const confirming = ref(false)
 const tabs = ref<HTMLElement>()
 const childList = ref(false)
 const sessions = shallowReactive(new Map<string,Session>())
@@ -90,6 +97,13 @@ const label = computed(() => {
     saving:'保存中…', unknown:'保存结果待核', conflict:'版本冲突', recovery:'有本机草稿' }[s.status]
 })
 const editor = () => current.value ? editors.get(current.value.id) : undefined
+const lookup = shallowRef<{ origin?:Session; message:string; restore?:()=>void }>()
+const leaving = ref(false)
+useVisits(() => {
+  if (!account.value || searching.value || managing.value || confirming.value || leaving.value
+      || current.value?.status === 'recovery') return
+  return current.value?.id
+})
 let timer: number | undefined
 let outlineTimer: number | undefined
 function warn(text: string) {
@@ -105,6 +119,7 @@ function update(view:EditorView, docChanged:boolean) {
   line.value = pos.number
   column.value = at - pos.from + 1
   if (docChanged) {
+    lookup.value = undefined
     window.clearTimeout(outlineTimer)
     outlineTimer = window.setTimeout(() => {headings.value = outline(current.value!.text)},220)
   }
@@ -118,7 +133,10 @@ function markPosition(view: EditorView) {
 
 function show(s: Session, reset = false) {
   const old = editor()
-  if (old) old.view.dom.hidden = true
+  if (old) {
+    clearHighlight(old.view)
+    old.view.dom.hidden = true
+  }
   if (reset) {
     editors.get(s.id)?.destroy()
     editors.delete(s.id)
@@ -147,7 +165,7 @@ const opening = new Map<string,Promise<Session>>()
 function inDialog() {
   return !!document.querySelector('dialog[open]')
 }
-async function select(id:string, replace=false) {
+async function select(id:string, replace=false, hit?:Destination) {
   if (inDialog() || !account.value) return
   const ticket = ++navigation
   if (window.innerWidth < 850) hidden.value = true
@@ -175,6 +193,24 @@ async function select(id:string, replace=false) {
       show(session)
       if (!replace && session.status !== 'recovery') editor()?.view.focus()
     }
+    if (old === current.value) dismissLookup()
+    else lookup.value = undefined
+    const view = editor()?.view
+    if (hit && view && current.value && current.value.status !== 'recovery') {
+      const samePage = old === current.value
+      const { doc, selection } = view.state
+      const snapshot = view.scrollSnapshot()
+      const message = locate(view,current.value,hit)
+      if (!samePage || message) {
+        lookup.value = {
+          origin:old, message,
+          restore:samePage && old.status==='clean' && hit.revision===old.revision ? () => {
+            if (view.state.doc === doc) view.dispatch({selection, effects:snapshot})
+            view.focus()
+          } : undefined,
+        }
+      }
+    }
     const hash = '#' + id
     if (replace) window.history.replaceState(null,'',hash)
     else if (location.hash !== hash) window.history.pushState(null,'',hash)
@@ -186,6 +222,17 @@ async function select(id:string, replace=false) {
   } finally {
     if (ticket === navigation) waiting.value = ''
   }
+}
+function dismissLookup() {
+  const entry = editor()
+  if (entry) clearHighlight(entry.view)
+  lookup.value = undefined
+}
+function backToReading() {
+  const trail = lookup.value
+  dismissLookup()
+  if (trail?.restore) trail.restore()
+  else if (trail?.origin) void select(trail.origin.id)
 }
 function historyChanged(){
   if (!account.value) return
@@ -274,6 +321,7 @@ async function closeTab(choice:'save'|'keep'|'discard') {
       headings.value = []
     }
     sessions.delete(s.id)
+    if (current.value === undefined || lookup.value?.origin===s) lookup.value = undefined
     editors.get(s.id)?.destroy()
     editors.delete(s.id)
     s.dispose()
@@ -325,6 +373,7 @@ function save() {
 function display(kind:typeof dialog.value) {
   dialog.value=kind
   modal.value?.showModal()
+  confirming.value = true
 }
 function restore(){
   const s = current.value!
@@ -364,7 +413,7 @@ function onKey(e:KeyboardEvent){
   if (inDialog() || closingBusy.value) return
   if (mod && e.key.toLowerCase()==='k') {
     e.preventDefault()
-    void pageDialog.value?.open({kind:'open'})
+    void searchDialog.value?.open()
     return
   }
   if (!current.value || current.value.status==='recovery') return
@@ -386,7 +435,6 @@ watch(()=>hasUnsaved.value || tree.onlyInMemory.value, dirty => {
   if (dirty) window.addEventListener('beforeunload',beforeUnload)
   else window.removeEventListener('beforeunload',beforeUnload)
 })
-const leaving = ref(false)
 async function signOut() {
   if (leaving.value) return
   if (tree.onlyInMemory.value && !window.confirm('页面树操作尚未核实，退出会丢失本机核对标识。仍要退出吗？')) return
@@ -441,7 +489,7 @@ onUnmounted(()=>{
     <button v-if="!hidden && !focusMode" class="scrim" aria-label="关闭导航" @click="hidden=true"></button>
     <aside v-show="!hidden && !focusMode">
       <div class="brand"><img src="/static/cloud.svg" alt="">MyCloud</div>
-      <button class="quick-open" @click="pageDialog?.open({kind:'open'})"><Search/>快速打开<kbd>Ctrl K</kbd></button>
+      <button class="quick-open" @click="searchDialog?.open()"><Search/>全局搜索<kbd>Ctrl K</kbd></button>
       <PageTree :notes="notes" :active="current?.id" :dirty="dirtyIds" :busy="busy || !!pending"
         @select="select" @refresh="refreshTree" @create="parent=>pageDialog?.open({kind:'create',parent})"
         @rename="id=>pageDialog?.open({kind:'rename',id})" @move="id=>pageDialog?.open({kind:'move',id})"
@@ -511,6 +559,14 @@ onUnmounted(()=>{
         </template>
         <span>{{ title }}</span>
       </div>
+      <div v-if="lookup" class="lookup-bar">
+        <button v-if="lookup.origin && (lookup.origin!==current || lookup.restore)" @click="backToReading">
+          <ArrowLeft/><span>{{ lookup.origin===current ? '返回原位置' : '返回「'+byId.get(lookup.origin.id)?.title+'」' }}</span>
+        </button>
+        <span>{{ lookup.message }}</span>
+        <button @click="searchDialog?.open()">继续搜索</button>
+        <button class="icon" aria-label="收起搜索导航" @click="dismissLookup"><X/></button>
+      </div>
       <div v-if="current?.message && current.status!=='recovery'" role="alert" class="notice">
         <CircleAlert/><span>{{ current.message }}</span>
         <button @click="download">下载正文</button>
@@ -520,7 +576,7 @@ onUnmounted(()=>{
         <div ref="container" class="editors" :inert="current?.status==='recovery'"></div>
         <div class="empty" v-if="error">{{ error }}<button @click="start">重试</button></div>
         <div class="empty" v-else-if="!current && !waiting && notes.length">
-          <button @click="pageDialog?.open({kind:'open'})"><Search/>打开页面</button>
+          <button @click="searchDialog?.open()"><Search/>打开页面</button>
           <button @click="pageDialog?.open({kind:'create',parent:null})" :disabled="busy || !!pending"><Plus/>新建页面</button>
         </div>
         <div v-if="current?.status==='recovery'" class="restore">
@@ -554,15 +610,16 @@ onUnmounted(()=>{
         <button class="icon" title="下载 Markdown 正文（不含附图）" aria-label="下载 Markdown 正文" @click="download"><Download/></button>
       </footer>
     </main>
-    <PageDialog ref="pageDialog" :tree="tree" @selected="select" @created="created" @linked="insertLink"/>
+    <SearchDialog ref="searchDialog" :tree="tree" @active="searching=$event" @pick="hit=>select(hit.id,false,hit)"/>
+    <PageDialog ref="pageDialog" :tree="tree" @active="managing=$event" @created="created" @linked="insertLink"/>
     <dialog ref="modal" :class="{compare:dialog==='compare'}" @click.self="!closingBusy && modal?.close()"
-      @cancel="closingBusy && $event.preventDefault()">
+      @close="confirming=false" @cancel="closingBusy && $event.preventDefault()">
       <div class="card">
         <button class="icon close" aria-label="关闭" :disabled="closingBusy" @click="modal?.close()"><X/></button>
         <template v-if="dialog==='shortcuts'">
           <h2>键盘快捷键</h2>
           <div class="shortcut" v-for="[action,keys] in [
-            ['快速打开页面','Ctrl + K'],['跳转到页面链接','Ctrl + 点击'],
+            ['全局搜索与最近访问','Ctrl + K'],['跳转到页面链接','Ctrl + 点击'],
             ['手动保存','Ctrl + S'],['切换即时渲染 / 源码','Ctrl + /'],['页内查找','Ctrl + F'],
             ['粗体 / 斜体','Ctrl + B / I'],['撤销 / 重做','Ctrl + Z / Ctrl + Shift + Z'],['退出专注','Esc']
           ]" :key="action"><span>{{action}}</span><kbd>{{keys}}</kbd></div>

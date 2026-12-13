@@ -2,6 +2,7 @@
 from base64 import b64decode, b64encode
 from contextlib import contextmanager
 from hashlib import sha256
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,9 +11,10 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from backend.__main__ import main
 from backend.app import create_app
-from backend.auth import hash_password
-from backend.storage import initialize, workspace
+from backend.auth import hash_password, hasher
+from backend.storage import Problem, initialize, workspace
 
 
 ORIGIN = "https://notes.test"
@@ -39,7 +41,7 @@ class ApplicationTests(unittest.TestCase):
     def client(self, origin=ORIGIN, **options):
         with workspace(self.root) as store:
             app = create_app(store, origin, dist=self.dist, **options)
-            with TestClient(app, base_url=ORIGIN) as client:
+            with TestClient(app, base_url=origin) as client:
                 yield client
 
     def login(self, client):
@@ -59,11 +61,61 @@ class ApplicationTests(unittest.TestCase):
             self.login(client)
             self.assertEqual(client.get(NOTE, headers={"Host": "other.test"}).status_code, 400)
 
+    def test_local_instances_use_distinct_session_cookie_names(self):
+        for port in (8795, 8796):
+            with self.client(f"http://127.0.0.1:{port}") as client:
+                cookie = client.get("/api/session").headers["set-cookie"]
+                self.assertTrue(cookie.startswith(f"mycloud-local-{port}="))
+
+    def login_status(self, root, origin, credentials, note=NOTE):
+        with workspace(root) as store:
+            with TestClient(create_app(store, origin, dist=self.dist), base_url=origin) as client:
+                token = client.get("/api/session").json()["csrf"]
+                headers = {"Origin": origin, "X-CSRF-Token": token}
+                response = client.post("/api/login", headers=headers, json=credentials)
+                if response.status_code == 200:
+                    self.assertEqual(client.get(note).status_code, 200)
+                return response.status_code
+
+    def test_preview_uses_the_supplied_account_and_remains_local(self):
+        root = self.root.parent / "preview"
+        credentials = {"username": "tester", "password": str(uuid4())}
+        argv = ["backend", "init", "--workspace", str(root), "--preview",
+                "--username", credentials["username"], "--password-stdin"]
+        with patch("sys.argv", argv), patch("sys.stdin", StringIO(credentials["password"])), patch("builtins.print"):
+            main()
+        origin = "http://127.0.0.1:8795"
+        with workspace(root) as store:
+            self.assertEqual(store.username, credentials["username"])
+            self.assertNotIn(credentials["password"], store.password_hash)
+            with self.assertRaisesRegex(Problem, "仅限本机"):
+                create_app(store, ORIGIN, dist=self.dist)
+        for folder, status in ((root, 200), (root, 200), (self.root, 401)):
+            self.assertEqual(self.login_status(folder, origin, credentials, "/api/notes/linux"), status)
+
+    def test_preview_requires_a_username_and_a_strong_password_before_creating_files(self):
+        root = self.root.parent / "preview"
+        argv = ["backend", "init", "--workspace", str(root), "--preview", "--password-stdin"]
+        for args in (argv, argv + ["--username", "tester"]):
+            with patch("sys.argv", args), patch("sys.stdin", StringIO(uuid4().hex[:8])), patch("sys.stderr", StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertFalse(root.exists())
+
+    def test_legacy_short_password_still_works_only_on_loopback(self):
+        root = self.root.parent / "legacy"
+        credentials = {"username": "legacy", "password": uuid4().hex[:8]}
+        initialize(root, credentials["username"], hasher.hash(credentials["password"]), {"example": ("试读", "原文")})
+        self.assertEqual(self.login_status(root, "http://127.0.0.1:8795", credentials), 200)
+        self.assertEqual(self.login_status(root, ORIGIN, credentials), 401)
+
     def test_public_shell_does_not_expose_private_files(self):
         with self.client() as client:
             self.assertIn("MyCloud", client.get("/").text)
             self.assertEqual(client.get("/static/app.js").text, "// public")
-            for path in (NOTE, "/api/notes", f"/api/operations/{uuid4()}", "/assets/" + "a" * 64 + ".png"):
+            for path in (NOTE, "/api/notes", "/api/search?q=test", "/api/recent",
+                         f"/api/operations/{uuid4()}", "/assets/" + "a" * 64 + ".png"):
                 with self.subTest(path=path):
                     self.assertEqual(client.get(path).status_code, 401)
             self.login(client)
@@ -88,6 +140,30 @@ class ApplicationTests(unittest.TestCase):
             self.assertEqual(client.get(NOTE).status_code, 200)
             old_cookie = login.request.headers["cookie"]
             self.assertEqual(client.get(NOTE, headers={"cookie": old_cookie}).status_code, 401)
+
+    def test_search_rebuild_and_visits_are_isolated_from_authenticated_edits(self):
+        with self.client() as client:
+            for path in ("/api/search/rebuild", "/api/visits"):
+                self.assertEqual(client.post(path, json={}).status_code, 401)
+            headers = self.login(client)
+            note = client.get(NOTE).json()
+            tree = client.get("/api/notes").json()
+            self.assertEqual(client.get("/api/search?q=test&offset=bad").status_code, 400)
+            results = client.get("/api/search", params={"q": "原文"}).json()
+            self.assertEqual(results["results"][0]["line"], 1)
+            self.assertEqual(client.get("/api/recent").json()["results"], [])
+            for path in ("/api/search/rebuild", "/api/visits"):
+                self.assertEqual(client.post(path, json={}).status_code, 403)
+                self.assertEqual(client.post(path, headers=headers, json={"library":"other"}).status_code, 409)
+            visit = dict(library=note["library"], id="example", source=str(uuid4()), sequence=1, elapsedMs=1200)
+            self.assertEqual(client.post("/api/visits", headers=headers, json=visit).status_code, 204)
+            recent = client.get("/api/recent").json()
+            self.assertEqual(recent["results"][0]["seconds"], 1)
+            rebuilt = client.post("/api/search/rebuild", headers=headers, json={"library":note["library"]})
+            self.assertEqual(rebuilt.json(), {"library": note["library"], "count": 1, "partial": False})
+            self.assertEqual(client.get("/api/recent").json(), recent)
+            self.assertEqual(client.get("/api/notes").json(), tree)
+            self.assertEqual(client.get(NOTE).json(), note)
 
     def test_tree_changes_require_login_and_leave_parent_body_untouched(self):
         with self.client() as client:

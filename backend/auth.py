@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 from secrets import compare_digest, token_urlsafe
 from time import monotonic as now
+from urllib.parse import urlsplit
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
@@ -14,12 +15,24 @@ from .storage import Problem, Store
 
 
 hasher = PasswordHasher()
+MIN_PASSWORD_LENGTH = 15
+LOCAL_ONLY = "local-only:"
 
 
-def hash_password(password: str) -> str:
-    if not 15 <= len(password) <= 256:
-        raise Problem(400, "密码请使用 15 至 256 个字符")
-    return hasher.hash(password)
+def hash_password(password: str, *, local_only: bool = False) -> str:
+    if not MIN_PASSWORD_LENGTH <= len(password) <= 256:
+        raise Problem(400, f"密码请使用 {MIN_PASSWORD_LENGTH} 至 256 个字符")
+    encoded = hasher.hash(password)
+    return LOCAL_ONLY + encoded if local_only else encoded
+
+
+def verify_password(encoded: str, password: str) -> bool:
+    try:
+        return hasher.verify(encoded.removeprefix(LOCAL_ONLY), password)
+    except (VerificationError, UnicodeEncodeError):
+        return False
+    except InvalidHashError as exc:
+        raise Problem(503, "账号配置异常") from exc
 
 
 @dataclass(frozen=True)
@@ -36,7 +49,11 @@ class Accounts:
         self.store = store
         self.origin = origin
         self.secure = origin.startswith("https://")
-        self.cookie = "__Host-mycloud" if self.secure else "mycloud-local"
+        if self.secure and store.password_hash.startswith(LOCAL_ONLY):
+            raise Problem(400, "试用库仅限本机，不能用于反向代理")
+        # Different loopback ports share a cookie jar. Do not replace another
+        # local instance's current session when opening an isolated preview.
+        self.cookie = "__Host-mycloud" if self.secure else f"mycloud-local-{urlsplit(origin).port or 80}"
         self.ttl = ttl
         self.sessions: dict[str, Session] = {}
         self.failures: deque[float] = deque()
@@ -100,13 +117,10 @@ class Accounts:
                 self.failures.popleft()
             if len(self.failures) >= 5:
                 raise Problem(429, "登录尝试过于频繁，请稍后再试")
-            try:
-                valid = await run_in_threadpool(hasher.verify, self.store.password_hash, password)
-            except (VerificationError, UnicodeEncodeError):
-                valid = False
-            except InvalidHashError as exc:
-                raise Problem(503, "账号配置异常") from exc
-            if not valid or username != self.store.username:
+            valid = await run_in_threadpool(verify_password, self.store.password_hash, password)
+            # Older libraries have no local-only marker. Their short passwords
+            # may still unlock a local session, but never a proxied one.
+            if not valid or username != self.store.username or (self.secure and len(password) < MIN_PASSWORD_LENGTH):
                 self.failures.append(now())
                 raise Problem(401, "用户名或密码不正确")
             if self._session(request) is not session:

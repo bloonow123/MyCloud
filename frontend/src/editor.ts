@@ -7,6 +7,7 @@ import { GFM } from '@lezer/markdown'
 import { tags } from '@lezer/highlight'
 import { openSearchPanel, search, searchKeymap } from '@codemirror/search'
 import { liveMarkdown, mathSyntax } from './live'
+import { searchHighlight } from './searchNavigation'
 import type { Session } from './session'
 
 export type Tool = 'undo'|'redo'|'find'|'h1'|'h2'|'bold'|'italic'|'code'|'quote'|'list'|'math'|'link'|'table'|'block'
@@ -155,7 +156,7 @@ export function createEditor(parent: HTMLElement, s: Session, source: boolean,
     parent, doc:s.text,
     extensions:[
       translated, history(), markdown({extensions:[GFM,mathSyntax]}), highlights, mode.of(display(source)),
-      search({top:true}), EditorView.lineWrapping, placeholder('在这里开始书写…'),
+      search({top:true}), searchHighlight, EditorView.lineWrapping, placeholder('在这里开始书写…'),
       EditorView.contentAttributes.of({'aria-label':'笔记正文', spellcheck:'false'}),
       Prec.highest(EditorView.domEventHandlers({
         keydown(event, view) {

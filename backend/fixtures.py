@@ -58,8 +58,12 @@ for x in range(16777216, 16777219):
         f"## 第 {i} 组\n\n{block}\n<!-- 未知标记 {i}：原样保留 -->\n\n"
         for i in range(1, 301)
     ) + "# 附录\n\n长文结束。\n"
+    tools = (SAMPLE / "Linux 工具.md").read_text(encoding="utf-8")
+    section = tools[tools.index("## ss 与监听端口"):].split("<!--", 1)[0].strip()
+    lookup = f"# Linux 工具\n\n从要解决的问题出发找命令。\n\n{section}\n"
     return {
         "precision": ("浮点数的有效精度", body),
         "scratch": ("自由书写", ""),
+        "linux": ("Linux 工具", lookup),
         "long": ("长文试写", long),
     }, {filename: image}
