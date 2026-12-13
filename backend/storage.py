@@ -10,15 +10,15 @@ import sqlite3
 from threading import Lock
 from uuid import uuid4
 
-from . import database
+from . import database, tree
 from .database import DATABASE, Problem, checked, connect, sync_dir
 
 
-NOTE = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 REQUEST = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 IMAGE = re.compile(r"([0-9a-f]{64})\.(png|jpg|webp|gif)")
 ATTACHED = re.compile(r"!\[[^\]\n]*\]\(assets/(" + IMAGE.pattern + r")\)")
 PROJECT = Path(__file__).resolve().parents[1]
+EMPTY_DIGEST = sha256(b"").hexdigest()
 
 
 def _root(path):
@@ -33,13 +33,6 @@ def _root(path):
     if resolved.is_relative_to(PROJECT) or PROJECT.is_relative_to(resolved):
         raise Problem(409, "请选择仓库以外的独立本地工作区")
     return root
-
-
-def _note_id(note):
-    if (not isinstance(note, str) or not NOTE.fullmatch(note)
-            or re.fullmatch(r"con|prn|aux|nul|com\d|lpt\d", note)):
-        raise Problem(404, "笔记标识无效")
-    return note
 
 
 @contextmanager
@@ -93,7 +86,7 @@ def initialize(root: Path, username: str, password_hash: str, notes: dict[str, t
     for name, data in assets.items():
         _verify_image(name, data)
     for note, (_, text) in notes.items():
-        _note_id(note)
+        tree.note_id(note)
         if any(m[1] not in assets for m in ATTACHED.finditer(text)):
             raise Problem(422, "初始笔记缺少图片")
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -174,6 +167,16 @@ def _fingerprint(note, base, digest, names):
     return sha256(json.dumps([note, base, digest, sorted(names)]).encode()).hexdigest()
 
 
+def _tree_fingerprint(change):
+    return sha256(json.dumps(change, sort_keys=True).encode()).hexdigest()
+
+
+def _created_id(fingerprint):
+    # Reproduce the same page ID after interruption from the request digest
+    # (including library + requestId), without accepting a client file name.
+    return "n" + fingerprint[:32]
+
+
 class Store:
     def __init__(self, root, identity):
         self.root = root
@@ -183,7 +186,11 @@ class Store:
 
     def _recover(self, db):
         for row in db.execute("SELECT * FROM operations WHERE pending IS NOT NULL").fetchall():
-            self._finish(db, row)
+            # v1 and v2 have only save intents; settle them before schema upgrade.
+            if "action" in row.keys() and row["action"] == "create":
+                self._finish_create(db, row)
+            else:
+                self._finish(db, row)
 
     def _check_paths(self):
         for folder in (self.root / "notes", self.root / "notes/assets"):
@@ -220,7 +227,7 @@ class Store:
     def _finish(self, db, row):
         try:
             plan = json.loads(row["pending"])
-            note = _note_id(row["note"])
+            note = tree.note_id(row["note"])
             base = db.execute("SELECT revision,digest FROM notes WHERE id=?", (note,)).fetchone()
             if (not base or base["revision"] + 1 != row["revision"] or plan["old"] != base["digest"]
                     or not re.fullmatch("[0-9a-f]{32}", plan["batch"])
@@ -229,7 +236,7 @@ class Store:
                     or not all(IMAGE.fullmatch(name) for name in plan["images"])
                     or row["fingerprint"] != _fingerprint(note, base["revision"], plan["new"], plan["images"])):
                 raise Problem(503, "未完成的保存与原版本不符")
-        except (KeyError, ValueError, TypeError, RecursionError) as exc:
+        except (Problem, KeyError, ValueError, TypeError, RecursionError) as exc:
             raise Problem(503, "未完成的保存记录无效") from exc
         for name in plan["images"]:
             _publish(self.root / "notes/assets" / name, plan["batch"], name.split(".")[0])
@@ -242,11 +249,11 @@ class Store:
 
     def notes(self):
         with self._session() as db:
-            rows = db.execute("SELECT id,title,revision FROM notes ORDER BY position,id")
-            return dict(library=self.library, notes=[dict(row) for row in rows])
+            rows = db.execute("SELECT id,title,parent,position,revision FROM notes ORDER BY parent,position,id")
+            return dict(library=self.library, treeVersion=tree.version(db), notes=[dict(row) for row in rows])
 
     def _current(self, db, note):
-        row = db.execute("SELECT revision,digest FROM notes WHERE id=?", (_note_id(note),)).fetchone()
+        row = db.execute("SELECT revision,digest FROM notes WHERE id=?", (tree.note_id(note),)).fetchone()
         if not row:
             raise Problem(404, "笔记不存在")
         body = checked(self.root / "notes" / (note + ".md")).read_bytes()
@@ -277,26 +284,94 @@ class Store:
 
     def _receipt(self, row):
         if not row:
-            raise Problem(404, "未查到保存凭据")
-        return dict(id=row["note"], requestId=row["request"], library=self.library, revision=row["revision"])
+            raise Problem(404, "未查到操作凭据")
+        result = dict(id=row["note"], requestId=row["request"], library=self.library)
+        if row["action"] == "save":
+            return result | dict(revision=row["revision"])
+        return result | dict(action=row["action"], treeVersion=row["tree_version"])
 
     def operation(self, request):
         with self._session() as db:
             return self._receipt(db.execute("SELECT * FROM operations WHERE request=?", (request,)).fetchone())
 
-    def save(self, note, payload):
-        _note_id(note)
+    def _request(self, payload):
         if not isinstance(payload, dict):
             raise Problem(400, "请求格式无效")
         request = payload.get("requestId")
         base = payload.get("base")
-        text = payload.get("text")
-        items = payload.get("assets", [])
-        if (not isinstance(request, str) or not REQUEST.fullmatch(request) or type(base) is not int or base < 1
-                or not isinstance(text, str) or not isinstance(items, list)):
-            raise Problem(400, "保存参数无效")
+        if not isinstance(request, str) or not REQUEST.fullmatch(request) or type(base) is not int or base < 1:
+            raise Problem(400, "操作标识或版本无效")
         if payload.get("library") != self.library:
             raise Problem(409, "知识库已变更，不能覆盖")
+        return request, base
+
+    def _previous(self, db, request, fingerprint):
+        row = db.execute("SELECT * FROM operations WHERE request=?", (request,)).fetchone()
+        if row and row["fingerprint"] != fingerprint:
+            raise Problem(409, "同一操作不能用于不同的请求内容")
+        return row
+
+    def change_tree(self, change):
+        request, base = self._request(change)
+        tree.validate(change)
+        fingerprint = _tree_fingerprint(change)
+        with self._session(write=True) as db:
+            previous = self._previous(db, request, fingerprint)
+            if previous:
+                return self._receipt(previous)
+            tree.check_target(db, change)
+            creating = change["action"] == "create"
+            pending = None
+            if creating:
+                note = _created_id(fingerprint)
+                target = checked(self.root / "notes" / (note + ".md"))
+                if target.exists() or db.execute("SELECT 1 FROM notes WHERE id=?", (note,)).fetchone():
+                    raise Problem(409, "新页面路径已被占用")
+                batch = uuid4().hex
+                _write(target.with_name(f".{batch}-{target.name}"), b"")
+                sync_dir(target.parent)
+                pending = json.dumps(dict(batch=batch, change=change))
+            with db:
+                if not creating:
+                    tree.edit_metadata(db, change)
+                    db.execute("UPDATE library SET tree_version=?", (base + 1,))
+                db.execute("""INSERT INTO operations(request,fingerprint,action,note,tree_version,pending)
+                              VALUES (?,?,?,?,?,?)""",
+                           (request, fingerprint, change["action"], change.get("id"), base + 1, pending))
+            if creating:
+                self._finish_create(db, self._previous(db, request, fingerprint))
+            return self._receipt(self._previous(db, request, fingerprint))
+
+    def _finish_create(self, db, row):
+        try:
+            plan = json.loads(row["pending"])
+            change = plan["change"]
+            request, base = self._request(change)
+            tree.validate(change)
+            if (request != row["request"] or change["action"] != "create"
+                    or base + 1 != row["tree_version"] or _tree_fingerprint(change) != row["fingerprint"]
+                    or not re.fullmatch("[0-9a-f]{32}", plan["batch"])):
+                raise ValueError()
+            tree.check_target(db, change)
+        except (Problem, KeyError, ValueError, TypeError, RecursionError) as exc:
+            raise Problem(503, "无法核实待完成的建页记录，文件已保留") from exc
+        note = _created_id(row["fingerprint"])
+        _publish(self.root / "notes" / (note + ".md"), plan["batch"], EMPTY_DIGEST)
+        parent = change["parent"]
+        with db:
+            db.execute("""INSERT INTO notes(id,title,parent,position,revision,digest)
+                          VALUES (?,?,?,?,1,?)""", (note, change["title"].strip(), parent,
+                                                   tree.append_position(db, parent), EMPTY_DIGEST))
+            db.execute("UPDATE library SET tree_version=?", (base + 1,))
+            db.execute("UPDATE operations SET note=?,pending=NULL WHERE request=?", (note, request))
+
+    def save(self, note, payload):
+        tree.note_id(note)
+        request, base = self._request(payload)
+        text = payload.get("text")
+        items = payload.get("assets", [])
+        if not isinstance(text, str) or not isinstance(items, list):
+            raise Problem(400, "保存参数无效")
         images = _decode_assets(items)
         try:
             body = text.encode()
@@ -305,11 +380,8 @@ class Store:
         digest = sha256(body).hexdigest()
         fingerprint = _fingerprint(note, base, digest, images)
         with self._session(write=True) as db:
-            query = "SELECT * FROM operations WHERE request=?"
-            previous = db.execute(query, (request,)).fetchone()
+            previous = self._previous(db, request, fingerprint)
             if previous:
-                if previous["fingerprint"] != fingerprint:
-                    raise Problem(409, "同一操作不能用于不同的保存内容")
                 return self._receipt(previous)
             row, _ = self._current(db, note)
             if base != row["revision"]:
@@ -339,8 +411,8 @@ class Store:
             # An uncertain commit must be reconciled from a new connection,
             # not guessed from the file or compensated by deleting staged data.
             with db:
-                db.execute("INSERT INTO operations VALUES (?,?,?,?,?)",
+                db.execute("INSERT INTO operations(request,fingerprint,note,revision,pending) VALUES (?,?,?,?,?)",
                            (request, fingerprint, note, base + 1, json.dumps(plan)))
-            accepted = db.execute(query, (request,)).fetchone()
+            accepted = self._previous(db, request, fingerprint)
             self._finish(db, accepted)
             return self._receipt(accepted)

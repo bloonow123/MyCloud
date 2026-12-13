@@ -89,6 +89,33 @@ class ApplicationTests(unittest.TestCase):
             old_cookie = login.request.headers["cookie"]
             self.assertEqual(client.get(NOTE, headers={"cookie": old_cookie}).status_code, 401)
 
+    def test_tree_changes_require_login_and_leave_parent_body_untouched(self):
+        with self.client() as client:
+            self.assertEqual(client.post("/api/tree", json={}).status_code, 401)
+            headers = self.login(client)
+            tree = client.get("/api/notes").json()
+            original = client.get(NOTE).json()
+            body = dict(library=tree["library"], base=tree["treeVersion"], requestId=str(uuid4()),
+                        action="create", title="子页", parent="example")
+            self.assertEqual(client.post("/api/tree", json=body).status_code, 403)
+            create = client.post("/api/tree", headers=headers, json=body)
+            self.assertEqual(create.status_code, 200)
+            receipt = create.json()
+            self.assertEqual(receipt["treeVersion"], tree["treeVersion"] + 1)
+            self.assertEqual(receipt["action"], "create")
+            self.assertEqual(client.get("/api/operations/" + body["requestId"]).json(), receipt)
+            self.assertEqual(client.post("/api/tree", headers=headers, json=body).json(), receipt)
+            self.assertEqual(client.get(NOTE).json(), original)
+            child = client.get("/api/notes/" + receipt["id"]).json()
+            self.assertEqual(child["text"], "")
+            self.assertEqual(child["revision"], 1)
+            current = client.get("/api/notes").json()
+            self.assertEqual(current["notes"][1], dict(id=receipt["id"], parent="example",
+                                                       title="子页", position=1, revision=1))
+            stale = body | {"requestId": str(uuid4()), "title": "另一篇"}
+            self.assertEqual(client.post("/api/tree", headers=headers, json=stale).status_code, 409)
+            self.assertEqual(client.get("/api/notes").json(), current)
+
     def test_origin_and_csrf_checked_before_mutation(self):
         with self.client() as client:
             token = client.get("/api/session").json()["csrf"]

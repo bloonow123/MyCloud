@@ -1,6 +1,6 @@
-import { Compartment, EditorState } from '@codemirror/state'
+import { Compartment, EditorState, Prec } from '@codemirror/state'
 import { EditorView, keymap, lineNumbers, placeholder } from '@codemirror/view'
-import { defaultKeymap, history, historyKeymap, indentWithTab, redo, undo } from '@codemirror/commands'
+import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, redo, undo } from '@codemirror/commands'
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from '@codemirror/language'
 import { markdown } from '@codemirror/lang-markdown'
 import { GFM } from '@lezer/markdown'
@@ -11,6 +11,11 @@ import type { Session } from './session'
 
 export type Tool = 'undo'|'redo'|'find'|'h1'|'h2'|'bold'|'italic'|'code'|'quote'|'list'|'math'|'link'|'table'|'block'
 export type Heading = { text: string, level: number, line: number }
+
+export function pageLink(id: string, title: string) {
+  const label = title.replace(/[\\[\]`*_~<>&$|]/g, '\\$&')
+  return `[${label}](${id}.md)`
+}
 
 export function outline(text: string) {
   const headings: Heading[] = []
@@ -109,9 +114,10 @@ function format(view: EditorView, action: Tool) {
 }
 
 export function createEditor(parent: HTMLElement, s: Session, source: boolean,
-    changed: (view: EditorView, textChanged: boolean) => void, warn: (msg: string) => void) {
+    changed: (view: EditorView, textChanged: boolean) => void, warn: (msg: string) => void,
+    openPage: (id: string) => void) {
   const mode = new Compartment()
-  const live = liveMarkdown(path => assetUrl(s, path, inserted))
+  const live = liveMarkdown(path => assetUrl(s, path, inserted), openPage)
   const display = (raw: boolean) => raw ? [lineNumbers(), EditorView.editorAttributes.of({class:'raw'})] : live
   let inserted: Asset | undefined
   let destroyed = false
@@ -151,11 +157,18 @@ export function createEditor(parent: HTMLElement, s: Session, source: boolean,
       translated, history(), markdown({extensions:[GFM,mathSyntax]}), highlights, mode.of(display(source)),
       search({top:true}), EditorView.lineWrapping, placeholder('在这里开始书写…'),
       EditorView.contentAttributes.of({'aria-label':'笔记正文', spellcheck:'false'}),
-      keymap.of([
-        {key:'Mod-b',run:v=>format(v,'bold')}, {key:'Mod-i',run:v=>format(v,'italic')},
-        {key:'Mod-Shift-z',run:redo},
-        ...searchKeymap, ...historyKeymap, ...defaultKeymap, indentWithTab,
-      ]),
+      Prec.highest(EditorView.domEventHandlers({
+        keydown(event, view) {
+          // Some layouts report a lowercase z even with Shift. Do not let
+          // the editor interpret redo as another undo when both are possible.
+          if (!event.isComposing && !event.altKey && (event.ctrlKey || event.metaKey)
+              && event.shiftKey && event.key.toLowerCase()==='z') {
+            redo(view)
+            return true
+          }
+          return false
+        },
+      })),
       EditorView.domEventHandlers({
         paste(event) {
           const image = Array.from(event.clipboardData?.files ?? []).find(f => f.type.startsWith('image/'))
@@ -165,6 +178,10 @@ export function createEditor(parent: HTMLElement, s: Session, source: boolean,
           return true
         },
       }),
+      keymap.of([
+        {key:'Mod-b',run:v=>format(v,'bold')}, {key:'Mod-i',run:v=>format(v,'italic')},
+        ...searchKeymap, ...historyKeymap, ...defaultKeymap, indentWithTab,
+      ]),
       EditorView.updateListener.of(update => {
         if (update.docChanged) s.edit(update.state.doc.toString(),inserted)
         if (update.docChanged || update.selectionSet || update.viewportChanged) changed(update.view,update.docChanged)
@@ -176,6 +193,17 @@ export function createEditor(parent: HTMLElement, s: Session, source: boolean,
   }
   return {
     view, insertImage,
+    insertPageLink(id: string, title: string) {
+      const { head } = view.state.selection.main
+      // A preceding "!" or backslash could turn the link into an image or literal text.
+      const previous = head ? view.state.sliceDoc(head - 1, head) : ''
+      const insert = (/[!\\]/.test(previous) ? ' ' : '') + pageLink(id, title)
+      view.dispatch({
+        changes: { from: head, insert }, selection: { anchor: head + insert.length },
+        userEvent: 'input.pageLink', annotations: isolateHistory.of('full'), scrollIntoView: true,
+      })
+      view.focus()
+    },
     run(action: Tool) {
       view.focus()
       format(view, action)

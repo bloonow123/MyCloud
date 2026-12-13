@@ -96,16 +96,18 @@ class StorageTests(unittest.TestCase):
             self.fail()
         self.assertEqual(self.db.read_bytes(), b"corrupt")
 
-    def version_one(self):
-        self.init()
-        with workspace(self.root) as store:
-            receipt = store.save("example", request(store))
-        with closing(sqlite3.connect(self.db)) as db:
-            db.executescript("DROP INDEX unfinished; ALTER TABLE notes DROP COLUMN position; PRAGMA user_version=1;")
-        return receipt
+    def legacy(self, version=1):
+        with patch.object(database, "VERSION", version):
+            initialize(self.root, "reader", "hashed", {"example": ("示例", "修改稿\n")})
+        key = str(uuid4())
+        with closing(sqlite3.connect(self.db)) as db, db:
+            library = db.execute("SELECT id FROM library").fetchone()[0]
+            db.execute("UPDATE notes SET revision=2")
+            db.execute("INSERT INTO operations VALUES (?,?,?,2,NULL)", (key, "legacy", "example"))
+        return dict(library=library, id="example", requestId=key, revision=2)
 
     def test_upgrade_with_verified_snapshot_and_no_repeat(self):
-        receipt = self.version_one()
+        receipt = self.legacy()
         with workspace(self.root) as store:
             self.assertEqual(store.operation(receipt["requestId"]), receipt)
             self.assertEqual(store.notes()["notes"][0]["revision"], 2)
@@ -118,8 +120,23 @@ class StorageTests(unittest.TestCase):
             pass
         self.assertEqual(list(folder.iterdir()), [backup])
 
+    def test_v2_upgrade_preserves_existing_order_and_receipts(self):
+        receipt = self.legacy(2)
+        with workspace(self.root) as store:
+            self.assertEqual(store.operation(receipt["requestId"]), receipt)
+            self.assertEqual(store.notes()["treeVersion"], 1)
+            self.assertEqual(store.notes()["notes"], [
+                dict(id="example", title="示例", parent=None, position=1, revision=2)
+            ])
+            store.change_tree(dict(library=store.library, requestId=str(uuid4()), base=1,
+                                   action="create", title="子页", parent="example"))
+        backup, = self.root.with_suffix(".backups").glob("before-v2-*.sqlite3")
+        with closing(sqlite3.connect(backup)) as db:
+            self.assertEqual(database.inspect(db)[0], 2)
+            self.assertEqual(db.execute("SELECT request FROM operations").fetchone()[0], receipt["requestId"])
+
     def test_failed_migration_rolls_back_ddl_and_version(self):
-        self.version_one()
+        self.legacy()
         with closing(sqlite3.connect(self.db)) as db:
             # Force the final CREATE INDEX to fail after ALTER TABLE.
             db.execute("CREATE INDEX unfinished ON operations(note)")
@@ -131,7 +148,7 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), "修改稿\n".encode())
 
     def test_upgrade_never_runs_without_verified_backup(self):
-        self.version_one()
+        self.legacy()
         self.root.with_suffix(".backups").write_bytes(b"unrelated")
         before = self.db.read_bytes()
         with self.assertRaises(Problem), workspace(self.root):

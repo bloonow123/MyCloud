@@ -21,6 +21,7 @@ export type Session = {
   retry: boolean
   edit(text: string, asset?: Asset): void
   flush(): Promise<void>
+  dispose(): void
   save(): Promise<void>
   restore(): void
   discard(): Promise<void>
@@ -38,12 +39,12 @@ function transaction<T>(db: IDBDatabase, mode: IDBTransactionMode,
 }
 
 // One draft per editing session. Another tab can read the same server note but
-// cannot take this slot until the owning document closes or reloads.
-function claim(key: string): Promise<boolean> {
+// cannot take this slot until its tab closes or the document reloads.
+function claim(key: string): Promise<(() => void) | null> {
   return new Promise((resolve, reject) => {
     navigator.locks.request(key, { ifAvailable: true }, lock => {
-      resolve(!!lock)
-      if (lock) return new Promise<void>(() => {})
+      if (!lock) return resolve(null)
+      return new Promise<void>(release => resolve(release))
     }).catch(reject)
   })
 }
@@ -62,15 +63,25 @@ async function openSlot(note: Note) {
   if (preferred && existing.includes(preferred)) existing.unshift(preferred)
   const keys = new Set([...existing, scope + crypto.randomUUID()])
   for (const key of keys) {
-    if (typeof key !== 'string' || !key.startsWith(scope) || !await claim(key)) continue
-    sessionStorage.setItem(scope, key)
-    const draft: Draft | undefined = await transaction(db, 'readonly', store => store.get(key))
-    return {
-      draft,
-      write: (data?: Draft) => transaction(db, 'readwrite',
-        store => data ? store.put(data, key) : store.delete(key)),
+    if (typeof key !== 'string' || !key.startsWith(scope)) continue
+    const release = await claim(key)
+    if (!release) continue
+    try {
+      sessionStorage.setItem(scope, key)
+      const draft: Draft | undefined = await transaction(db, 'readonly', store => store.get(key))
+      return {
+        draft,
+        dispose() { db.close(); release() },
+        write: (data?: Draft) => transaction(db, 'readwrite',
+          store => data ? store.put(data, key) : store.delete(key)),
+      }
+    } catch (e) {
+      db.close()
+      release()
+      throw e
     }
   }
+  db.close()
   throw new Error('无法取得独立草稿')
 }
 
@@ -121,6 +132,10 @@ export async function openSession(id: string): Promise<Session> {
     id, text: note.text, serverText: note.text, revision: note.revision, assets: [],
     status: 'clean', message: slot ? '' : storageWarning, draftSaved: false, draftText: '',
     unresolved: false, retry: false, edit, flush, save, restore, discard,
+    dispose() {
+      window.clearTimeout(timer)
+      slot?.dispose()
+    },
   })
 
   // A previous window may have closed between publication and the response.

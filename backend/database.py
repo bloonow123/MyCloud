@@ -15,7 +15,7 @@ class Problem(Exception):
 
 DATABASE = "mycloud.sqlite3"
 APPLICATION = 0x4D59434C  # MYCL
-VERSION = 2
+VERSION = 3
 
 
 def checked(path: Path, *, directory=False) -> Path:
@@ -81,6 +81,27 @@ def _apply(db, version):
             db.execute("ALTER TABLE notes ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
             db.execute("UPDATE notes SET position = rowid")
             db.execute("CREATE INDEX unfinished ON operations(request) WHERE pending IS NOT NULL")
+        elif version == 3:
+            db.execute("ALTER TABLE library ADD COLUMN tree_version INTEGER NOT NULL DEFAULT 1")
+            db.execute("ALTER TABLE notes ADD COLUMN parent TEXT REFERENCES notes(id) CHECK(parent IS NOT id)")
+            db.execute("CREATE INDEX children ON notes(parent,position)")
+            db.execute("CREATE UNIQUE INDEX sibling_titles ON notes(ifnull(parent,''),title)")
+            # One request namespace. A new page is not a member of the tree until
+            # its creation intent has published the file and acquired a note FK.
+            db.execute("""CREATE TABLE operations_v3(
+                request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
+                action TEXT NOT NULL DEFAULT 'save' CHECK(action IN ('save','create','rename','move')),
+                note TEXT REFERENCES notes(id), revision INTEGER, tree_version INTEGER UNIQUE,
+                pending TEXT, UNIQUE(note,revision),
+                CHECK ((action='save') = (revision IS NOT NULL)),
+                CHECK ((action='save') = (tree_version IS NULL)),
+                CHECK ((note IS NULL) = (action='create' AND pending IS NOT NULL))
+            )""")
+            db.execute("""INSERT INTO operations_v3(request,fingerprint,note,revision,pending)
+                          SELECT request,fingerprint,note,revision,pending FROM operations""")
+            db.execute("DROP TABLE operations")
+            db.execute("ALTER TABLE operations_v3 RENAME TO operations")
+            db.execute("CREATE INDEX unfinished ON operations(request) WHERE pending IS NOT NULL")
         else:
             raise Problem(503, "工作区升级步骤不存在")
         db.execute(f"PRAGMA user_version={version}")
@@ -111,6 +132,15 @@ def inspect(db):
     db.execute("SELECT id,title,revision,digest FROM notes LIMIT 0")
     if version >= 2:
         db.execute("SELECT position FROM notes LIMIT 0")
+    if version >= 3:
+        db.execute("SELECT tree_version FROM library LIMIT 0")
+        db.execute("SELECT action,tree_version FROM operations LIMIT 0")
+        # The FK check catches missing parents. Disconnected cycles have no root.
+        if db.execute("""WITH RECURSIVE reachable(id) AS (
+                SELECT id FROM notes WHERE parent IS NULL
+                UNION ALL SELECT n.id FROM notes n JOIN reachable r ON n.parent=r.id
+            ) SELECT (SELECT count(*) FROM reachable) <> (SELECT count(*) FROM notes)""").fetchone()[0]:
+            raise Problem(503, "页面树存在循环，已停止打开工作区")
     db.execute("SELECT request,fingerprint,note,revision,pending FROM operations LIMIT 0")
     db.execute("SELECT name FROM assets LIMIT 0")
     return version, tuple(identity)

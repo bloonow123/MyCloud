@@ -100,6 +100,13 @@ def create_app(store: Store, origin: str, *, dist: Path | None = None, session_t
         accounts.require(request)
         return await run_in_threadpool(store.notes)
 
+    @app.post("/api/tree")
+    async def change_tree(request: Request):
+        accounts.require(request)
+        payload = await read_json(request, 4096)
+        accounts.require(request)
+        return await run_in_threadpool(store.change_tree, payload)
+
     @app.get("/api/notes/{note}")
     async def read(note: str, request: Request):
         accounts.require(request)

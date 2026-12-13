@@ -27,6 +27,7 @@
 .cm-live .mc-em { font-style: italic; }
 .cm-live .mc-strike { text-decoration: line-through; }
 .cm-live .mc-link { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.cm-live .mc-link[data-page-id]:hover { background: var(--pale); border-radius: 3px; }
 .cm-live .mc-number { color: var(--accent); }
 .cm-live .mc-bullet { display: inline-block; font-size: 0; width: 15px; text-align: center; }
 .cm-live .mc-bullet::before { content: '•'; color: var(--accent); font-size: 17px; }

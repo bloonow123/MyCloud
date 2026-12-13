@@ -124,7 +124,7 @@ type Span = { from: number; to: number }
 
 const marks: Record<string, string> = {
   StrongEmphasis: 'mc-strong', Emphasis: 'mc-em', Strikethrough: 'mc-strike',
-  InlineCode: 'mc-inline-code', Link: 'mc-link', Autolink: 'mc-link',
+  InlineCode: 'mc-inline-code', Autolink: 'mc-link',
 }
 
 function decorate(state: EditorState, span: Span, assetUrl: AssetUrl) {
@@ -166,23 +166,27 @@ function decorate(state: EditorState, span: Span, assetUrl: AssetUrl) {
             hide(delimiter.from, delimiter.to + Number(space))
           }
         }
-      } else if (marks[name]) {
+      } else if (name === 'Link') {
         // Lezer also emits Link for unmatched reference labels such as [0, 1].
-        if (name === 'Link' && !ref.node.getChild('URL')) return
+        const url = ref.node.getChild('URL')
+        if (!url) return
+        const page = /^([a-z][a-z0-9_-]{0,63})\.md$/.exec(doc.sliceString(url.from, url.to))
+        const attributes = page ? { 'data-page-id': page[1], title: 'Ctrl / ⌘ + 点击打开页面' } : undefined
+        ranges.push(Decoration.mark({ class: 'mc-link', attributes }).range(from, to))
+        if (active(from, to)) return
+        const [start, end] = ref.node.getChildren('LinkMark')
+        if (start && end && end.from > start.to) {
+          hide(start.from, start.to)
+          hide(end.from, to)
+          for (const escape of ref.node.getChildren('Escape')) hide(escape.from, escape.from + 1)
+        }
+      } else if (marks[name]) {
         mark(from, to, marks[name])
         if (active(from, to)) return
-        if (name === 'Link') {
-          const [start, end] = ref.node.getChildren('LinkMark')
-          if (start && end && end.from > start.to) {
-            hide(start.from, start.to)
-            hide(end.from, to)
-          }
-        } else {
-          const { firstChild, lastChild } = ref.node
-          if (firstChild && lastChild && firstChild.from !== lastChild.from) {
-            hide(firstChild.from, firstChild.to)
-            hide(lastChild.from, lastChild.to)
-          }
+        const { firstChild, lastChild } = ref.node
+        if (firstChild && lastChild && firstChild.from !== lastChild.from) {
+          hide(firstChild.from, firstChild.to)
+          hide(lastChild.from, lastChild.to)
         }
       } else if (name === 'QuoteMark' || name === 'ListMark') {
         const row = doc.lineAt(from)
@@ -223,7 +227,17 @@ function buffered(state: EditorState, { from, to }: Span) {
   }
 }
 
-export function liveMarkdown(assetUrl: AssetUrl): Extension {
+export function liveMarkdown(assetUrl: AssetUrl, openPage: (id: string) => void): Extension {
+  const navigation = EditorView.domEventHandlers({
+    mousedown(event, view) {
+      if (event.button !== 0 || !(event.ctrlKey || event.metaKey) || view.compositionStarted) return false
+      const link = (event.target as Element).closest<HTMLElement>('.mc-link[data-page-id]')
+      if (!link) return false
+      event.preventDefault()
+      openPage(link.dataset.pageId!)
+      return true
+    },
+  })
   function build(state: EditorState, span: Span) {
     return { span, decorations: decorate(state, span, assetUrl) }
   }
@@ -259,5 +273,5 @@ export function liveMarkdown(assetUrl: AssetUrl): Extension {
     }
     destroy() { cancelAnimationFrame(this.frame) }
   })
-  return [field, viewport, EditorView.editorAttributes.of({ class: 'cm-live' })]
+  return [field, viewport, navigation, EditorView.editorAttributes.of({ class: 'cm-live' })]
 }
