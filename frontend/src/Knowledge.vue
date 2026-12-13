@@ -1,19 +1,70 @@
 <script setup lang="ts">
-import { computed, onActivated, ref, watch } from 'vue'
+import { computed, onActivated, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, ArrowUpRight, Clock3, FileText, GitMerge, Link2, LogOut, Network, Pencil, Plus, RefreshCw, Search, X } from '@lucide/vue'
-import { account } from './access'
+import { account, authorized } from './access'
 import PointDialog from './PointDialog.vue'
 import PointMap from './PointMap.vue'
 import ReferenceDialog from './ReferenceDialog.vue'
-import { matchesPoint, type Binding, type PointState } from './points'
+import { bindingLabel, sameSource, type Binding, type PointState } from './points'
+import type { Citation, Layer } from './citations'
+import type { Destination } from './searchNavigation'
+import TraceDialog from './TraceDialog.vue'
+import { useMapSearch } from './mapSearch'
 import type { PageTreeState } from './tree'
 import { useVisits } from './visits'
 
 const props = defineProps<{model:PointState; tree:PageTreeState; visible:boolean; selected?:string}>()
-const emit = defineEmits<{back:[]; logout:[]; select:[id?:string]; read:[binding:Binding]; repaired:[]}>()
+const emit = defineEmits<{back:[]; logout:[]; select:[id?:string]; read:[binding:Binding]; document:[hit:Destination]; repaired:[]}>()
 const {points,byId,version,busy,pending,retry,onlyInMemory,warning} = props.model
 const current = computed(()=>byId.value.get(props.selected ?? ''))
-const query = ref('')
+const {query,limit,hits,status,matches,local,shown} = useMapSearch(props.model,()=>props.visible)
+const map = ref<InstanceType<typeof PointMap>>()
+const trace = ref<InstanceType<typeof TraceDialog>>()
+const tracing = ref(false)
+const layer = ref<Layer>('point')
+const preview = shallowRef<Binding>()
+const excerpt = ref('')
+const excerptIssue = ref('')
+const home = computed(()=>{
+  const point=current.value
+  if (!point) return ''
+  const page=point.home ?? point.bindings.find(b=>b.state==='ok')?.note
+  const path=page ? props.tree.path(page) : []
+  return path.length ? path.slice(0,2).map(n=>n.title).join(' / ') :
+    point.home ? '未分类 · 归属页已移除' : '未分类'
+})
+const snippet = computed(()=>{
+  if (layer.value!=='excerpt' || !current.value) return
+  // An explicitly chosen source must never fall back to a different one.
+  return current.value.bindings.find(b=>b.state==='ok' && (!preview.value || sameSource(b,preview.value)))
+})
+watch(()=>props.selected,()=>{ preview.value=undefined })
+watch([current,snippet,account,()=>props.visible],async ([point,binding,user,visible],_,cleanup)=>{
+  excerpt.value=excerptIssue.value=''
+  if (!point || !binding || !user || !visible) return
+  const controller=new AbortController()
+  cleanup(()=>controller.abort())
+  const {note,anchor,revision,start,end}=binding
+  const params=new URLSearchParams({note,revision:String(revision)})
+  if (anchor) params.set('anchor',anchor)
+  try {
+    const res=await authorized('/api/points/'+point.id+'/excerpt?'+params, {
+      signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)]),
+    })
+    const result=await res.json()
+    if (controller.signal.aborted) return
+    if (!res.ok || result.library!==user.library || result.id!==point.id || result.note!==note ||
+        result.anchor!==anchor || result.start!==start || result.end!==end || result.revision!==revision ||
+        typeof result.text!=='string') throw new Error()
+    excerpt.value=result.text+(result.truncated?'…':'')
+  } catch {
+    if (!controller.signal.aborted) excerptIssue.value='无法核实当前摘录，请刷新云图。'
+  }
+})
+function peek(item:Binding) {
+  preview.value=item
+  map.value?.showExcerpt()
+}
 const input = ref<HTMLInputElement>()
 const edit = ref<InstanceType<typeof PointDialog>>()
 const picker = ref<InstanceType<typeof ReferenceDialog>>()
@@ -24,11 +75,10 @@ const error = ref('')
 const message = ref('')
 const rejected = ref('')
 const locked = computed(()=>busy.value || !!pending.value || !version.value || loading.value)
-const shown = computed(()=>points.value.filter(point=>matchesPoint(point,query.value)))
 const incoming = computed(()=>points.value.flatMap(point=>point.id===props.selected ? [] :
   point.references.filter(r=>r.target===props.selected).map(r=>({id:point.id,name:point.name,context:r.context}))))
 
-useVisits(()=>props.visible && account.value && !editing.value && !picking.value && !loading.value ? current.value?.id : undefined,'point')
+useVisits(()=>props.visible && account.value && !editing.value && !picking.value && !tracing.value && !loading.value ? current.value?.id : undefined,'point')
 
 let request = 0
 async function reload() {
@@ -37,7 +87,7 @@ async function reload() {
   loading.value = true
   try {
     await Promise.all([props.model.refresh(),props.tree.refresh()])
-    if (ticket!==request) return
+    if (ticket!==request || !props.visible) return
     if (props.selected && !current.value && !pending.value) {
       message.value='此知识点已合并或不存在，可按原名称查找。'
       emit('select')
@@ -51,9 +101,15 @@ async function reload() {
 watch(()=>props.visible,visible=>{ if (visible) void reload() },{immediate:true})
 onActivated(()=>{ if (props.visible && !editing.value && !loading.value) void reload() })
 function focus() { input.value?.select() }
+function firstMatch(event:KeyboardEvent) {
+  if (event.isComposing) return
+  if (shown.value.length) choose(shown.value[0].id)
+  else if (hits.value.length) emit('document',{...hits.value[0],query:query.value.trim()})
+}
 defineExpose({focus})
 function choose(id?:string) {
   message.value=''
+  if (id && id===props.selected) map.value?.reveal(id)
   emit('select',id)
 }
 function saved(id:string) {
@@ -72,25 +128,37 @@ async function reconcile() {
     // A previously undelivered edit can be rejected on retry. Preserve its
     // contents for review, without giving it a fresh baseline or resending.
     if (command?.action==='put' && pending.value?.command!==command) {
-      const {name,question,lit,aliases,bindings,references} = command
+      const {name,question,lit,aliases,bindings,references,home} = command
       rejected.value = [name,question,lit?'亮点':'灰点',...aliases,
+        home && '归属：'+(props.tree.byId.value.get(home)?.title || home),
         ...bindings.map(b=>'原文：'+(props.tree.byId.value.get(b.note)?.title || b.note)+' · 修订 '+b.revision+
           (b.start!==undefined ? ' · 第 '+(b.start+1)+'–'+b.end+' 行' : b.anchor ? ' · '+b.anchor : '')),
-        ...references.map(r=>(byId.value.get(r.target)?.name || r.target)+'：'+r.context)].filter(Boolean).join('\n')
+        ...references.map(r=>(byId.value.get(r.target)?.name || r.target)+'：'+r.context+
+          (r.evidence ? ' · 出处：'+r.evidence.note+' / '+(r.evidence.anchor || '整页') : ''))].filter(Boolean).join('\n')
     }
   }
 }
 
-async function read(binding:Binding) {
-  const id=current.value?.id
+async function read(binding:Binding, citation?:Citation) {
+  const source=citation?.source ?? props.selected
+  const selection=props.selected
+  const ticket=request+1
   await reload()
-  if (error.value || !props.visible || !id || id!==props.selected || editing.value) return
-  const latest=current.value?.bindings.find(b=>b.note===binding.note && b.anchor===binding.anchor)
-  if (!latest || latest.state!=='ok') {
-    error.value='依据已变化，请重新核实原文。'
+  if (request!==ticket || error.value || !props.visible || !source || selection!==props.selected ||
+      editing.value || tracing.value) return
+  const point=byId.value.get(source)
+  const latest=point?.bindings.find(b=>sameSource(b,binding))
+  if (!latest || latest.state!=='ok' || (citation && !point?.references.some(link=>
+      link.target===citation.link.target && link.context===citation.link.context && sameSource(binding,link.evidence)))) {
+    error.value='引用或依据已变化，请重新核实原文。'
     return
   }
   emit('read',latest)
+}
+function follow(citation:Citation) {
+  const item=byId.value.get(citation.source)?.bindings.find(b=>sameSource(b,citation.link.evidence))
+  if (item) void read(item,citation)
+  else error.value='未找到对应原文，请刷新云图。'
 }
 function bind(add:(item:Binding)=>void) { void picker.value?.open({mode:'evidence',accept:add}) }
 function repaired() {
@@ -122,16 +190,25 @@ function repaired() {
     </div>
     <div class="board">
       <div class="catalog">
-        <label class="filter"><Search/><input ref="input" type="search" v-model="query" placeholder="名称、别名或问题" aria-label="查找知识点" @keydown.enter="shown.length && choose(shown[0].id)"></label>
+        <label class="filter"><Search/><input ref="input" type="search" v-model="query" placeholder="搜索知识点与笔记" aria-label="查找知识点" @keydown.enter="firstMatch"></label>
         <div class="items">
-          <button v-for="point in shown" :key="point.id" :aria-current="point.id===selected" :title="point.name" :aria-label="'查看知识点：'+point.name" @click="choose(point.id)">
+          <button v-for="point in shown.slice(0,limit)" :key="point.id" :aria-current="point.id===selected" :title="point.name" :aria-label="'查看知识点：'+point.name" @click="choose(point.id)">
             <i class="dot" :class="{on:point.lit}"/><span>{{ point.name }}</span>
           </button>
+          <button v-if="shown.length>limit" class="more" @click="limit+=80">更多知识点 · {{ shown.length-limit }}</button>
           <p v-if="!shown.length && !loading">{{ query?'没有匹配的知识点':'还没有知识点' }}</p>
+          <div v-if="hits.length" class="results">
+            <small>已保存的笔记</small>
+            <button v-for="(hit,i) in hits" :key="i" @click="emit('document',{...hit,query:query.trim()})">
+              <span>{{ hit.title }}<small>{{ hit.snippet || '标题命中' }}</small></span>
+            </button>
+          </div>
+          <small v-if="status">{{ status }}</small>
         </div>
       </div>
       <div class="map">
-        <PointMap :points="points" :selected="selected" :tree="tree" :query="query" @select="choose"/>
+        <PointMap ref="map" :points="points" :selected="selected" :tree="tree" :matches="matches"
+          :excerpt="layer==='excerpt' && preview && !snippet ? '指定的摘录已失效' : excerpt" :local-count="local?.size || 0" @select="choose" @level="layer=$event" @trace="edges=>trace?.open(edges)"/>
         <div v-if="!points.length" class="empty-map">
           <template v-if="loading || error">{{ loading?'正在读取知识点…':'暂时无法读取知识点' }}</template>
           <template v-else>
@@ -148,6 +225,7 @@ function repaired() {
           <button class="icon" aria-label="关闭详情" @click="choose()"><X/></button>
         </div>
         <h2>{{ current.name }}</h2>
+        <p class="sub">{{ home }}</p>
         <p v-if="current.aliases.length" class="aliases">别名：{{ current.aliases.join('、') }}</p>
         <p v-if="current.question" class="question">{{ current.question }}</p>
         <div class="actions">
@@ -156,10 +234,16 @@ function repaired() {
         </div>
         <h3>原文依据 <span>{{ current.bindings.length }}</span></h3>
         <p v-if="!current.bindings.length" class="sub">暂无原文，可在编辑时绑定已保存的页面或片段。</p>
-        <div v-for="item in current.bindings" :key="item.anchor || item.note">
+        <p v-if="layer==='excerpt' && preview && !snippet" class="broken">指定的摘录已失效，请重新选择依据。</p>
+        <div v-if="snippet" class="snippet">
+          <small>原文摘录 · {{ bindingLabel(snippet) }}</small>
+          <p>{{ excerpt || excerptIssue || '正在读取…' }}</p>
+        </div>
+        <div v-for="item in current.bindings" :key="item.anchor || item.note" class="binding">
           <button v-if="item.state==='ok'" class="source" :aria-label="'打开原文：'+item.title" :disabled="loading" @click="read(item)">
             <FileText/><span>{{ item.title }}<small>{{ item.anchor?'第 '+(item.start+1)+'–'+item.end+' 行':'整页' }}</small></span><ArrowUpRight/>
           </button>
+          <button v-if="item.state==='ok'" class="peek" @click="peek(item)">摘录</button>
           <div v-else class="broken">{{ item.title }} · {{ item.state==='deleted'?'已移入回收站':item.state==='unresolved'?'待定位':'依据缺失' }}
             <button v-if="item.anchor && item.state!=='deleted'" @click="picker?.open({mode:'repair',id:item.note,anchor:item.anchor})">重新定位</button>
           </div>
@@ -169,6 +253,7 @@ function repaired() {
         <template v-for="(link,i) in current.references" :key="i">
           <p v-if="link.target===current.id" class="sub">内部线索 · {{ link.context }}</p>
           <button v-else class="source" @click="choose(link.target)"><Link2/><span>{{ byId.get(link.target)?.name }}<small>{{ link.context }}</small></span></button>
+          <button v-if="link.evidence" class="trail" @click="follow({source:current.id,link})"><FileText/>查看这条引用的出处</button>
         </template>
         <h3 v-if="incoming.length">被引用 <span>{{ incoming.length }}</span></h3>
         <button v-for="(item,i) in incoming" :key="i" class="source" @click="choose(item.id)"><Link2/><span>{{ item.name }}<small>{{ item.context }}</small></span></button>
@@ -178,7 +263,8 @@ function repaired() {
         </div>
       </div>
     </div>
-    <PointDialog ref="edit" :model="model" @active="editing=$event" @saved="saved" @bind="bind"/>
+    <TraceDialog ref="trace" :by-id="byId" @select="choose" @read="follow" @active="tracing=$event"/>
+    <PointDialog ref="edit" :model="model" :tree="tree" @active="editing=$event" @saved="saved" @bind="bind"/>
     <ReferenceDialog ref="picker" :tree="tree" @active="picking=$event" @repaired="repaired"/>
   </section>
 </template>
@@ -211,6 +297,14 @@ function repaired() {
 .items button { width:100%; height:38px; justify-content:flex-start; gap:10px }
 .items button span { overflow:hidden; text-overflow:ellipsis }
 .items button[aria-current=true] { background:var(--pale); color:var(--accent); font-weight:550 }
+.results { border-top:1px solid var(--line); padding-top:12px; margin-top:8px }
+.results button { height:auto; padding:7px; text-align:left }
+.results small { display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-size:12px }
+.binding { display:flex; align-items:center; gap:4px }
+.binding .source { min-width:0 }
+.peek,.trail { color:var(--accent); font-size:12px; height:26px; flex:none }
+.snippet { background:#f1f6fe; border-radius:8px; padding:12px; margin-top:10px }
+.snippet p { white-space:pre-wrap; line-height:1.75; margin-top:6px; max-height:210px; overflow:auto }
 .items p { padding:16px; text-align:center }
 .dot { background:#f3f6fa; width:10px; height:10px; border-radius:50%; border:2px solid #98a3b5; flex:none }
 .on { background:var(--accent); border-color:var(--accent) }

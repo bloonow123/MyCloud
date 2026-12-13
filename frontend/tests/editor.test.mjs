@@ -1,104 +1,8 @@
-import test, { after, before } from 'node:test'
+import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { once } from 'node:events'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { join, dirname } from 'node:path'
-import { tmpdir } from 'node:os'
-import { createInterface } from 'node:readline'
-import { chromium } from 'playwright-core'
-
-// Use the standalone headless shell so desktop browsers don't register test
-// tabs in the Windows task switcher. Branded browser runs are opt-in.
-const channel = process.env.MYCLOUD_BROWSER || 'shell'
-const repo = join(import.meta.dirname,'..','..')
-const env = {...process.env, PYTHONUTF8:'1'}
-const options = {cwd:repo, env, windowsHide:true}
-let python = join(repo,'.venv',process.platform==='win32'?'Scripts/python.exe':'bin/python')
-if (process.platform==='win32') {
-  // Own the actual server, not a virtualenv launcher that leaves a child running.
-  python = execFileSync(python,['-B','-c','import sys; print(sys._base_executable)'],
-    {...options,encoding:'utf8'}).trim()
-  env.PYTHONPATH = join(repo,'.venv','Lib','site-packages')
-}
-let browser
-before(async () => {
-  browser = await chromium.launch({channel:channel==='shell' ? undefined : channel, headless:true})
-  console.log(channel, browser.version())
-})
-after(async () => browser?.close())
-
-async function setup(t, id = 'scratch', { beforeLoad, samples = true } = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'mycloud-web-test-'))
-  const errors = []
-  const contexts = new Set()
-  let server, closed
-  t.after(async () => {
-    try {
-      for (const context of contexts) await context.close()
-    } finally {
-      server?.kill()
-      await closed
-      if (dirname(root) === tmpdir()) await rm(root, {recursive:true})
-    }
-    assert.deepEqual(errors, [])
-  })
-  const password = randomUUID()
-  execFileSync(python, ['-B','-m','backend','init','--workspace',root,...(samples ? ['--samples'] : []),
-    '--username','reader','--password-stdin'], {...options, input:password+'\n'})
-  async function serve(port) {
-    server = spawn(python, ['-B','-m','backend','serve','--port',port,'--workspace',root],
-      {...options,stdio:['ignore','pipe','inherit']})
-    closed = once(server,'close')
-    const lines = createInterface({input:server.stdout})
-    return (await lines[Symbol.asyncIterator]().next()).value
-  }
-  const url = await serve('0')
-  assert.match(url || '',/^http:\/\/127\.0\.0\.1:\d+\/$/)
-  async function restart() {
-    server.kill()
-    await closed
-    assert.equal(await serve(new URL(url).port), url)
-  }
-  async function login(page) {
-    await page.locator('input[name=username]').fill('reader')
-    await page.locator('input[name=password]').fill(password)
-    await page.locator('button[type=submit]').click()
-    await content(page).waitFor()
-  }
-  async function open(context) {
-    const needsLogin = !context
-    context ??= await browser.newContext()
-    contexts.add(context)
-    const p = await context.newPage()
-    p.setDefaultTimeout(6000)
-    p.on('pageerror', e => errors.push(e.message))
-    p.on('dialog', dialog => dialog.accept())
-    if (beforeLoad) await p.addInitScript(beforeLoad)
-    await p.goto(url+'#'+id)
-    if (needsLogin) await login(p)
-    await content(p).waitFor()
-    return p
-  }
-  const p = await open()
-  async function saved() {
-    const response = await p.request.get(url+'api/notes/'+id)
-    assert.equal(response.status(),200)
-    return response.json()
-  }
-  return {p, open, saved, root:join(root,'notes'), login, restart}
-}
-
-const content = p => p.locator('.cm-editor:visible .cm-content')
-const status = (p, name) => p.locator('footer .status.' + name).waitFor()
-const button = (p, name) => p.getByRole('button', {name,exact:true})
-const draft = p => p.getByText('未保存 · 本机草稿已更新').waitFor()
-
-async function type(p, text) {
-  await content(p).press('Control+End')
-  await p.keyboard.insertText(text)
-}
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { setup, content, status, button, draft, type } from './browser.mjs'
 
 test('live widgets, navigation, source and long document preserve original bytes',async t=>{
   const {p,root,saved} = await setup(t,'precision')
@@ -1500,4 +1404,130 @@ test('points: landing, independent visit reports and cancellation before registe
   await p.goto(new URL('/',p.url()).href)
   await content(p).waitFor()
   assert.deepEqual(await saved(),note)
+})
+
+test('map: aggregate multiple citations without losing their source, return at the same zoom',async t=>{
+  const {p,saved}=await setup(t)
+  await type(p,'# 网络学习\n\n## 握手\n\n原文里的单独线索')
+  await saveCurrent(p)
+  const original=await saved()
+  await button(p,'知识云图').click()
+  await newPoint(p,'目标概念')
+  await p.getByLabel('学科归属').selectOption({label:'Linux 工具'})
+  await savePoint(p,'目标概念')
+  await newPoint(p,'有出处的解释')
+  await addSection(p)
+  await button(p,'绑定原文').click()
+  const picker=p.getByRole('dialog',{name:'绑定原文'})
+  await picker.locator('.options button').filter({hasText:'自由书写'}).first().click()
+  await picker.getByRole('button',{name:'添加依据'}).click()
+  for(const index of [1,2]) {
+    await linkPoint(p,'目标概念','同一个理由')
+    await p.getByLabel('引用出处').last().selectOption({index})
+  }
+  await button(p,'移除依据：自由书写').first().click()
+  await p.getByRole('alert').filter({hasText:'仍是引用出处'}).waitFor()
+  await savePoint(p,'有出处的解释')
+  const before=await pointList(p)
+  const links=before.points.find(a=>a.name==='有出处的解释').references
+  assert.equal(links.length,2)
+  assert.ok(links[0].evidence.anchor)
+  assert.equal(links[1].evidence.anchor,null)
+  await button(p,'子领域').click()
+  await p.locator('canvas[data-level=group]').waitFor()
+  await button(p,'领域').click()
+  await p.locator('canvas[data-level=region]').waitFor()
+  const zoom=await p.locator('.zoom span').innerText()
+  await button(p,'引用清单').click()
+  const review=p.getByRole('dialog',{name:'引用清单'})
+  assert.equal(await review.locator('article').count(),2)
+  await review.getByText('自由书写 → Linux 工具 · 2 处').waitFor()
+  await review.getByRole('button',{name:/打开出处：自由书写 · 第 3/}).click()
+  await p.locator('footer').filter({hasText:'行 3，'}).waitFor()
+  assert.deepEqual(await saved(),original)
+  await button(p,'返回云图').click()
+  await p.locator('canvas[data-level=region]').waitFor()
+  assert.equal(await p.locator('.zoom span').innerText(),zoom)
+  await button(p,'原文').click()
+  await p.locator('.details .snippet').filter({hasText:'原文里的单独线索'}).waitFor()
+  await button(p,'编辑知识点').click()
+  await pointName(p).fill('修改名称')
+  await savePoint(p,'修改名称')
+  assert.deepEqual((await pointList(p)).points.find(a=>a.name==='修改名称').references,links)
+})
+
+test('map: late excerpt and text search never replace a newer result or invent a point',async t=>{
+  const {p}=await setup(t)
+  await type(p,'# 笔记\n\n## 线索\n\n原文独有的短句')
+  await saveCurrent(p)
+  await button(p,'知识云图').click()
+  await newPoint(p,'待定位问题')
+  await savePoint(p,'待定位问题')
+  await newPoint(p,'已绑定条目')
+  await addSection(p)
+  await savePoint(p,'已绑定条目')
+  let release
+  const hold=new Promise(resolve=>{release=resolve})
+  await p.route('**/excerpt?*',async route=>{
+    const response=await route.fetch()
+    await hold
+    await route.fulfill({response}).catch(()=>{})
+  },{times:1})
+  const sent=p.waitForRequest(r=>r.url().includes('/excerpt?'))
+  await button(p,'原文').click()
+  await sent
+  await button(p,'查看知识点：待定位问题').click()
+  release()
+  await pointDetails(p).getByRole('heading',{name:'待定位问题'}).waitFor()
+  const query=p.getByLabel('查找知识点')
+  await query.fill('原文独有的短句')
+  await button(p,'查看知识点：已绑定条目').waitFor()
+  assert.doesNotMatch(await pointDetails(p).innerText(),/原文独有/)
+  let proceed
+  const delayed=new Promise(resolve=>{proceed=resolve})
+  await p.route('**/api/search?*',async route=>{
+    const response=await route.fetch()
+    await delayed
+    await route.fulfill({response}).catch(()=>{})
+  },{times:1})
+  const started=p.waitForRequest('**/api/search?*')
+  await query.fill('Linux')
+  await started
+  await query.fill('监听端口')
+  const page=p.locator('.catalog .results button').filter({hasText:'监听端口'}).first()
+  await page.waitFor()
+  proceed()
+  await page.click()
+  await activeTab(p,'Linux 工具')
+  await p.locator('.lookup-match').filter({hasText:'监听端口'}).waitFor()
+  await button(p,'返回云图').click()
+  assert.equal(await query.inputValue(),'监听端口')
+  assert.equal((await pointList(p)).points.length,2)
+  assert.equal(await p.locator('.catalog button[aria-current]').count(),0)
+})
+
+test('map: losing the selected excerpt does not silently substitute another binding',async t=>{
+  const {p,open}=await setup(t)
+  await type(p,'# 笔记\n\n## 来源甲\n\n不能替换乙')
+  await saveCurrent(p)
+  await button(p,'知识云图').click()
+  await newPoint(p,'两处依据')
+  await addSection(p)
+  await button(p,'绑定原文').click()
+  const picker=p.getByRole('dialog',{name:'绑定原文'})
+  await picker.locator('.options button').filter({hasText:'Linux 工具'}).first().click()
+  await picker.getByRole('button',{name:'添加依据'}).click()
+  await savePoint(p,'两处依据')
+  const details=pointDetails(p)
+  await details.locator('.binding').filter({hasText:'Linux 工具'}).getByText('摘录').click()
+  await details.locator('.snippet p').filter({hasText:'Linux 工具'}).waitFor()
+  const other=await open()
+  await menu(other,'Linux 工具','删除页面')
+  await button(other,'移入回收站').click()
+  await treeButton(other,'Linux 工具').waitFor({state:'hidden'})
+  await button(p,'刷新云图').click()
+  await details.getByText(/指定的摘录已失效/).waitFor()
+  assert.equal(await details.locator('.snippet').count(),0)
+  await details.locator('.binding').filter({hasText:'自由书写'}).getByText('摘录').click()
+  await details.locator('.snippet p').filter({hasText:'不能替换乙'}).waitFor()
 })

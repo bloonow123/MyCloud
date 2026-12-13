@@ -7,9 +7,18 @@ export type Binding = {
   kind:'page'|'section'|'element'|'range'; start:number; end:number
   state:'ok'|'deleted'|'missing'|'unresolved'
 }
-type Link = {target:string; context:string}
+export type EvidenceKey = Pick<Binding,'note'|'anchor'>
+export type Link = {target:string; context:string; evidence?:EvidenceKey|null}
+
+export function sameSource(item:EvidenceKey,key?:EvidenceKey|null) {
+  return item.note===key?.note && item.anchor===key.anchor
+}
+
+export function bindingLabel(item:Binding) {
+  return item.title+' · '+(item.anchor ? '第 '+(item.start+1)+'–'+item.end+' 行' : '整页')
+}
 export type KnowledgePoint = {
-  id:string; name:string; aliases:string[]; question:string; lit:boolean
+  id:string; name:string; aliases:string[]; question:string; lit:boolean; home?:string|null
   bindings:Binding[]; references:Link[]
   visits:{firstAt:string; lastAt:string; count:number; seconds:number}|null
 }
@@ -19,7 +28,7 @@ export type PointChange =
   | {action:'merge'; id:string; target:string; token:string}
 
 export type MergePreview = {
-  version:number; id:string; target:string; token:string
+  version:number; id:string; target:string; token:string; home:string|null
   incoming:number; outgoing:number; aliases:string[]; bindings:number; collapsed:string[]
 }
 

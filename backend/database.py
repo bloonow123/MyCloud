@@ -15,7 +15,7 @@ class Problem(Exception):
 
 DATABASE = "mycloud.sqlite3"
 APPLICATION = 0x4D59434C  # MYCL
-VERSION = 7
+VERSION = 8
 
 
 def checked(path: Path, *, directory=False) -> Path:
@@ -198,6 +198,26 @@ def _apply(db, version):
             db.execute("DROP TABLE operations")
             db.execute("ALTER TABLE operations_v7 RENAME TO operations")
             db.execute("CREATE INDEX unfinished ON operations(request) WHERE pending IS NOT NULL")
+        elif version == 8:
+            db.execute("ALTER TABLE points ADD COLUMN home TEXT REFERENCES notes(id)")
+            db.execute("CREATE INDEX points_by_home ON points(home) WHERE merged_into IS NULL")
+            # Old references carry an explanation but no chosen location. Do
+            # not guess one based on the source point's current bindings.
+            db.execute("""CREATE TABLE point_references_v8(
+                source TEXT NOT NULL REFERENCES points(id), target TEXT NOT NULL REFERENCES points(id),
+                context TEXT NOT NULL, note TEXT REFERENCES notes(id), anchor TEXT,
+                CHECK(note IS NOT NULL OR anchor IS NULL),
+                FOREIGN KEY(note,anchor) REFERENCES anchors(note,anchor)
+            )""")
+            db.execute("""INSERT INTO point_references_v8(source,target,context)
+                          SELECT source,target,context FROM point_references ORDER BY rowid""")
+            db.execute("DROP TABLE point_references")
+            db.execute("ALTER TABLE point_references_v8 RENAME TO point_references")
+            db.execute("""CREATE UNIQUE INDEX point_reference_identity
+                          ON point_references(source,target,context,ifnull(note,''),ifnull(anchor,''))""")
+            db.execute("CREATE INDEX points_to ON point_references(target)")
+            db.execute("""CREATE INDEX point_citations ON point_references(note,source,anchor)
+                          WHERE note IS NOT NULL""")
         else:
             raise Problem(503, "工作区升级步骤不存在")
         db.execute(f"PRAGMA user_version={version}")
@@ -261,6 +281,13 @@ def inspect(db):
         if db.execute("""SELECT 1 FROM points p JOIN points t ON t.id=p.merged_into
                          WHERE t.merged_into IS NOT NULL LIMIT 1""").fetchone():
             raise Problem(503, "知识点合并关系异常")
+    if version >= 8:
+        db.execute("SELECT home FROM points LIMIT 0")
+        if db.execute("""SELECT 1 FROM point_references r WHERE r.note IS NOT NULL AND NOT EXISTS (
+                            SELECT 1 FROM point_bindings b WHERE b.point=r.source AND b.note=r.note
+                                AND b.anchor IS r.anchor
+                         ) LIMIT 1""").fetchone():
+            raise Problem(503, "知识点引用与原文依据不一致")
     db.execute("SELECT request,fingerprint,note,revision,pending FROM operations LIMIT 0")
     db.execute("SELECT name FROM assets LIMIT 0")
     return version, tuple(identity)

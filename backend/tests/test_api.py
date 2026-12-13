@@ -122,6 +122,7 @@ class ApplicationTests(unittest.TestCase):
             self.assertEqual(client.get("/static/app.js").text, "// public")
             for path in (NOTE, "/api/notes", "/api/search?q=test", "/api/recent", "/api/trash",
                          NOTE + "/deletion", NOTE + "/extraction?start=0", "/api/points", "/api/points/a/merge?target=b",
+                         "/api/points/a/excerpt?note=b&revision=1",
                          f"/api/operations/{uuid4()}", "/assets/" + "a" * 64 + ".png"):
                 with self.subTest(path=path):
                     self.assertEqual(client.get(path).status_code, 401)
@@ -262,6 +263,38 @@ class ApplicationTests(unittest.TestCase):
             self.assertEqual(client.post("/api/tree", json=restore, headers=headers).status_code, 200)
             self.assertEqual(client.get("/api/notes/" + child).json()["text"], content["text"])
             self.assertEqual(client.get("/api/trash").json()["notes"], [])
+
+    def test_point_excerpt_limits_content_checks_scope_revision_and_never_records_visits(self):
+        with self.client() as client:
+            headers = self.login(client)
+            note = client.get(NOTE).json()
+            text = "前文\n\n## 章节\n一\n二\n三\n四\n五\n六\n\n## 下一节\n" + "例" * 510
+            edit = dict(library=note["library"], requestId=str(uuid4()), base=1, text=text)
+            self.assertEqual(client.post(NOTE, headers=headers, json=edit).status_code, 200)
+            whole = dict(note="example", anchor=None, revision=2)
+            section = dict(whole, anchor=uuid4().hex, kind="section", start=2, end=9)
+            line = dict(whole, anchor=uuid4().hex, kind="range", start=11, end=12)
+            point = self.new_point(client, "原文", bindings=[whole, section, line], home="example")
+            self.assertEqual(client.post("/api/points", headers=headers, json=point).status_code, 200)
+            endpoint = f"/api/points/{point['id']}/excerpt"
+            query = dict(note="example", revision=2)
+            first = client.get(endpoint, params=query).json()
+            self.assertEqual(first["text"], "前文\n\n## 章节\n一\n二\n三")
+            self.assertIsNone(first["anchor"])
+            self.assertTrue(first["truncated"])
+            scoped = client.get(endpoint, params=query | dict(anchor=section["anchor"])).json()
+            self.assertEqual(scoped, dict(library=note["library"], id=point["id"], note="example",
+                                          anchor=section["anchor"], revision=2, start=2, end=9,
+                                          text="## 章节\n一\n二\n三\n四\n五", truncated=True))
+            long = client.get(endpoint, params=query | dict(anchor=line["anchor"])).json()
+            self.assertEqual(long["text"], "例" * 500)
+            self.assertTrue(long["truncated"])
+            for invalid, status in ((dict(revision=1), 409), (dict(revision="bad"), 400),
+                                    (dict(anchor=""), 400), (dict(anchor=uuid4().hex), 404),
+                                    (dict(note="../example"), 404)):
+                self.assertEqual(client.get(endpoint, params=query | invalid).status_code, status)
+            self.assertEqual(client.get("/api/recent").json()["results"], [])
+            self.assertIsNone(client.get("/api/points").json()["points"][0]["visits"])
 
     def test_authenticated_point_merge_preserves_judgment_and_receipt_after_restart(self):
         with self.client() as client:

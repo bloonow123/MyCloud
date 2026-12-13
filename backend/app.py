@@ -133,6 +133,16 @@ def create_app(store: Store, origin: str, *, dist: Path | None = None, session_t
         accounts.require(request)
         return await run_in_threadpool(points.snapshot, store)
 
+    @app.get("/api/points/{point}/excerpt")
+    async def excerpt(point: str, request: Request):
+        accounts.require(request)
+        params = request.query_params
+        try:
+            revision = int(params.get("revision", ""))
+        except ValueError as exc:
+            raise Problem(400, "请指定有效的原文修订") from exc
+        return await run_in_threadpool(points.excerpt, store, point, params.get("note"), params.get("anchor"), revision)
+
     @app.get("/api/points/{point}/merge")
     async def merge_preview(point: str, request: Request):
         accounts.require(request)

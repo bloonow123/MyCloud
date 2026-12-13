@@ -1,5 +1,5 @@
 """Read saved Markdown links, expand embeds, and verify a detached copy."""
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -110,13 +110,27 @@ def check_new_links(db, old, new):
 
 def point_links(db, note):
     """Point evidence isn't a Markdown backlink. Include it in impact reviews only."""
+    # Changing a target or explanation also invalidates an old confirmation,
+    # even if the number of citations stays the same. Do not expose their text.
+    citations = defaultdict(list)
+    for source, anchor, target, context in db.execute(
+            """SELECT source,anchor,target,context FROM point_references
+               WHERE note=? ORDER BY source,anchor,target,context""", (note,)):
+        citations[source, anchor].append((target, context))
     rows = db.execute("""SELECT p.id,p.name AS title,p.lit,b.anchor,a.start_line AS line,
                          a.state AS state,n.revision
                          FROM point_bindings b JOIN points p ON p.id=b.point
                          JOIN active_notes n ON n.id=b.note
                          LEFT JOIN anchors a ON a.anchor=b.anchor AND a.note=b.note
                          WHERE b.note=? AND p.merged_into IS NULL ORDER BY p.id,b.anchor""", (note,))
-    return [dict(row, point=True) for row in rows]
+    result = []
+    for row in rows:
+        item = dict(row, point=True)
+        links = citations.get((row["id"], row["anchor"]))
+        if links:
+            item.update(evidenceCount=len(links), evidenceDigest=anchors.checksum(links))
+        result.append(item)
+    return result
 
 
 def backlinks(store, db, note):

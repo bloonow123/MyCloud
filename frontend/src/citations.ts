@@ -1,0 +1,33 @@
+import type { Layout } from './mapLayout'
+import type { Link } from './points'
+
+export type Layer = 'region'|'group'|'point'|'excerpt'
+export type Citation = {source:string; link:Link}
+export type Connection = {
+  from:string; to:string; fromName:string; toName:string; items:Citation[]
+}
+
+// Group on stable identities, not titles. Keep the source of each occurrence
+// so zooming out and back never turns an aggregate into a synthetic citation.
+export function connections(layout:Layout, layer:Layer) {
+  const areas = layer==='region' ? layout.regions : layer==='group' ? layout.groups : []
+  const labels = new Map(areas.map(a=>[a.id,a.name]))
+  const pairs = new Map<string,Connection>()
+  for (const dot of layout.dots.values()) {
+    const source = dot.point.id
+    for (const link of dot.point.references) {
+      const target = layout.dots.get(link.target)
+      if (!target || source===link.target) continue
+      const from = layer==='region' || layer==='group' ? dot[layer] : source
+      const to = layer==='region' || layer==='group' ? target[layer] : link.target
+      const key = from+':'+to
+      let edge = pairs.get(key)
+      if (!edge) {
+        edge = {from,to,fromName:labels.get(from) ?? dot.point.name,toName:labels.get(to) ?? target.point.name,items:[]}
+        pairs.set(key,edge)
+      }
+      edge.items.push({source,link})
+    }
+  }
+  return [...pairs.values()]
+}

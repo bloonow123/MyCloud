@@ -174,8 +174,165 @@ class PointTests(unittest.TestCase):
             points.submit(self.store, self.merge(source, target))
         self.assertEqual(points.snapshot(self.store), before)
 
+    def test_home_survives_removal_without_counting_as_evidence(self):
+        preview = self.store.deletion_preview("b")
+        source = self.add("问题", home="b")
+        with self.assertRaises(Problem):
+            self.add("问题", id=source, home="b", lit=True)
+        delete = dict(library=self.store.library, requestId=str(uuid4()), base=1,
+                      action="delete", id="b", parent=None, token=preview["token"], revision=1)
+        with self.assertRaises(Problem):
+            self.store.change_tree(delete)
+        updated = self.store.deletion_preview("b")
+        self.assertEqual(updated["backlinks"], [dict(id=source, title="问题", point=True, home=True, anchor=None)])
+        self.store.change_tree(delete | dict(token=updated["token"]))
+        with self.assertRaises(Problem):
+            self.add("另一个问题", home="b")
+        self.add("旧问题", id=source)
+        self.assertEqual(self.read(source)["home"], "b")
+        self.store.change_tree(dict(library=self.store.library, requestId=str(uuid4()), base=2,
+                                    action="restore", id="b", parent=None, title="原分类"))
+        self.assertEqual(self.read(source)["home"], "b")
+        self.add("旧问题", id=source, home=None)
+        self.assertIsNone(self.read(source)["home"])
+
+    def test_reference_source_is_verified_and_cannot_be_unbound_silently(self):
+        target = self.add("目标点")
+        whole = dict(note="a", anchor=None)
+        part = dict(note="a", anchor=SECTION["anchor"])
+        refs = [dict(link(target, "相同理由"), evidence=item) for item in (part, whole)]
+        with self.assertRaises(Problem):
+            self.add("错误绑定", bindings=[SECTION], references=refs)
+        with self.store._session() as db:
+            self.assertIsNone(anchors.resolve(db, "a", SECTION["anchor"]))
+        request = self.put("来源点", bindings=[WHOLE, SECTION], references=refs + [refs[0]])
+        receipt = points.submit(self.store, request)
+        self.assertEqual(points.submit(self.store, request), receipt)
+        self.assertEqual(self.read(request["id"])["references"], refs)
+        with self.assertRaises(Problem):
+            points.submit(self.store, request | dict(home="a"))
+        with self.assertRaises(Problem):
+            self.add("来源点", id=request["id"], home=None, bindings=[WHOLE], references=refs)
+        self.assertEqual(self.read(request["id"])["references"], refs)
+
+    def test_legacy_put_cannot_strip_citation_locations_even_at_the_latest_version(self):
+        target = self.add("目标")
+        explanation = link(target, "同一说明")
+        original = self.put("原名称", bindings=[WHOLE], references=[explanation])
+        receipt = points.submit(self.store, original)
+        key = original["id"]
+        locations = [dict(explanation, evidence=dict(note="a", anchor=anchor))
+                     for anchor in (None, SECTION["anchor"])]
+        self.add("新名称", id=key, home=None, bindings=[WHOLE, SECTION], references=locations)
+        before = points.snapshot(self.store)
+        # The old saved request is still idempotent. A *new* request from an
+        # old tab, even with a fresh base, would collapse both citations.
+        self.assertEqual(points.submit(self.store, original), receipt)
+        with self.assertRaisesRegex(Problem, "引用出处") as conflict:
+            self.add("只想改名", id=key, bindings=[WHOLE, SECTION], references=[explanation, explanation])
+        self.assertEqual(conflict.exception.status, 409)
+        self.assertEqual(points.snapshot(self.store), before)
+        self.add("主动清除", id=key, home=None, bindings=[WHOLE, SECTION], references=[explanation])
+        self.assertEqual(self.read(key)["references"], [explanation])
+
+    def test_changed_citation_with_same_count_invalidates_save_and_delete_review(self):
+        target = self.add("目标")
+        another = self.add("另一目标")
+        evidence = dict(note="a", anchor=None)
+        ref = dict(target=target, context="仅在知识点显示的说明", evidence=evidence)
+        point = self.add("来源", bindings=[WHOLE], references=[ref])
+        before = self.store.deletion_preview("a")
+        clear = dict(library=self.store.library, requestId=str(uuid4()), base=1, text="")
+        with self.assertRaises(anchors.Impact) as blocked:
+            self.store.save("a", clear)
+        impact, = blocked.exception.items
+        self.assertEqual(impact["evidenceCount"], 1)
+        self.assertNotIn(ref["context"], str(impact))
+        self.add("来源", id=point, home=None, bindings=[WHOLE], references=[dict(ref, target=another)])
+        with self.assertRaises(anchors.Impact) as changed:
+            self.store.save("a", clear | dict(confirmation=blocked.exception.token))
+        self.assertNotEqual(changed.exception.items[0]["evidenceDigest"], impact["evidenceDigest"])
+        self.add("来源", id=point, home=None, bindings=[WHOLE], references=[dict(ref, context="新说明")])
+        with self.assertRaises(Problem):
+            self.store.change_tree(dict(library=self.store.library, requestId=str(uuid4()), action="delete",
+                                        base=1, id="a", parent=None, revision=1, token=before["token"]))
+        self.assertEqual(self.store.read("a")["text"], NOTE)
+
+    def test_merge_preserves_multiple_outgoing_internal_and_incoming_locations(self):
+        page = dict(note="a", anchor=None)
+        section = dict(note="a", anchor=SECTION["anchor"])
+        third = self.add("第三点")
+        target = self.add("保留", home="a", bindings=[WHOLE],
+                          references=[dict(link(third, "原理"), evidence=page)])
+        source = self.add("并入", home="b", bindings=[SECTION],
+                          references=[dict(link(third, "原理"), evidence=section),
+                                      dict(link(target, "并入后内部"), evidence=section)])
+        self.add("第三点", id=third, bindings=[WHOLE, SECTION],
+                 references=[dict(link(target, "回引"), evidence=page),
+                             dict(link(source, "回引"), evidence=section)])
+        points.submit(self.store, self.merge(source, target))
+        merged = self.read(target)
+        self.assertEqual(merged["home"], "a")
+        self.assertEqual(merged["references"], [
+            dict(link(third, "原理"), evidence=page),
+            dict(link(third, "原理"), evidence=section),
+            dict(link(target, "并入后内部"), evidence=section),
+        ])
+        self.assertCountEqual(self.read(third)["references"],
+                              [dict(link(target, "回引"), evidence=item) for item in (page, section)])
+        self.add("保留", id=target, home="a", bindings=[WHOLE, SECTION], references=merged["references"])
+        points.submit(self.store, self.merge(target, third))
+        self.assertEqual(self.read(third)["home"], "a")
+        with self.store._session() as db:
+            database.inspect(db)
+
+    def test_excerpt_rejects_unrelated_whole_page_and_missing_or_changed_text(self):
+        point = self.add("依据", bindings=[SECTION])
+        self.assertEqual(points.excerpt(self.store, point, "a", SECTION["anchor"], 1)["text"], NOTE)
+        with self.assertRaises(Problem):
+            points.excerpt(self.store, point, "a", None, 1)
+        with self.assertRaises(Problem):
+            points.excerpt(self.store, point, "b", SECTION["anchor"], 1)
+        (self.root / "notes/a.md").write_text("第三种内容", encoding="utf-8")
+        with self.assertRaises(Problem):
+            points.excerpt(self.store, point, "a", SECTION["anchor"], 1)
+        (self.root / "notes/a.md").write_bytes(NOTE.encode())
+        plan = self.store.deletion_preview("a")
+        self.store.change_tree(dict(library=self.store.library, requestId=str(uuid4()), action="delete",
+                                    base=1, id="a", parent=None, revision=1, token=plan["token"]))
+        with self.assertRaises(Problem):
+            points.excerpt(self.store, point, "a", SECTION["anchor"], 1)
+
 
 class MigrationTests(unittest.TestCase):
+    def test_v7_upgrade_does_not_invent_locations_or_forget_a_confirmed_request(self):
+        root = Path(self.enterContext(TemporaryDirectory())) / "legacy"
+        point, other = str(uuid4()), str(uuid4())
+        with patch.object(database, "VERSION", 7):
+            storage.initialize(root, "reader", "hashed", {"a": ("讲解", NOTE)})
+            with storage.workspace(root) as store, store._session(write=True) as db, db:
+                request = dict(action="put", id=point, library=store.library, requestId=str(uuid4()),
+                               name="早期概念", lit=False, aliases=[], question="", base=1,
+                               references=[link(other, "线索")], bindings=[WHOLE])
+                fingerprint = anchors.checksum(["points", request])
+                db.executemany("INSERT INTO points VALUES (?,?,'',0,NULL)", [(point, "早期概念"), (other, "相关")])
+                db.execute("INSERT INTO point_bindings VALUES (?,'a',NULL)", (point,))
+                db.execute("INSERT INTO point_references VALUES (?,?,'线索')", (point, other))
+                db.execute("UPDATE library SET point_version=2")
+                db.execute("""INSERT INTO operations(request,fingerprint,action,point,point_version)
+                              VALUES (?,?,'put',?,2)""", (request["requestId"], fingerprint, point))
+        with storage.workspace(root) as store:
+            self.assertEqual(points.submit(store, request), store.operation(request["requestId"]))
+            snapshot = points.snapshot(store)
+            self.assertEqual(snapshot["version"], 2)
+            self.assertEqual(snapshot["points"][0]["references"], request["references"])
+            self.assertIsNone(snapshot["points"][0]["home"])
+            self.assertEqual(points.excerpt(store, point, "a", None, 1)["text"], NOTE)
+        backup, = root.with_suffix(".backups").glob("before-v7-*.sqlite3")
+        with database.connect(backup) as db:
+            self.assertEqual(database.inspect(db)[0], 7)
+            self.assertEqual(tuple(db.execute("SELECT * FROM point_references").fetchone()), (point, other, "线索"))
+
     def test_v6_extraction_finishes_before_snapshot_and_v7_upgrade(self):
         root = Path(self.enterContext(TemporaryDirectory())) / "legacy"
         with patch.object(database, "VERSION", 6), patch.object(references, "point_links", return_value=[]):

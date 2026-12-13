@@ -286,7 +286,7 @@ function choosePoint(id?:string) {
   if (cloud.value) window.history.replaceState(null,'',pointHash())
 }
 
-async function showNotes(binding?:Binding, destination?:string, replace=false) {
+async function showNotes(binding?:Binding, destination?:string, replace=false, hit?:Destination) {
   cloud.value = false
   rememberView()
   await nextTick()
@@ -294,7 +294,7 @@ async function showNotes(binding?:Binding, destination?:string, replace=false) {
   if (binding) await openLine(binding.note,binding.revision,binding.start)
   else {
     const id = destination || current.value?.id || notes.value[0]?.id
-    if (id) await select(id,replace)
+    if (id) await select(id,replace,hit)
     else window.history.replaceState(null,'','/')
   }
   editor()?.view.requestMeasure()
@@ -723,7 +723,7 @@ onUnmounted(()=>{
       <button class="hotkeys" :title="account?.username" @click="signOut"><LogOut/>退出登录</button>
     </aside>
     <Knowledge v-if="openedMap" v-show="cloud" ref="knowledge" :visible="cloud" :model="graph" :tree="tree"
-      :selected="selectedPoint" @select="choosePoint" @back="showNotes()" @logout="signOut" @read="item=>showNotes(item)" @repaired="published"/>
+      :selected="selectedPoint" @select="choosePoint" @back="showNotes()" @logout="signOut" @document="hit=>showNotes(undefined,hit.id,false,hit)" @read="item=>showNotes(item)" @repaired="published"/>
     <main v-show="!cloud">
       <header>
         <button v-if="!focusMode" class="icon" title="切换侧栏" aria-label="切换侧栏" @click="hidden=!hidden"><PanelLeft/></button>
@@ -832,7 +832,7 @@ onUnmounted(()=>{
         <span class="status" :class="current.status" aria-live="polite">
           <CircleCheck v-if="current.status==='clean'"/><i v-else></i>{{ label }}
         </span>
-        <button v-if="selectedPoint" @click="showCloud()"><Network/>返回云图</button>
+        <button v-if="openedMap" @click="showCloud()"><Network/>返回云图</button>
         <button class="links-trigger" @click="showBacklinks"><Link2/>反向链接</button>
         <span class="stat">{{ current.text.length.toLocaleString() }} 字符</span>
         <span>行 {{ line }}，列 {{ column }}</span>
@@ -864,7 +864,7 @@ onUnmounted(()=>{
           <div class="link-list">
             <button v-for="(item,i) in backlinks" :key="i" @click="openLine(item.id,item.revision,item.line)">
               <span>{{ item.title }}</span>
-              <small v-if="item.point">知识点 · {{ item.anchor ? '第 '+(item.line+1)+' 行' : '整页' }}</small>
+              <small v-if="item.point">知识点 · {{ item.anchor ? '第 '+(item.line+1)+' 行' : '整页' }}<template v-if="item.evidenceCount"> · {{ item.evidenceCount }} 处引用</template></small>
               <small v-else>{{ item.embed?'嵌入':'链接' }} · 第 {{ item.line+1 }} 行</small>
             </button>
           </div>
