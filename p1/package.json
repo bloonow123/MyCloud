@@ -6,7 +6,7 @@
   "scripts": {
     "build": "vue-tsc --noEmit && vite build",
     "start": "python -B server.py",
-    "test": "python -B -m unittest test_storage && node --test tests/*.test.mjs"
+    "test": "python -B -m unittest discover && node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@codemirror/commands": "6.11.2",

@@ -1,14 +1,31 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowReactive, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, shallowReactive, shallowRef, watch } from 'vue'
 import type { EditorView } from '@codemirror/view'
 import {
   AlignLeft, Bold, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CodeXml,
-  Download, FilePenLine, FileText, FolderOpen, Heading1, Heading2, ImagePlus,
-  Italic, Keyboard, Link2, List, Maximize2, Minimize2, Notebook, PanelLeft,
+  Download, FilePenLine, FileText, FlaskConical, FolderOpen, Heading1, Heading2, ImagePlus,
+  Italic, Keyboard, Link2, List, Maximize2, Minimize2, Network, Notebook, PanelLeft,
   Redo2, Save, ScrollText, Search, Sigma, SquareCode, Table2, TextQuote, Undo2, X,
 } from '@lucide/vue'
 import { createEditor, outline, type Heading, type Tool } from './editor'
 import { openSession, type Session } from './session'
+
+const ReferenceLab = defineAsyncComponent(() => import('./ReferenceLab.vue'))
+const MapLab = defineAsyncComponent(() => import('./MapLab.vue'))
+const labNames = {references:'引用实验', map:'云图实验'}
+type Lab = keyof typeof labNames
+const inLab = ref<Lab|null>(location.hash==='#references'?'references':location.hash==='#map'?'map':null)
+const loaded = shallowReactive(new Set<Lab>(inLab.value ? [inLab.value] : []))
+function toggleLab(next:Lab|null) {
+  if (next) {
+    void current.value?.flush()
+    loaded.add(next)
+  }
+  inLab.value = next
+  window.history.replaceState(null, '', '#' + (next || current.value?.id || 'precision'))
+  document.title = (next ? labNames[next] : title.value) + ' · MyCloud'
+  if (!next) editor()?.view.requestMeasure()
+}
 
 type Note = { id: string, title: string }
 type Editor = ReturnType<typeof createEditor>
@@ -114,7 +131,7 @@ function show(s: Session, reset = false) {
   window.clearTimeout(outlineTimer)
   headings.value=outline(s.text)
   update(view,false)
-  document.title = title.value + ' · MyCloud'
+  if (!inLab.value) document.title = title.value + ' · MyCloud'
   view.requestMeasure()
   requestAnimationFrame(()=>markPosition(view))
 }
@@ -130,7 +147,7 @@ async function select(id:string) {
     const s = sessions.get(id) || await openSession(id)
     sessions.set(id,s)
     show(s)
-    window.history.replaceState(null, '', '#' + id)
+    if (!inLab.value) window.history.replaceState(null, '', '#' + id)
   } catch(e) {
     const msg = e instanceof Error ? e.message : '无法打开笔记'
     if (current.value) warn(msg)
@@ -204,7 +221,7 @@ function download(){
   window.setTimeout(()=>URL.revokeObjectURL(url),1000)
 }
 function onKey(e:KeyboardEvent){
-  if (e.isComposing) return
+  if (inLab.value || e.isComposing) return
   const mod=e.ctrlKey || e.metaKey
   if (mod && e.key.toLowerCase()==='s') {
     e.preventDefault()
@@ -231,6 +248,7 @@ watch(hasUnsaved, dirty => {
   else window.removeEventListener('beforeunload',beforeUnload)
 })
 onMounted(()=>{
+  if (inLab.value) document.title = labNames[inLab.value] + ' · MyCloud'
   window.addEventListener('keydown',onKey,true)
   document.addEventListener('visibilitychange',flushAll)
   window.addEventListener('pagehide',flushAll)
@@ -248,7 +266,9 @@ onUnmounted(()=>{
 </script>
 
 <template>
-  <div class="workspace" :class="{focusMode}">
+  <ReferenceLab v-if="loaded.has('references')" v-show="inLab==='references'" @close="toggleLab(null)"/>
+  <MapLab v-if="loaded.has('map')" v-show="inLab==='map'" @close="toggleLab(null)"/>
+  <div v-show="!inLab" class="workspace" :class="{focusMode}">
     <button v-if="!hidden && !focusMode" class="scrim" aria-label="关闭导航" @click="hidden=true"></button>
     <aside v-show="!hidden && !focusMode">
       <div class="brand"><img src="/static/cloud.svg" alt="">MyCloud</div>
@@ -271,6 +291,8 @@ onUnmounted(()=>{
           :title="h.text" :style="{paddingLeft:(12 + 13*(h.level-1))+'px'}"
           @click="jump(h.line)">{{ h.text }}</button>
       </div>
+      <button class="hotkeys" @click="toggleLab('references')"><FlaskConical/>引用实验</button>
+      <button class="hotkeys" @click="toggleLab('map')"><Network/>云图实验</button>
       <button class="hotkeys" @click="display('shortcuts')"><Keyboard/>快捷键</button>
     </aside>
     <main>

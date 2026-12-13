@@ -51,6 +51,8 @@ nav button span { overflow:hidden; text-overflow:ellipsis }
 .outline button.here { color:var(--accent); font-weight:550; border-left:2px solid var(--accent) }
 .outline span { font-size:12px; color:var(--muted) }
 .hotkeys { margin-top:auto; margin-bottom:12px; font-size:13px; color:var(--muted); flex-shrink:0 }
+.hotkeys:has(+.hotkeys) { margin-bottom:2px }
+.hotkeys + .hotkeys { margin-top:0 }
 main { display:flex; flex:1; flex-direction:column; min-width:0; height:100% }
 header, .actions, .tools, .crumb, .modes, footer, .notice, .row, .status {
   display:flex; align-items:center; flex-shrink:0;

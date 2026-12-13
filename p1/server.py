@@ -1,13 +1,18 @@
 """Serve the P1 editor and a single local sample workspace. Never bind publicly."""
 import argparse
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 from pathlib import Path
 import re
 import sqlite3
+from tempfile import TemporaryDirectory
+from urllib.parse import parse_qs
 
 import fixtures
+import references
+import topics
 from storage import IMAGE, NOTE, REQUEST, Problem, checked, workspace
 
 
@@ -21,7 +26,19 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, store, port):
         self.store = store
+        self.resources = ExitStack()
         super().__init__(("127.0.0.1", port), Handler)
+        try:
+            folder = self.resources.enter_context(TemporaryDirectory(prefix="mycloud-references-"))
+            reference_store = self.resources.enter_context(workspace(Path(folder), references.fixtures))
+            self.lab = references.ReferenceLab(reference_store)
+        except BaseException:
+            self.server_close()
+            raise
+
+    def server_close(self):
+        super().server_close()
+        self.resources.close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -52,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
                 or origin is not None and origin != f"http://{host}"
                 or self.headers.get("Sec-Fetch-Site", "none") not in ("none", "same-origin")):
             raise Problem(403, "仅允许本机同源访问")
-        path = self.path.partition("?")[0]
+        path, _, query = self.path.partition("?")
         route, _, key = path.rpartition("/")
         store = self.server.store
         if self.command == "POST":
@@ -60,15 +77,27 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem(403, "保存需由当前试写页面发起")
             if self.headers.get_content_type() != "application/json":
                 raise Problem(415, "仅接受 JSON")
-            if route != "/api/notes" or not NOTE.fullmatch(key):
+            trial = path == "/api/references"
+            if not trial and (route != "/api/notes" or not NOTE.fullmatch(key)):
                 raise Problem(404, "保存目标无效")
             length = int(self.headers.get("Content-Length", "-1"))
+            if trial and length > 128 * 1024:
+                raise Problem(413, "引用实验请求不能超过 128 KiB")
             if not 0 < length <= MAX_REQUEST:
                 raise Problem(413, "请求为空或超过 40 MiB")
             payload = self.rfile.read(length)
             if len(payload) != length:
                 raise Problem(400, "未收到完整请求")
-            return self.respond(200, store.save(key, json.loads(payload.decode("utf-8"))))
+            data = json.loads(payload.decode("utf-8"))
+            return self.respond(200, self.server.lab.save(data) if trial else store.save(key, data))
+        if path == "/api/references":
+            return self.respond(200, self.server.lab.list())
+        if path in ("/api/topics", "/api/topic-search"):
+            params = parse_qs(query, max_num_fields=3)
+            count = int(params.get("count", ["500"])[0])
+            result = (topics.dataset(count) if path == "/api/topics" else
+                      topics.search(count, params.get("q", [""])[0]))
+            return self.respond(200, result)
         if path == "/api/notes":
             return self.respond(200, store.notes())
         if route == "/api/notes" and NOTE.fullmatch(key):
@@ -91,6 +120,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             self.dispatch()
+        except references.Confirmation as exc:
+            self.respond(412, dict(error=str(exc), token=exc.token, affected=exc.affected))
         except Problem as exc:
             self.respond(exc.status, {"error": str(exc)})
         except (ValueError, RecursionError):

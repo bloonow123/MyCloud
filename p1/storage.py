@@ -186,6 +186,11 @@ class Store:
         with db:
             db.execute("UPDATE notes SET revision=?,digest=? WHERE id=?",
                        (row["revision"], plan["new"], row["note"]))
+            if "binding" in plan:
+                # In the reference experiment, the file and its sidecar must
+                # become readable at the same revision, including after restart.
+                db.execute("INSERT OR REPLACE INTO bindings VALUES (?,?,?)",
+                           (row["note"], row["revision"], json.dumps(plan["binding"])))
             db.execute("UPDATE operations SET pending=NULL WHERE request=?", (row["request"],))
 
     def notes(self):
@@ -195,13 +200,16 @@ class Store:
 
     def read(self, note):
         with self.session() as db:
-            row = db.execute("SELECT revision,digest FROM notes WHERE id=?", (note,)).fetchone()
-            if not row:
-                raise Problem(404, "样例不存在")
-            body = checked(self.root / (note + ".md")).read_bytes()
-            if sha256(body).hexdigest() != row["digest"]:
-                raise Problem(409, "原文件已被外部修改")
-            return dict(id=note, library=self.library, revision=row["revision"], text=body.decode())
+            return self.read_locked(db, note)
+
+    def read_locked(self, db, note):
+        row = db.execute("SELECT revision,digest FROM notes WHERE id=?", (note,)).fetchone()
+        if not row or not NOTE.fullmatch(note):
+            raise Problem(404, "样例不存在")
+        body = checked(self.root / (note + ".md")).read_bytes()
+        if sha256(body).hexdigest() != row["digest"]:
+            raise Problem(409, "原文件已被外部修改")
+        return dict(id=note, library=self.library, revision=row["revision"], text=body.decode())
 
     def image(self, name):
         if not IMAGE.fullmatch(name):
@@ -260,13 +268,18 @@ class Store:
                 image = checked(checked(self.root / "assets") / name)
                 if not image.is_file() or sha256(image.read_bytes()).hexdigest() != name.split(".")[0]:
                     raise Problem(422, "图片尚未保存或已损坏，请先保存来源笔记或重新插入图片")
-            plan = dict(old=row["digest"], new=digest, stage=stage(self.root, body),
-                        images={name: stage(checked(self.root / "assets"), data) for name, data in images.items()})
-            # This first commit is the point of no cancellation. Keep staged
-            # files on an uncertain SQLite error and consult a fresh session.
-            with db:
-                db.execute("INSERT INTO operations VALUES (?,?,?,?,?)",
-                           (request, fingerprint, note, base + 1, json.dumps(plan)))
-            accepted = db.execute(query, (request,)).fetchone()
-            self.finish(db, accepted)
-            return self.receipt(accepted)
+            return self.publish_locked(db, note, request, fingerprint, base, row["digest"], body, images)
+
+    def publish_locked(self, db, note, request, fingerprint, base, old, body, images, binding=None):
+        plan = dict(old=old, new=sha256(body).hexdigest(), stage=stage(self.root, body),
+                    images={name: stage(checked(self.root / "assets"), data) for name, data in images.items()})
+        if binding is not None:
+            plan["binding"] = binding
+        # This first commit is the point of no cancellation. Keep staged
+        # files on an uncertain SQLite error and consult a fresh session.
+        with db:
+            db.execute("INSERT INTO operations VALUES (?,?,?,?,?)",
+                       (request, fingerprint, note, base + 1, json.dumps(plan)))
+        accepted = db.execute("SELECT * FROM operations WHERE request=?", (request,)).fetchone()
+        self.finish(db, accepted)
+        return self.receipt(accepted)
