@@ -3,18 +3,28 @@ import { computed, defineAsyncComponent, nextTick, onMounted, ref, shallowReacti
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
-  ArrowLeft, Bold, Braces, Check, ChevronRight, CodeXml, FilePlus2, FileText, HardDrive,
+  ArrowLeft, BookOpen, Copy, Trash2, ListTree, Bold, Braces, Check, ChevronRight, CodeXml, FilePlus2, FileText, HardDrive,
   Heading1, Heading2, ImagePlus, Italic, Link2, List, Network, PanelLeft, Plus, Quote,
   Redo2, Save, Search, Sigma, Table2, Undo2, X,
 } from '@lucide/vue'
 import { createEditor, outline, pageLink, type Heading, type Tool } from '../editor'
 import PageTree from '../PageTree.vue'
 import PageDialog from '../PageDialog.vue'
-import type { Page } from '../tree'
+import type { Change, Page } from '../tree'
+import type { Backlink } from '../session'
+import { desktopCall, desktopLibrary } from './api'
+import { useDesktopPoints } from './points'
+import { useVisits } from '../visits'
+import { refreshEmbeds } from '../embeds'
+import { locate, type Destination } from '../searchNavigation'
+import SearchDialog from '../SearchDialog.vue'
+import ReferenceDialog from '../ReferenceDialog.vue'
+import OrganizeDialog from '../OrganizeDialog.vue'
 import { useDesktopTree } from './tree'
 import { openDocument, type DocumentState, type PageId } from './document'
 import LibraryPicker from './LibraryPicker.vue'
 
+const Knowledge=defineAsyncComponent(()=>import('../Knowledge.vue'))
 const Atlas=defineAsyncComponent(()=>import('./Atlas.vue'))
 type Library={id:string; name:string; pages:Page[]; treeVersion:number}
 const library=shallowRef<Library>()
@@ -24,11 +34,20 @@ const pageDialog=ref<InstanceType<typeof PageDialog>>()
 const managing=ref(false)
 const tabs=ref<HTMLElement>()
 const childList=ref<HTMLDetailsElement>()
-const linkDialog=ref<HTMLDialogElement>()
-const linkFilter=ref('')
-const linkTargets=computed(()=>notes.value.filter(n=>n.id!==active.value?.id &&
-  n.title.toLocaleLowerCase().includes(linkFilter.value.trim().toLocaleLowerCase())))
-let replaceTrigger=false
+const searchDialog=ref<InstanceType<typeof SearchDialog>>()
+const reference=ref<InstanceType<typeof ReferenceDialog>>()
+const organize=ref<InstanceType<typeof OrganizeDialog>>()
+const links=ref<HTMLDialogElement>()
+const impact=ref<HTMLDialogElement>()
+const confirmation=ref<HTMLDialogElement>()
+const promptText=ref('')
+const backlinks=shallowRef<Backlink[]>([])
+const points=shallowRef<ReturnType<typeof useDesktopPoints>>()
+const selectedPoint=ref<string>()
+const mountedKnowledge=ref(false)
+const knowledge=ref(false)
+const previousPage=shallowRef<{id:string; restore:()=>void}>()
+let navigation=0
 const picking=ref(true)
 const switching=ref(true)
 const selectionError=ref('')
@@ -51,6 +70,7 @@ const headings=shallowRef<Heading[]>([])
 const line=ref(1)
 const lines=ref(1)
 const opening=ref(false)
+const reading=ref(false)
 const failure=ref('')
 const message=ref('')
 const closing=ref<HTMLDialogElement>()
@@ -59,6 +79,10 @@ const recovering=ref(false)
 const ancestors=computed(()=>tree.path(active.value?.id ?? null).slice(0,-1))
 const children=computed(()=>notes.value.filter(n=>n.parent===active.value?.id))
 const treeBlocked=computed(()=>busy.value || !!pending.value || opening.value || recovering.value)
+const waitingForTree=computed(()=>{
+  const command=pending.value?.command
+  return (command?.action==='delete' || command?.action==='extract') && command.id===active.value?.id
+})
 let outlineTimer:number|undefined
 let toastTimer:number|undefined
 
@@ -89,8 +113,10 @@ watch([tabs,active,notes],([strip],_previous,onCleanup)=>{
   onCleanup(()=>observer.disconnect())
 },{flush:'post'})
 
-async function openNote(id:PageId) {
+async function openNote(id:PageId,explicit=true) {
   if (opening.value || !library.value || recovering.value) return
+  if (!byId.value.has(id)) return warn('页面不在当前知识库中。')
+  navigation++
   if (active.value?.id!==id) flushActiveDraft()
   opening.value=true
   failure.value=''
@@ -107,21 +133,20 @@ async function openNote(id:PageId) {
           if (lines.value<3000) outlineTimer=window.setTimeout(refreshOutline,350)
           else if (headings.value.length) headings.value=[]
         }
-      },warn,(target,anchor)=>{
-        if (!anchor && byId.value.has(target)) void openNote(target)
-        else warn('未找到对应页面或暂不支持此定位')
-      },null,()=>pickLink(true))
+      },warn,openReference,repair,()=>pickLink(true),confirmReference)
       editors.set(id,entry)
       pages.set(id,page)
     }
-    inAtlas.value=false
+    knowledge.value=inAtlas.value=false
     if (childList.value && active.value?.id!==id) childList.value.open=false
     for (const [key,entry] of editors) entry.view.dom.hidden=key!==id
     active.value=page
+    reading.value=explicit
     await nextTick()
     const entry=editors.get(id)!
     source.value=entry.view.dom.classList.contains('raw')
     entry.view.requestMeasure()
+    refreshVisible()
     const state=entry.view.state
     line.value=state.doc.lineAt(state.selection.main.head).number
     lines.value=state.doc.lines
@@ -160,23 +185,161 @@ async function recover(useDraft:boolean) {
   }
 }
 
+// The desktop shell replaces window.confirm with an asynchronous command.
+// Use the same modal boundary as the other editor actions, including Escape.
+function confirmReference(message:string):Promise<boolean> {
+  const modal=confirmation.value!
+  if (modal.open) return Promise.resolve(false)
+  promptText.value=message
+  modal.returnValue=''
+  modal.showModal()
+  return new Promise(resolve=>modal.addEventListener('close',()=>resolve(modal.returnValue==='yes'),{once:true}))
+}
+
 function pickLink(trigger=false) {
-  if (!active.value || active.value.recovery || picking.value || inAtlas.value) return
-  linkFilter.value=''
-  replaceTrigger=trigger
-  linkDialog.value?.showModal()
+  const original=editor.value
+  if (!original || active.value?.recovery || picking.value || inAtlas.value || knowledge.value) return
+  const {doc,selection}=original.view.state
+  void reference.value?.open({mode:'insert',accept(markdown,embed){
+    if (original!==editor.value || original.view.state.doc!==doc || !original.view.state.selection.eq(selection)) {
+      return warn('编辑位置已变，请重新插入。')
+    }
+    original.insertLink(markdown,embed,trigger)
+  }})
 }
 
-function insertLink(page:Page) {
-  linkDialog.value?.close()
-  editor.value?.insertLink(pageLink(page.id,page.title),false,replaceTrigger)
+function copyReference() {
+  const page=active.value
+  if (!page || !editor.value) return
+  if (unsafe.value.has(page.id)) return warn('请先保存来源页，再复制引用。')
+  const {doc,selection}=editor.value.view.state
+  const {from,to}=selection.main
+  void reference.value?.open({mode:'copy',id:page.id,revision:page.revision,
+    start:doc.lineAt(from).number-1,end:doc.lineAt(to>from?to-1:to).number})
 }
 
-function confirmLink(event:KeyboardEvent) {
-  if (event.isComposing || linkTargets.value.length!==1) return
-  // Closing the dialog returns focus before WebView2 applies Enter's default edit.
-  event.preventDefault()
-  insertLink(linkTargets.value[0])
+function repair(id:string,anchor:string) {
+  void reference.value?.open({mode:'repair',id,anchor})
+}
+
+function refreshVisible() {
+  if (editor.value && !knowledge.value && !inAtlas.value) refreshEmbeds(editor.value.view)
+}
+
+function showKnowledge(id?:string) {
+  if (opening.value || picking.value) return
+  navigation++
+  flushActiveDraft()
+  if (id) selectedPoint.value=id
+  mountedKnowledge.value=knowledge.value=true
+}
+
+async function backToDraft() {
+  const page=previousPage.value
+  previousPage.value=undefined
+  if (!page || !pages.has(page.id)) return
+  await openNote(page.id)
+  if (active.value?.id===page.id) page.restore()
+}
+
+async function navigate(hit:Destination, start?:number) {
+  if (opening.value || picking.value) return
+  if (!byId.value.has(hit.id)) return warn('目标不在当前页面树中，请核对回收站。')
+  const original=active.value
+  const view=editor.value?.view
+  if (original && view && !knowledge.value) {
+    const {doc,selection}=view.state
+    const scroll=view.scrollSnapshot()
+    previousPage.value={id:original.id,restore(){
+      if (editor.value?.view===view && view.state.doc===doc) view.dispatch({selection,effects:scroll})
+    }}
+  }
+  const fromMap=knowledge.value
+  await openNote(hit.id)
+  const page=active.value,entry=editor.value
+  if (!page || page.id!==hit.id || !entry || failure.value) {
+    if (fromMap) warn(failure.value || '无法读取原文。')
+    return
+  }
+  const stale=unsafe.value.has(page.id)
+  if (start!==undefined) {
+    if (stale || hit.revision!==page.revision || !Number.isInteger(start) || start<0 || start>=entry.view.state.doc.lines) {
+      return warn('原文版本或草稿已变化，已保留原位置，请先核对。')
+    }
+    entry.jump(start+1)
+  } else {
+    const detail=locate(entry.view,{revision:page.revision,status:stale?'dirty':'clean'},hit)
+    if (detail) warn(detail)
+  }
+}
+
+async function openReference(id:string,anchor?:string) {
+  if (!anchor) return navigate({id})
+  const ticket=++navigation
+  try {
+    const data=await desktopCall<{id:string;anchor:string;state:string;revision:number;start:number}>(
+      desktopLibrary.value,'preview',{id,anchor})
+    if (ticket!==navigation || document.querySelector('dialog[open]')) return
+    if (data.id!==id || data.anchor!==anchor) throw new Error()
+    if (data.state==='missing' || data.state==='unresolved') {
+      if (byId.value.has(id) && await confirmReference('此范围已失效，是否重新定位共用此锚点的引用？')) repair(id,anchor)
+      else warn('暂时无法核实原文位置。')
+      return
+    }
+    if (!Number.isSafeInteger(data.start)) throw new Error()
+    await navigate({id,revision:data.revision},data.start)
+  } catch { if (ticket===navigation) warn('无法核实引用来源，原页保持不变。') }
+}
+
+async function showBacklinks() {
+  const page=active.value
+  if (!page) return
+  const ticket=++navigation
+  try {
+    const data=await desktopCall<{items:Backlink[]}>(desktopLibrary.value,'backlinks',{id:page.id})
+    if (ticket!==navigation || document.querySelector('dialog[open]')) return
+    backlinks.value=data.items
+    links.value?.showModal()
+  } catch (e) {warn(String(e))}
+}
+
+function sourceLabel(item:Backlink) {
+  if (item.point) {
+    if (item.home) return '知识点 · 学科归属'
+    if (!item.anchor) return '知识点 · 整页依据'
+  }
+  return (item.point?'知识点':item.embed?'嵌入':'链接')+' · 第 '+(item.line+1)+' 行'
+}
+
+function followBacklink(item:Backlink) {
+  links.value?.close()
+  if (item.point) showKnowledge(item.id)
+  else void navigate({id:item.id,revision:item.revision},item.line)
+}
+
+async function saveCurrent(confirmed=false) {
+  const page=active.value
+  if (!page) return
+  const token=page.impact?.token
+  if (confirmed) {
+    impact.value?.close()
+    if (!token) return
+  }
+  await page.save(confirmed?token:undefined)
+  if (page===active.value && page.impact && !document.querySelector('dialog[open]')) impact.value?.showModal()
+}
+
+async function organized(change:Change,id:string) {
+  if (change.action==='delete' || change.action==='extract') {
+    const old=pages.get(change.id)
+    if (old) {
+      if (unsafe.value.has(old.id)) return warn('变更已完成，原标签仍有修改，请保留草稿后核对。')
+      await removeTab(old)
+      if (change.action==='extract') await openNote(old.id)
+    }
+  }
+  if (change.action!=='delete' && byId.value.has(id)) await openNote(id)
+  refreshVisible()
 }
 
 async function created(id:string,link:boolean) {
@@ -191,7 +354,9 @@ async function created(id:string,link:boolean) {
 
 async function reconcileTree() {
   const result=await tree.submit()
-  if (result?.command.action==='create') await openNote(result.id)
+  if (!result) return
+  if (result.command.action==='create') await openNote(result.id)
+  else await organized(result.command,result.id)
 }
 
 function insertImage() {
@@ -201,11 +366,18 @@ function insertImage() {
 }
 
 function keydown(event:KeyboardEvent) {
-  if (picking.value || leaving.value || !(event.ctrlKey || event.metaKey) || event.isComposing || document.querySelector('dialog[open]')) return
+  if (picking.value || leaving.value || knowledge.value || event.isComposing || document.querySelector('dialog[open]')) return
+  if (event.altKey && event.key==='ArrowLeft' && previousPage.value) {
+    event.preventDefault()
+    void backToDraft()
+    return
+  }
+  if (!(event.ctrlKey || event.metaKey)) return
   const key=event.key.toLowerCase()
-  if (!['s','/','w','n','tab'].includes(key)) return
+  if (!['s','/','w','n','tab','p','k'].includes(key)) return
   event.preventDefault()
   if (inAtlas.value || opening.value || recovering.value) return
+  if (key==='p' || key==='k') return searchDialog.value?.open()
   if (key==='n') {
     if (!treeBlocked.value) pageDialog.value?.open({kind:'create',parent:null})
     return
@@ -217,9 +389,9 @@ function keydown(event:KeyboardEvent) {
     void openNote(ids[(ids.indexOf(active.value.id)+(event.shiftKey?-1:1)+ids.length)%ids.length])
     return
   }
-  if (active.value.recovery) return
+  if (active.value.recovery || waitingForTree.value) return
   if (key==='/') toggleSource()
-  else void active.value?.save()
+  else void saveCurrent()
 }
 
 const dirty=computed(()=>[...pages.values()].filter(page=>page.dirty))
@@ -227,6 +399,11 @@ const dirtyIds=computed(()=>new Set(dirty.value.map(p=>p.id)))
 const saving=computed(()=>[...pages.values()].some(page=>page.writing))
 const leaving=ref(false)
 const unresolved=computed(()=>dirty.value.some(page=>page.pending))
+
+const unsafe=computed(()=>new Set([...pages.values()].filter(p=>p.dirty || p.pending || p.recovery || p.writing).map(p=>p.id)))
+useVisits(()=>reading.value && !picking.value && !switching.value && !managing.value && !knowledge.value && !inAtlas.value &&
+  !closingPage.value && !active.value?.recovery ? active.value?.id : undefined)
+watch(()=>[...pages.values()].map(p=>p.revision),refreshVisible,{flush:'post'})
 
 async function showLibrary(selected:Library) {
   clearTimeout(outlineTimer)
@@ -239,11 +416,17 @@ async function showLibrary(selected:Library) {
   sidebar.value=true
   source.value=false
   headings.value=[]
+  navigation++
+  knowledge.value=mountedKnowledge.value=false
+  selectedPoint.value=undefined
+  previousPage.value=undefined
+  desktopLibrary.value=selected.id
+  points.value=useDesktopPoints(selected.id)
   library.value=selected
   await tree.attach({library:selected.id,treeVersion:selected.treeVersion,notes:selected.pages})
   picking.value=false
   await nextTick()
-  await openNote(notes.value[0].id)
+  if (notes.value.length) await openNote(notes.value[0].id,false)
 }
 
 async function choose(action:'open'|'create'|'samples') {
@@ -272,6 +455,7 @@ async function choose(action:'open'|'create'|'samples') {
 async function removeTab(page:DocumentState) {
   const ids=[...pages.keys()]
   const index=ids.indexOf(page.id)
+  if (previousPage.value?.id===page.id) previousPage.value=undefined
   editors.get(page.id)?.destroy()
   editors.delete(page.id)
   pages.delete(page.id)
@@ -299,7 +483,15 @@ async function finishClose(action:'save'|'keep'|'discard') {
       if (action==='keep') await page.flush()
       else if (action==='discard') await page.discard()
       else if (page.pending || page.recovery) return
-      else await page.save()
+      else {
+        await page.save()
+        if (page.impact) {
+          closing.value?.close()
+          await openNote(page.id)
+          impact.value?.showModal()
+          return
+        }
+      }
       if (page.dirty && (action!=='keep' || !page.draftSaved)) return
     }
     if (target) {
@@ -320,14 +512,13 @@ onMounted(async()=>{
   window.addEventListener('pagehide',flushActiveDraft)
   try {
     await getCurrentWindow().onCloseRequested(event=>{
-      if (switching.value || busy.value || managing.value || recovering.value || closing.value?.open) {
+      if (switching.value || busy.value || points.value?.busy.value || managing.value || recovering.value || document.querySelector('dialog[open]')) {
         event.preventDefault()
         return
       }
       if (!dirty.value.length && !saving.value) return
       event.preventDefault()
       closingPage.value=undefined
-      linkDialog.value?.close()
       if (!closing.value?.open) closing.value?.showModal()
     })
     const current=await invoke<Library|null>('current_library')
@@ -344,11 +535,19 @@ onMounted(async()=>{
   <div class="workspace desktop">
     <LibraryPicker v-if="picking" :current="library?.name" :busy="switching" :error="selectionError"
       @choose="choose" @back="picking=false; selectionError=''; editor?.view.focus()"/>
-    <aside v-if="library" v-show="sidebar && !picking" :key="library.id">
+    <Knowledge v-if="library && mountedKnowledge && points" :key="'map-'+library.id" v-show="knowledge"
+      :visible="knowledge" :model="points" :tree="tree" :selected="selectedPoint"
+      @select="selectedPoint=$event" @active="managing=$event" @repaired="refreshVisible"
+      @read="item=>navigate({id:item.note,revision:item.revision},item.start)" @document="navigate"
+      @back="knowledge=false; active && openNote(active.id)"/>
+    <aside v-if="library" v-show="sidebar && !picking && !knowledge" :key="library.id">
       <div class="brand"><img src="/static/cloud.svg" alt="">MyCloud</div>
-      <button v-if="byId.has('welcome')" class="entry" :aria-pressed="inAtlas" :disabled="opening"
-        @click="flushActiveDraft(); mountedAtlas=true; inAtlas=true"><Network/>知识云图</button>
-      <PageTree :notes="notes" :active="active?.id" :dirty="dirtyIds" :busy="treeBlocked" :allow-organize="false"
+      <button class="entry" title="搜索和最近访问 (Ctrl+P)" aria-label="搜索与最近访问" :disabled="opening" @click="searchDialog?.open()">
+        <Search/>搜索与最近访问<kbd>Ctrl P</kbd>
+      </button>
+      <button class="entry" :disabled="opening" @click="showKnowledge()"><Network/>知识云图</button>
+      <PageTree :notes="notes" :active="active?.id" :dirty="dirtyIds" :busy="treeBlocked"
+        @organize="(mode,id)=>organize?.open({mode,id})"
         @select="openNote" @refresh="tree.refresh" @reorder="tree.reorder"
         @create="parent=>pageDialog?.open({kind:'create',parent})"
         @rename="id=>pageDialog?.open({kind:'rename',id})"
@@ -360,14 +559,20 @@ onMounted(async()=>{
             :title="h.text" @click="editor?.jump(h.line)">{{ h.text }}</button>
         </div>
       </template>
+      <div class="shelf">
+        <button class="entry" :disabled="treeBlocked" @click="organize?.open({mode:'trash'})"><Trash2/>回收站</button>
+        <button v-if="byId.has('welcome')" class="entry" :aria-pressed="inAtlas" :disabled="opening"
+          @click="flushActiveDraft(); mountedAtlas=true; inAtlas=true"><BookOpen/>示例云图</button>
+      </div>
       <button class="device" :disabled="opening || saving || busy || recovering" :title="library.name" @click="picking=true">
         <HardDrive/><span>{{ library.name }}</span>切换知识库
       </button>
     </aside>
-    <main v-show="!picking">
+    <main v-show="!picking && !knowledge">
       <header>
         <button class="icon" title="切换侧栏" aria-label="切换侧栏" @click="sidebar=!sidebar"><PanelLeft/></button>
-        <div v-if="inAtlas" class="crumb"><span>{{ library?.name }}</span><ChevronRight/>知识云图</div>
+        <button v-if="previousPage && !inAtlas" class="icon" title="返回原稿 (Alt+←)" aria-label="返回原稿" @click="backToDraft"><ArrowLeft/></button>
+        <div v-if="inAtlas" class="crumb"><span>{{ library?.name }}</span><ChevronRight/>示例云图</div>
         <template v-else>
           <div ref="tabs" class="tabs" role="tablist" aria-label="已打开的页面">
             <div v-for="[id,page] in pages" :key="id" class="tab" :class="{chosen:id===active?.id}">
@@ -383,13 +588,13 @@ onMounted(async()=>{
           <button class="icon new-page" title="新建根页面 (Ctrl+N)" aria-label="新建页面" :disabled="treeBlocked"
             @click="pageDialog?.open({kind:'create',parent:null})"><Plus/></button>
         </template>
-        <div class="actions" v-if="active && !inAtlas">
+        <div class="actions" v-if="active && !inAtlas" :inert="waitingForTree">
           <div class="modes" :inert="!!active.recovery">
             <button :aria-pressed="!source" @click="source && toggleSource()">即时编辑</button>
             <button :aria-pressed="source" @click="!source && toggleSource()"><CodeXml/>源码</button>
           </div>
           <button class="save" title="保存到本机 (Ctrl+S)" :disabled="active.writing || !active.dirty || !!active.recovery"
-            @click="active.save"><Save/>{{ active.writing?'处理中':active.pending?(active.retry?'重试原保存':'核对保存'):'保存' }}</button>
+            @click="saveCurrent()"><Save/>{{ active.writing?'处理中':active.pending?(active.retry?'重试原保存':'核对保存'):'保存' }}</button>
         </div>
         <button v-else-if="inAtlas" class="actions" @click="active ? openNote(active.id) : inAtlas=false"><ArrowLeft/>返回笔记</button>
       </header>
@@ -398,15 +603,18 @@ onMounted(async()=>{
         <button v-if="pending" :disabled="busy" @click="reconcileTree">{{ retry?'重试原操作':'核对变更' }}</button>
       </div>
       <Atlas v-if="mountedAtlas" v-show="inAtlas" @open="openNote"/>
-      <div v-show="!inAtlas" class="writing">
+      <div v-show="!inAtlas" class="writing" :inert="waitingForTree"
+        @keydown="reading=true" @pointerdown="reading=true" @wheel.passive="reading=true">
         <div v-if="active" class="tools" :inert="!!active.recovery">
           <button v-for="[tool,label,icon] in tools" :key="tool" class="icon" :title="label" :aria-label="label"
             @click="editor?.run(tool)"><component :is="icon"/></button>
           <button class="icon" aria-label="插入图片" title="插入图片" @click="imageInput?.click()"><ImagePlus/></button>
           <input ref="imageInput" type="file" hidden accept="image/png,image/jpeg,image/gif,image/webp" @change="insertImage">
-          <button class="icon" aria-label="插入页面链接" title="插入页面链接" @click="pickLink()"><Link2/></button>
+          <button class="icon" aria-label="插入引用" title="插入引用（输入 [[）" @click="pickLink()"><Link2/></button>
           <button class="icon" aria-label="新建子页面并插入链接" title="新建子页面并插入链接" :disabled="treeBlocked"
             @click="pageDialog?.open({kind:'create',parent:active.id,link:true})"><FilePlus2/></button>
+          <button class="icon" aria-label="复制引用" title="复制引用" @click="copyReference"><Copy/></button>
+          <button class="icon" aria-label="反向链接" title="反向链接" @click="showBacklinks"><ListTree/></button>
           <button class="icon" aria-label="查找" title="查找 (Ctrl+F)" @click="editor?.run('find')"><Search/></button>
         </div>
         <div v-if="failure || active?.error" role="alert" class="notice">{{ failure || active?.error }}</div>
@@ -450,17 +658,44 @@ onMounted(async()=>{
       </div>
     </main>
     <PageDialog ref="pageDialog" :tree="tree" @active="managing=$event" @created="created"/>
-    <dialog ref="linkDialog" aria-label="插入页面链接" @close="editor?.view.focus()">
+    <SearchDialog v-if="library" :key="'search-'+library.id" ref="searchDialog" :tree="tree" @active="managing=$event"
+      @pick="navigate" @point="showKnowledge"/>
+    <ReferenceDialog ref="reference" :tree="tree" @active="managing=$event" @repaired="refreshVisible" @copied="warn('已复制引用')"/>
+    <dialog ref="confirmation" aria-label="确认引用操作">
       <div class="card">
-        <button class="icon close" aria-label="关闭" @click="linkDialog?.close()"><X/></button>
-        <h2>插入页面链接</h2>
-        <input autofocus v-model="linkFilter" placeholder="按标题查找页面" aria-label="按标题查找页面"
-          @keydown.enter="confirmLink">
+        <h2>确认引用操作</h2>
+        <p>{{ promptText }}</p>
+        <div class="row">
+          <button autofocus @click="confirmation?.close()">取消</button>
+          <button class="primary" @click="confirmation?.close('yes')">确认</button>
+        </div>
+      </div>
+    </dialog>
+    <OrganizeDialog ref="organize" :tree="tree" :unsafe="unsafe" @active="managing=$event" @completed="organized"/>
+    <dialog ref="links" aria-label="反向链接">
+      <div class="card">
+        <button class="icon close" aria-label="关闭反向链接" @click="links?.close()"><X/></button>
+        <h2>反向链接</h2>
+        <p v-if="!backlinks.length">还没有已保存的页面引用这里。</p>
         <div class="link-list">
-          <button v-for="item in linkTargets" :key="item.id" @click="insertLink(item)">
-            <span>{{ tree.path(item.id).map(n=>n.title).join(' / ') }}</span><ChevronRight/>
+          <button v-for="(item,index) in backlinks" :key="index" @click="followBacklink(item)">
+            <span>{{ item.title }}</span><small>{{ sourceLabel(item) }}</small>
           </button>
-          <p v-if="!linkTargets.length">{{ notes.length===1?'先创建另一篇笔记，再插入链接。':'没有匹配的页面' }}</p>
+        </div>
+      </div>
+    </dialog>
+    <dialog ref="impact" aria-label="保存会影响现有引用">
+      <div class="card">
+        <h2>保存会影响现有引用</h2>
+        <p>以下 {{ active?.impact?.items.length }} 处引用或知识点依据将失效或需要重新定位。取消会保留草稿。</p>
+        <div class="link-list">
+          <div v-for="(item,index) in active?.impact?.items" :key="index">
+            <span>{{ item.title }}</span><small>{{ sourceLabel(item) }}</small>
+          </div>
+        </div>
+        <div class="row">
+          <button @click="impact?.close()">取消</button>
+          <button class="danger" @click="saveCurrent(true)">确认影响并保存</button>
         </div>
       </div>
     </dialog>
@@ -497,7 +732,10 @@ onMounted(async()=>{
 .desktop :deep(nav) { flex:0 1 auto; max-height:none; min-height:40px; margin-bottom:10px }
 .desktop aside:has(.outline) :deep(nav) { max-height:43vh }
 .side-label { margin:6px 0 4px; font-size:12px }
-.device { margin:auto 0 12px; justify-content:flex-start; gap:9px; color:var(--muted); font-size:13px; flex:none }
+.shelf { margin-top:auto; display:flex; flex:none }
+.shelf button { gap:6px; font-size:13px; color:var(--muted) }
+.entry kbd { margin-left:auto; font-size:11px; color:var(--muted) }
+.device { margin:0 0 12px; justify-content:flex-start; gap:9px; color:var(--muted); font-size:13px; flex:none }
 .device span { text-align:left; overflow:hidden; text-overflow:ellipsis; flex:1 }
 .device svg,.path svg { flex:none }
 .child-pages { flex:none }
@@ -506,7 +744,6 @@ onMounted(async()=>{
 .tab { max-width:100% }
 .tab [role=tab] { min-width:0 }
 .tab.chosen .close-tab:hover { background:#c7e6de }
-.card input { width:100%; font:inherit; border:1px solid var(--line); padding:9px; border-radius:7px; outline-color:var(--accent) }
 .link-list { margin-top:10px }
 .link-list button { text-align:left }
 .device svg { width:16px }

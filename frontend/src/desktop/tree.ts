@@ -3,8 +3,7 @@ import { computed, ref, shallowRef } from 'vue'
 import type { Change, Page } from '../tree'
 
 type Snapshot = { library:string; treeVersion:number; notes:Page[] }
-type Edit = Extract<Change,{action:'create'|'rename'|'move'}>
-type Command = Edit & { library:string; requestId:string; base:number }
+type Command = Change & { library:string; requestId:string; base:number }
 type Pending = { command:Command; digest:string }
 type Receipt = Pick<Command,'library'|'requestId'|'action'> & { id:string; treeVersion:number }
 
@@ -83,7 +82,7 @@ export function useDesktopTree() {
     pending.value=undefined
   }
 
-  async function submit(change?:Edit,base=version.value) {
+  async function submit(change?:Change,base=version.value) {
     if (busy.value || (change && pending.value) || (!change && !pending.value)) return
     const resend=retry.value
     busy.value=true
@@ -131,9 +130,13 @@ export function useDesktopTree() {
       }
       if (receipt.library!==library || receipt.action!==request.action || receipt.requestId!==request.requestId
           || receipt.treeVersion!==request.base+1 || !receipt.id
-          || (request.action!=='create' && receipt.id!==request.id)) throw new Error('页面树凭据与原操作不一致')
+          || (request.action!=='create' && request.action!=='extract' && receipt.id!==request.id)
+          || (request.action==='extract' && receipt.id===request.id)) throw new Error('页面树凭据与原操作不一致')
       await read(Math.max(receipt.treeVersion,version.value))
-      if (!byId.value.has(receipt.id)) throw new Error('页面树中未找到已确认的页面')
+      // A late receipt can predate a later removal or restore.
+      if (version.value===receipt.treeVersion && byId.value.has(receipt.id)===(request.action==='delete')) {
+        throw new Error('页面树与已确认的操作不一致')
+      }
       finish()
       return {command:request,id:receipt.id}
     } catch (error) {

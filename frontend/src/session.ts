@@ -1,43 +1,16 @@
 import { shallowReactive } from 'vue'
 import { ChangeSet, type Text } from '@codemirror/state'
+import { editsOf, shifted, loadChanges, type Edit } from './edits'
 import { account, authorized } from './access'
 
 export type Asset = { name: string; data: string }
 type Note = { id: string; library: string; revision: number; text: string }
-type Edit = { from:number; to:number; insert:string }
 type Submission = { library: string; base: number; text: string; requestId: string; assets: Asset[];
   edits?: Edit[]; confirmation?: string }
 type Pending = { sequence: number; body: Submission; digest: string }
 type Draft = { text: string; assets: Asset[]; revision: number; sequence: number; pending?: Pending;
   changes?: unknown; tail?: unknown }
 export type Backlink = { point?:boolean; home?:boolean; evidenceCount?:number; id:string; title:string; revision:number; line:number; embed:boolean; anchor:string|null }
-
-function editsOf(changes?: ChangeSet) {
-  if (!changes) return
-  const edits: Edit[] = []
-  changes.iterChanges((from,to,_a,_b,insert)=>edits.push({from,to,insert:insert.toString()}))
-  return edits
-}
-
-// Identical text can still move an original span: delete the first of two
-// identical lines and append a copy. Only unchanged positions are a no-op.
-function shifted(changes?: ChangeSet) {
-  let moved = false
-  changes?.iterChangedRanges((from,to,newFrom,newTo) => {
-    if (from !== newFrom || to !== newTo) moved = true
-  })
-  return moved
-}
-
-function loadChanges(json:unknown, length:number) {
-  if (json === undefined) return
-  try {
-    const changes = ChangeSet.fromJSON(json)
-    if (changes.newLength === length) return changes
-  } catch {
-    // A legacy or damaged trace must not prevent recovering the text itself.
-  }
-}
 
 export type Session = {
   id: string

@@ -2,6 +2,7 @@
 import { computed, h, nextTick, onDeactivated, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { Clock3, FileText, Network, RefreshCw, Search, X } from '@lucide/vue'
 import { account, authorized } from './access'
+import { desktopCall, desktopLibrary } from './desktop/api'
 import type { Destination } from './searchNavigation'
 import type { PageTreeState } from './tree'
 
@@ -10,7 +11,7 @@ type Hit = Page & { revision:number; line:number; heading:string; snippet:string
 type PointHit = Page & { lit:boolean; snippet:string }
 type Visit = Page & { lastAt:string; count:number; seconds:number }
 
-const props = defineProps<{ tree:PageTreeState }>()
+const props = defineProps<{ tree:Pick<PageTreeState,'notes'|'path'> }>()
 const emit = defineEmits<{ active:[visible:boolean]; pick:[target:Destination]; point:[id:string] }>()
 const modal = ref<HTMLDialogElement>()
 const input = ref<HTMLInputElement>()
@@ -62,13 +63,13 @@ async function load(offset=0) {
   error.value = ''
   try {
     const params = new URLSearchParams({q,offset:String(offset),limit:'20'})
-    const response = await authorized(q ? '/api/search?'+params : '/api/recent', {
+    const response = desktopLibrary.value ? null : await authorized(q ? '/api/search?'+params : '/api/recent', {
       signal:AbortSignal.any([controller.signal,AbortSignal.timeout(12000)]),
     })
-    if (!response.ok) throw new Error()
-    const data = await response.json()
+    if (response && !response.ok) throw new Error()
+    const data = response ? await response.json() : await desktopCall(desktopLibrary.value,q?'search':'recent',{q,offset,limit:20})
     if (controller.signal.aborted) return
-    if (data.library!==account.value?.library || !Array.isArray(data.results)) throw new Error()
+    if (data.library!==(desktopLibrary.value || account.value?.library) || !Array.isArray(data.results)) throw new Error()
     if (q) {
       if (!offset) points.value = data.points ?? []
       hits.value = offset ? [...hits.value,...data.results] : data.results
@@ -113,18 +114,18 @@ function refresh() {
 watch(term,refresh)
 
 async function rebuild() {
-  const active = account.value
+  const active = desktopLibrary.value || account.value?.library
   if (!active || rebuilding.value) return
   rebuilding.value = true
   notice.value = ''
   try {
-    const response = await authorized('/api/search/rebuild',{
+    const response = desktopLibrary.value ? null : await authorized('/api/search/rebuild',{
       method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({library:active.library}), signal:AbortSignal.timeout(60000),
+      body:JSON.stringify({library:active}), signal:AbortSignal.timeout(60000),
     })
-    if (!response.ok) throw new Error()
-    const data = await response.json()
-    if (data.library!==active.library) throw new Error()
+    if (response && !response.ok) throw new Error()
+    const data = response ? await response.json() : await desktopCall(active,'rebuild')
+    if (data.library!==active) throw new Error()
     notice.value = data.partial ? '索引未完整重建。' : '已重建索引 · '+data.count+' 页'
     refresh()
   } catch {
@@ -133,7 +134,7 @@ async function rebuild() {
 }
 
 function open() {
-  if (!account.value) return
+  if (!account.value && !desktopLibrary.value) return
   notice.value = ''
   modal.value!.showModal()
   emit('active',true)

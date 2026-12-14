@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod discovery;
 mod files;
+mod organize;
+mod points;
+mod references;
 mod samples;
 mod store;
 mod tree;
@@ -122,6 +126,43 @@ fn select_library(
 }
 
 #[tauri::command(async)]
+fn knowledge(
+    state: State<'_, Desktop>,
+    library: String,
+    op: String,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut guard = state.active().map_err(store::describe)?;
+    let ws = guard
+        .as_mut()
+        .filter(|ws| ws.id == library)
+        .ok_or("知识库已切换")?;
+    ws.recover().map_err(store::describe)?;
+    let mut result = match op.as_str() {
+        "visit" | "recent" => discovery::visit(ws, &op, &args),
+        "search" | "rebuild" => {
+            if op == "rebuild" {
+                let tx = ws.db.transaction().map_err(|_| "无法准备重建")?;
+                references::rebuild(&tx, &ws.root).map_err(store::describe)?;
+                tx.commit().map_err(|_| "未能确认反链重建结果")?;
+            }
+            let index = ws.index.clone();
+            drop(guard);
+            discovery::search(&state, &library, index, &op, &args)
+        }
+        "targets" | "anchors" | "preview" | "detach" | "image" | "backlinks" => {
+            references::query(ws, &op, &args)
+        }
+        name if name.starts_with("points.") => points::query(ws, &op, &args),
+        name if name.starts_with("organize.") => organize::query(ws, &op, &args),
+        _ => return Err("未知的知识库操作".into()),
+    }
+    .map_err(store::describe)?;
+    result["library"] = library.into();
+    Ok(result)
+}
+
+#[tauri::command(async)]
 fn read_tree(state: State<'_, Desktop>, library: String) -> Result<TreeSnapshot, String> {
     let mut guard = state.active().map_err(store::describe)?;
     let ws = guard
@@ -192,6 +233,7 @@ fn main() {
         .manage(Desktop::default())
         .invoke_handler(tauri::generate_handler![
             current_library,
+            knowledge,
             select_library,
             read_tree,
             change_tree,

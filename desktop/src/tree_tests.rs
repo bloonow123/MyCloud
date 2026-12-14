@@ -226,3 +226,232 @@ fn creation_recovers_on_both_sides_of_file_publication_or_stops_on_unexpected_by
     }
     Ok(())
 }
+
+fn change_text(ws: &mut Workspace, key: u128, id: &str, text: &str) -> Checked<()> {
+    let (base, _) = crate::store::document(ws, id)?;
+    let request = serde_json::from_value(json!({"library":ws.id,"id":id,"base":base,
+        "requestId":Uuid::from_u128(key).to_string(),"text":text,"assets":[]}))?;
+    ws.save(request).unwrap();
+    Ok(())
+}
+
+fn removal(ws: &mut Workspace, id: &str, parent: Option<&str>) -> Checked<Value> {
+    let info = organize::query(ws, "organize.deletion", &json!({"id":id}))?;
+    Ok(
+        json!({"action":"delete","id":id,"token":info["token"],"revision":info["revision"],"parent":parent}),
+    )
+}
+
+#[test]
+fn delete_rechecks_impact_rehomes_only_direct_children_and_restore_preserves_identity()
+-> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), false)?;
+    let parent = add(&mut ws, 1, None, "上级");
+    let a = add(&mut ws, 2, Some(&parent), "甲");
+    add(&mut ws, 3, Some(&parent), "乙");
+    add(&mut ws, 4, Some(&a), "孙");
+    add(&mut ws, 5, Some("scratch"), "甲");
+    change_text(&mut ws, 6, &parent, "原文明细")?;
+    let first = removal(&mut ws, &parent, None)?;
+    change_text(&mut ws, 7, "scratch", &format!("[入口]({parent}.md)"))?;
+    assert!(ws.change_tree(command(&ws, 8, first)).is_err());
+    for invalid in [Some(a.as_str()), Some("scratch")] {
+        let change = removal(&mut ws, &parent, invalid)?;
+        assert!(ws.change_tree(command(&ws, 9, change)).is_err());
+    }
+    let change = removal(&mut ws, &parent, None)?;
+    let deleted = command(&ws, 10, change);
+    let sent = serde_json::to_value(&deleted)?;
+    let receipt = ws.change_tree(deleted).unwrap();
+    assert!(ws.read(&parent).is_err());
+    assert_eq!(siblings(&ws, None), ["随手记", "甲", "乙"]);
+    assert_eq!(siblings(&ws, Some(&a)), ["孙"]);
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    assert_eq!(
+        ws.lookup_tree(&serde_json::from_value(sent)?)?,
+        Some(receipt)
+    );
+    let trash = organize::query(&mut ws, "organize.trash", &json!({}))?;
+    assert_eq!(trash["notes"][0]["id"], parent);
+    add(&mut ws, 11, None, "上级");
+    let restore = |title: &str| json!({"action":"restore","id":parent,"title":title,"parent":null});
+    assert!(ws.change_tree(command(&ws, 12, restore("上级"))).is_err());
+    ws.change_tree(command(&ws, 13, restore("复原"))).unwrap();
+    assert_eq!(
+        crate::store::document(&ws, &parent)?,
+        (3, "原文明细".to_owned())
+    );
+    assert_eq!(siblings(&ws, None), ["随手记", "甲", "乙", "上级", "复原"]);
+    assert!(siblings(&ws, Some(&parent)).is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_empty_active_tree_is_not_an_uninitialized_library() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), false)?;
+    let change = removal(&mut ws, "scratch", None)?;
+    ws.change_tree(command(&ws, 1, change)).unwrap();
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    assert!(ws.pages()?.is_empty());
+    assert!(ws.save(save(&ws, 2, "scratch")).is_err());
+    ws.change_tree(command(
+        &ws,
+        3,
+        json!({"action":"restore","id":"scratch","title":"随手记","parent":null}),
+    ))
+    .unwrap();
+    assert!(ws.save(save(&ws, 2, "scratch")).is_err());
+    Ok(())
+}
+
+fn extraction(ws: &mut Workspace) -> Checked<Change> {
+    let info = organize::query(
+        ws,
+        "organize.extraction",
+        &json!({"id":"scratch","start":1}),
+    )?;
+    Ok(command(
+        ws,
+        4,
+        json!({"action":"extract","id":"scratch","start":1,"title":"子[一]",
+        "revision":info["revision"],"token":info["token"]}),
+    ))
+}
+
+#[test]
+fn extraction_preserves_line_endings_and_resumes_at_both_publish_boundaries() -> Checked<()> {
+    for phase in ["normal", "intent", "child", "both", "external", "corrupt"] {
+        let dir = tempdir()?;
+        let mut ws = Workspace::create(dir.path(), false)?;
+        let notes = dir.path().join("notes");
+        let source = notes.join("scratch.md");
+        let target = add(&mut ws, 1, None, "目标");
+        let text = format!("前言📝\r\n# 章节\n[入口]({target}.md)\r\n\r\n# 下一章\n说明");
+        change_text(&mut ws, 2, "scratch", &text)?;
+        let change = extraction(&mut ws)?;
+        let (receipt, hash) = change.identify(&ws)?;
+        let child = notes.join(format!("{}.md", receipt.id));
+        if phase == "normal" {
+            let replay = serde_json::to_value(&change)?;
+            assert_eq!(ws.change_tree(change).unwrap(), receipt);
+            assert_eq!(
+                ws.change_tree(serde_json::from_value(replay)?).unwrap(),
+                receipt
+            );
+        } else {
+            let pending = change.prepare(&ws, &receipt, &hash)?.unwrap();
+            let mut data: Value = serde_json::from_str(&pending)?;
+            if phase == "corrupt" {
+                data[1]["mapping"] = json!([["unexpected"]]);
+            }
+            ws.db.execute(
+                "INSERT INTO tree_operations VALUES(?,?,'extract',?,?,?)",
+                params![
+                    receipt.request_id,
+                    hash,
+                    receipt.id,
+                    receipt.tree_version,
+                    data.to_string()
+                ],
+            )?;
+            let batch = data[1]["batch"].as_str().unwrap();
+            if matches!(phase, "child" | "both") {
+                fs::rename(notes.join(format!(".{batch}-{}.md", receipt.id)), &child)?;
+            }
+            if phase == "both" {
+                fs::rename(notes.join(format!(".{batch}-scratch.md")), &source)?;
+            }
+            if phase == "external" {
+                fs::write(&source, b"other")?;
+            }
+        }
+        drop(ws);
+        if matches!(phase, "external" | "corrupt") {
+            assert!(Workspace::open(dir.path(), None).is_err());
+            assert!(!child.exists());
+            if phase == "external" {
+                assert_eq!(fs::read(&source)?, b"other");
+            } else {
+                assert_eq!(fs::read_to_string(&source)?, text);
+            }
+            continue;
+        }
+        let ws = Workspace::open(dir.path(), None)?;
+        assert_eq!(ws.tree_version()?, 3);
+        assert_eq!(siblings(&ws, Some("scratch")), ["子[一]"]);
+        assert_eq!(
+            fs::read_to_string(&child)?,
+            format!("# 章节\n[入口]({target}.md)")
+        );
+        assert_eq!(
+            fs::read_to_string(&source)?,
+            format!(
+                "前言📝\r\n[子\\[一\\]]({}.md)\r\n\r\n# 下一章\n说明",
+                receipt.id
+            )
+        );
+        let links = crate::references::backlinks(&ws.db, &target)?;
+        assert_eq!(links[0]["id"], receipt.id);
+        assert_eq!(links[0]["line"], 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_anchor_stops_an_older_section_confirmation_before_publication() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), false)?;
+    let original = "开头\n# 章节\n正文";
+    change_text(&mut ws, 1, "scratch", original)?;
+    let change = extraction(&mut ws)?;
+    crate::references::query(
+        &ws,
+        "anchors",
+        &json!({"id":"scratch","revision":2,"kind":"range",
+        "start":2,"end":3,"anchor":"12345678901234567890123456789012"}),
+    )?;
+    assert!(ws.change_tree(change).is_err());
+    assert_eq!(ws.tree_version()?, 1);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("notes/scratch.md"))?,
+        original
+    );
+    assert_eq!(ws.pages()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn extraction_reuses_registered_images_but_not_out_of_section_definitions() -> Checked<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), false)?;
+    let bytes = b"GIF89a-test";
+    let name = format!("{}.gif", digest(bytes));
+    let inline = format!("![图](assets/{name})");
+    let text = format!("{inline}\n# 章节\n![图][ref]\n\n# 其他\n[ref]: assets/{name}");
+    let request = serde_json::from_value(json!({"library":ws.id,"id":"scratch","base":1,
+        "requestId":Uuid::from_u128(1).to_string(),"text":text,
+        "assets":[{"name":name,"data":STANDARD.encode(bytes)}]}))?;
+    ws.save(request).unwrap();
+    assert!(extraction(&mut ws).is_err());
+    change_text(
+        &mut ws,
+        2,
+        "scratch",
+        &format!("{inline}\n# 章节\n{inline}"),
+    )?;
+    let command = extraction(&mut ws)?;
+    let child = ws.change_tree(command).unwrap().id;
+    assert_eq!(
+        crate::store::document(&ws, &child)?.1,
+        format!("# 章节\n{inline}")
+    );
+    assert_eq!(fs::read_dir(dir.path().join("notes/assets"))?.count(), 1);
+    assert!(ws.read(&child).is_ok());
+    assert!(ws.read("scratch").is_ok());
+    Ok(())
+}

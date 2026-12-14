@@ -7,6 +7,7 @@ import katex from 'katex'
 import { Embed, type EmbedActions, type OpenPage } from './embeds'
 import './live.css'
 
+import { desktopCall, desktopLibrary } from './desktop/api'
 export { refreshEmbeds } from './embeds'
 
 // Let Markdown consume escapes, inline code and fences before recognizing math.
@@ -190,7 +191,12 @@ function renderExcerpt(root:HTMLElement, text:string, open:OpenPage) {
         img.alt = label
         img.loading = 'lazy'
         img.onerror = () => img.replaceWith('图片无法加载：'+label)
-        img.src = '/' + path
+        if (desktopLibrary.value) {
+          const mime=path.endsWith('.jpg')?'jpeg':path.split('.').pop()
+          void desktopCall<{data:string}>(desktopLibrary.value,'image',{name:path.slice(7)})
+            .then(({data})=>{img.src='data:image/'+mime+';base64,'+data})
+            .catch(()=>img.replaceWith('图片无法加载：'+label))
+        } else img.src = '/' + path
         return parent.append(img)
       }
       return parent.append(raw())
@@ -425,8 +431,8 @@ function buffered(state: EditorState, { from, to }: Span) {
 }
 
 export function liveMarkdown(assetUrl: AssetUrl, openPage:OpenPage, repair:EmbedActions['repair'] | null,
-                            warn:EmbedActions['warn']): Extension {
-  const actions:EmbedActions | undefined = repair ? {open:openPage,repair,warn,render:renderExcerpt} : undefined
+                            warn:EmbedActions['warn'], confirm:EmbedActions['confirm']): Extension {
+  const actions:EmbedActions | undefined = repair ? {open:openPage,repair,warn,confirm,render:renderExcerpt} : undefined
   const navigation = EditorView.domEventHandlers({
     beforeinput(event, view) {
       // Native multiline insertText can reconstruct the whole contenteditable

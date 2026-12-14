@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Text } from '@codemirror/state'
+import { ChangeSet, Text } from '@codemirror/state'
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks'
 import { openDocument } from '../src/desktop/document.ts'
 
@@ -30,6 +30,20 @@ function setup(t,handle,beforeWrite) {
   return {note,writes,open:(library='home',id=note.id)=>openDocument(library,id,drafts),
     draft:()=>slots.get('home/scratch')}
 }
+
+test('desktop: save serializes each immutable editor buffer only once',async t=>{
+  const lib=setup(t,(_cmd,request)=>receipt(request))
+  const page=await lib.open()
+  let conversions=0
+  for (const text of ['第一稿','更新后的正文']) {
+    const doc=Text.of([text])
+    page.edit({toString(){conversions++;return doc.toString()}})
+    await page.flush()
+    await page.save()
+    assert.equal(lib.writes.at(-1).text,text)
+  }
+  assert.equal(conversions,2)
+})
 
 test('desktop: pending request is durable before submission, later edits survive confirmation',async t=>{
   const started=Promise.withResolvers()
@@ -81,6 +95,56 @@ test('desktop: lost confirmation across restart isolates libraries and retains o
   assert.equal(reopened.recovery.revision,2)
   assert.equal(lib.draft().pending,undefined)
   assert.equal(lib.writes.length,1)
+})
+
+test('desktop: delayed lookup keeps UTF-16 edits relative to the confirmed revision after restart',async t=>{
+  let lookup=0
+  const lib=setup(t,(cmd,request)=>{
+    if (cmd==='lookup_save' && !lookup++) throw new Error('暂时无法核对')
+    if (cmd==='save_note' && request.base===1) {
+      Object.assign(lib.note,{text:request.text,revision:2})
+      throw {kind:'unknown',message:'回执中断'}
+    }
+    return receipt(request)
+  })
+  const page=await lib.open()
+  const base='原文📝'
+  page.edit(Text.of([base]),ChangeSet.of({from:2,insert:'📝'},2))
+  await page.save()
+  const more=ChangeSet.of({from:4,insert:'\n补充'},4)
+  const result=more.apply(Text.of([base]))
+  page.edit(result,more)
+  await page.flush()
+  const reopened=await lib.open()
+  assert.equal(reopened.pending,true)
+  assert.equal(reopened.revision,2)
+  reopened.edit(result,ChangeSet.of({from:0,to:4,insert:result},4))
+  reopened.recovery=undefined
+  await reopened.save()
+  assert.equal(reopened.pending,false)
+  assert.equal(reopened.dirty,true)
+  await reopened.save()
+  assert.equal(lib.writes.length,2)
+  assert.deepEqual(lib.writes[1].edits,[{from:4,to:4,insert:'\n补充'}])
+})
+
+test('desktop: rejected impact requires an explicit token for this exact draft',async t=>{
+  const lib=setup(t,(_cmd,request)=>{
+    if (!request.confirmation) throw {kind:'rejected',message:'存在反链',impact:{token:'A',items:[]}}
+    return receipt(request)
+  })
+  const page=await lib.open()
+  edit(page,'第一稿')
+  await page.save()
+  assert.equal(page.impact.token,'A')
+  edit(page,'第二稿')
+  await page.save('A')
+  assert.equal(lib.writes.length,1)
+  await page.save()
+  await page.save(page.impact.token)
+  assert.equal(lib.writes.at(-1).text,'第二稿')
+  assert.equal(lib.writes.at(-1).confirmation,'A')
+  assert.equal(page.dirty,false)
 })
 
 test('desktop: no receipt does not retry automatically or include later edits',async t=>{

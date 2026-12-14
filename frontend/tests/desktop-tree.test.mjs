@@ -77,6 +77,35 @@ test('desktop tree: retry requires a second lookup and sends the original reques
   assert.equal(tree.pending.value,undefined)
 })
 
+test('desktop tree: the last page can be removed, reconciled and restored from an empty active tree',async t=>{
+  let current={...snapshot,treeVersion:2,notes:[]}
+  const {tree,writes,storage}=await setup(t,(cmd,request)=>{
+    if (cmd==='read_tree') return current
+    if (cmd==='change_tree' && request.action==='delete') throw new Error('丢失确认')
+    return receipt(request)
+  })
+  await tree.submit({action:'delete',id:'root',parent:null,revision:1,token:'checked'})
+  assert.ok(tree.pending.value)
+  await tree.submit()
+  assert.equal(tree.pending.value,undefined)
+  assert.equal(tree.notes.value.length,0)
+  assert.equal(storage.size,0)
+  current={...snapshot,treeVersion:3}
+  const result=await tree.submit({action:'restore',id:'root',parent:null,title:'root'})
+  assert.equal(result.id,'root')
+  assert.equal(writes.length,2)
+})
+
+test('desktop tree: extraction receipts identify the new child, never the original page',async t=>{
+  const {tree}=await setup(t,(cmd,request)=>cmd==='read_tree'?updated:receipt({...request,id:'new'}))
+  const change={action:'extract',id:'root',revision:1,title:'提取',start:0,token:'checked'}
+  assert.equal((await tree.submit(change)).id,'new')
+  mockIPC((_cmd,{request})=>receipt(request))
+  await tree.submit(change)
+  assert.ok(tree.pending.value)
+  assert.match(tree.warning.value,/凭据/)
+})
+
 test('desktop tree: a rejected lookup or damaged command cannot clear an unresolved write',async t=>{
   const {tree,storage,writes}=await setup(t,()=>{ throw {kind:'rejected',message:'无法核实'} })
   await assert.rejects(tree.submit(create),/无法核实/)

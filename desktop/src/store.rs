@@ -4,6 +4,7 @@ use crate::files::{
     Checked, IMAGE_LIMIT, TEXT_LIMIT, check_image, checked, create, digest, images, read_file,
     sync_dir, valid_id, valid_image_name,
 };
+use crate::references::{self, Edit};
 use crate::workspace::Workspace;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{OptionalExtension, params};
@@ -51,6 +52,8 @@ pub struct Save {
     base: i64,
     text: String,
     assets: Vec<Asset>,
+    edits: Option<Vec<Edit>>,
+    confirmation: Option<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -66,12 +69,17 @@ pub struct Receipt {
 pub struct Failure {
     kind: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    impact: Option<serde_json::Value>,
 }
 
 impl Failure {
     pub fn rejected(error: Box<dyn std::error::Error>) -> Self {
         Self {
             kind: "rejected",
+            impact: error
+                .downcast_ref::<references::Impact>()
+                .map(|err| err.0.clone()),
             message: describe(error),
         }
     }
@@ -79,6 +87,7 @@ impl Failure {
     pub fn unknown() -> Self {
         Self {
             kind: "unknown",
+            impact: None,
             message: "写入结果待核，请保留当前输入并核对原操作".into(),
         }
     }
@@ -100,6 +109,23 @@ struct Plan {
     old: String,
     new: String,
     supplied: BTreeSet<String>,
+    // Only pending operations carry the mapping. Completed receipts retain
+    // hashes, not the edit history or a second copy of the document.
+    intent: Option<String>,
+    #[serde(default)]
+    anchors: serde_json::Value,
+    seal: Option<String>,
+}
+
+impl Plan {
+    fn checksum(&self, hash: &str) -> Checked<String> {
+        Ok(digest(&serde_json::to_vec(&(
+            hash,
+            &self.batch,
+            &self.old,
+            &self.anchors,
+        ))?))
+    }
 }
 
 fn fingerprint(
@@ -109,10 +135,14 @@ fn fingerprint(
     base: i64,
     new: &str,
     supplied: &BTreeSet<String>,
+    intent: Option<&str>,
 ) -> Checked<String> {
-    Ok(digest(&serde_json::to_vec(&(
-        library, request, id, base, new, supplied,
-    ))?))
+    let core = (library, request, id, base, new, supplied);
+    // A lost D2/D3 response must still resolve with its original fingerprint.
+    Ok(digest(&match intent {
+        Some(hash) => serde_json::to_vec(&(core, hash))?,
+        None => serde_json::to_vec(&core)?,
+    }))
 }
 
 pub(crate) fn request_valid(request: &str) -> bool {
@@ -121,6 +151,7 @@ pub(crate) fn request_valid(request: &str) -> bool {
 
 struct Verified {
     fingerprint: String,
+    intent: Option<String>,
     new: String,
     supplied: BTreeMap<String, Vec<u8>>,
 }
@@ -153,6 +184,14 @@ impl Save {
             supplied.insert(item.name.clone(), bytes);
         }
         let new = digest(self.text.as_bytes());
+        let intent = if self.edits.is_none() && self.confirmation.is_none() {
+            None
+        } else {
+            Some(digest(&serde_json::to_vec(&(
+                &self.edits,
+                &self.confirmation,
+            ))?))
+        };
         let fingerprint = fingerprint(
             library,
             &self.request_id,
@@ -160,16 +199,18 @@ impl Save {
             self.base,
             &new,
             &supplied.keys().cloned().collect(),
+            intent.as_deref(),
         )?;
         Ok(Verified {
             fingerprint,
+            intent,
             new,
             supplied,
         })
     }
 }
 
-fn read_image(path: &Path, name: &str) -> Checked<Vec<u8>> {
+pub(crate) fn read_image(path: &Path, name: &str) -> Checked<Vec<u8>> {
     let data = read_file(path, IMAGE_LIMIT)?;
     check_image(name, &data)?;
     Ok(data)
@@ -179,7 +220,7 @@ fn read_image(path: &Path, name: &str) -> Checked<Vec<u8>> {
 // latest submission, until the editor can load attachments on demand.
 const PAGE_LIMIT: usize = 40 * 1024 * 1024;
 
-fn count_image(total: &mut usize, bytes: usize) -> Checked<()> {
+pub(crate) fn count_image(total: &mut usize, bytes: usize) -> Checked<()> {
     *total += bytes.div_ceil(3) * 4;
     if *total > PAGE_LIMIT {
         return Err("本篇正文与图片编码后合计超过 40 MiB，请减少图片".into());
@@ -187,7 +228,7 @@ fn count_image(total: &mut usize, bytes: usize) -> Checked<()> {
     Ok(())
 }
 
-fn registered(ws: &Workspace, name: &str) -> Checked<bool> {
+pub(crate) fn registered(ws: &Workspace, name: &str) -> Checked<bool> {
     Ok(ws.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM assets WHERE name=?)",
         [name],
@@ -195,18 +236,25 @@ fn registered(ws: &Workspace, name: &str) -> Checked<bool> {
     )?)
 }
 
-fn document(ws: &Workspace, id: &str) -> Checked<(i64, String)> {
+pub(crate) fn document(ws: &Workspace, id: &str) -> Checked<(i64, String)> {
+    document_at(&ws.db, &ws.root, id)
+}
+
+pub(crate) fn document_at(
+    db: &rusqlite::Connection,
+    root: &Path,
+    id: &str,
+) -> Checked<(i64, String)> {
     if !valid_id(id) {
         return Err("页面标识无效".into());
     }
-    let (revision, expected): (i64, String) = ws
-        .db
+    let (revision, expected): (i64, String) = db
         .query_row("SELECT revision,digest FROM notes WHERE id=?", [id], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?
         .ok_or("找不到这篇笔记")?;
-    let bytes = read_file(&ws.root.join("notes").join(format!("{id}.md")), TEXT_LIMIT)?;
+    let bytes = read_file(&root.join("notes").join(format!("{id}.md")), TEXT_LIMIT)?;
     if digest(&bytes) != expected {
         return Err("正文存在外部改动，请保留文件并核对".into());
     }
@@ -243,6 +291,11 @@ pub fn verify_documents(ws: &Workspace) -> Checked<()> {
             )?;
         }
     }
+    if ws.version >= 4 && references::stale(&ws.db)? {
+        let tx = ws.db.unchecked_transaction()?;
+        references::rebuild(&tx, &ws.root)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -257,7 +310,7 @@ impl Workspace {
 
     pub fn pages(&self) -> Checked<Vec<Page>> {
         let mut stmt = self.db.prepare(
-            "SELECT id,title,parent,position,revision FROM notes ORDER BY parent,position,id",
+            "SELECT id,title,parent,position,revision FROM notes WHERE deleted_at IS NULL ORDER BY parent,position,id",
         )?;
         let pages = stmt
             .query_map([], |r| {
@@ -270,10 +323,9 @@ impl Workspace {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        if pages.is_empty()
-            || pages
-                .iter()
-                .any(|p| !valid_id(&p.id) || p.title.trim().is_empty())
+        if pages
+            .iter()
+            .any(|p| !valid_id(&p.id) || p.title.trim().is_empty())
         {
             return Err("知识库的页面清单不完整".into());
         }
@@ -282,6 +334,7 @@ impl Workspace {
 
     pub fn read(&mut self, id: &str) -> Checked<Note> {
         self.recover()?;
+        crate::references::active(&self.db, id)?;
         let (revision, text) = document(self, id)?;
         let mut assets = Vec::new();
         let mut size = text.len();
@@ -305,10 +358,13 @@ impl Workspace {
     fn receipt(&self, request: &Save, verified: &Verified) -> Checked<Option<Receipt>> {
         if self
             .db
-            .prepare("SELECT 1 FROM tree_operations WHERE request=?")?
+            .prepare(
+                "SELECT 1 FROM tree_operations WHERE request=?1
+                      UNION ALL SELECT 1 FROM point_operations WHERE request=?1",
+            )?
             .exists([&request.request_id])?
         {
-            return Err("该操作标识已用于页面变更".into());
+            return Err("该操作标识已用于页面或知识点变更".into());
         }
         let record = self
             .db
@@ -378,13 +434,22 @@ impl Workspace {
     }
 
     fn prepare(&self, request: &Save, verified: &Verified) -> Checked<Plan> {
+        references::active(&self.db, &request.id)?;
         let (revision, previous) = document(self, &request.id)?;
         if revision != request.base {
             return Err("修订已变化，不能覆盖新版本".into());
         }
-        if previous == request.text {
+        if previous == request.text && request.edits.as_ref().is_none_or(Vec::is_empty) {
             return Err("正文未变化，无需新建修订".into());
         }
+        let anchors = references::save_plan(
+            &self.db,
+            &request.id,
+            &previous,
+            &request.text,
+            request.edits.as_deref(),
+            request.confirmation.as_deref(),
+        )?;
         let notes = self.root.join("notes");
         let folder = notes.join("assets");
         let batch: String = self
@@ -420,17 +485,24 @@ impl Workspace {
             }
             sync_dir(&folder)?;
         }
-        create(
-            &notes.join(format!(".{batch}-{}.md", request.id)),
-            request.text.as_bytes(),
-        )?;
-        sync_dir(&notes)?;
-        Ok(Plan {
+        if previous != request.text {
+            create(
+                &notes.join(format!(".{batch}-{}.md", request.id)),
+                request.text.as_bytes(),
+            )?;
+            sync_dir(&notes)?;
+        }
+        let mut plan = Plan {
             batch,
             old: digest(previous.as_bytes()),
             new: verified.new.clone(),
             supplied: verified.supplied.keys().cloned().collect(),
-        })
+            intent: verified.intent.clone(),
+            anchors,
+            seal: None,
+        };
+        plan.seal = Some(plan.checksum(&verified.fingerprint)?);
+        Ok(plan)
     }
 
     fn accept(&self, request: &Save, verified: &Verified, plan: Plan) -> Checked<()> {
@@ -483,8 +555,20 @@ impl Workspace {
             || !plan.batch.bytes().all(|b| b.is_ascii_hexdigit())
             || base.checked_add(1) != Some(revision)
             || plan.old != old
-            || old == plan.new
-            || fingerprint(&self.id, &request, &id, base, &plan.new, &plan.supplied)? != hash
+            || (old == plan.new && plan.intent.is_none())
+            || fingerprint(
+                &self.id,
+                &request,
+                &id,
+                base,
+                &plan.new,
+                &plan.supplied,
+                plan.intent.as_deref(),
+            )? != hash
+            || (self.version >= 4
+                && (plan.seal.as_ref() != Some(&plan.checksum(&hash)?)
+                    || !plan.anchors.is_array()
+                    || references::active(&self.db, &id)? != base))
         {
             return Err("未完成的保存记录与原版本不符，已保留现场".into());
         }
@@ -555,6 +639,10 @@ impl Workspace {
             )? != 1
         {
             return Err("保存基线不匹配，已停止恢复".into());
+        }
+        if self.version >= 4 {
+            references::apply(&tx, &id, revision, &plan.anchors)?;
+            references::reindex(&tx, &id, std::str::from_utf8(&bytes)?)?;
         }
         tx.commit()?;
         Ok(())

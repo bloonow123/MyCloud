@@ -2,6 +2,7 @@
 import { computed, nextTick, onDeactivated, ref, shallowRef } from 'vue'
 import { ArrowLeft, FileText, Link2, PanelsTopLeft, Search, X } from '@lucide/vue'
 import { account, authorized } from './access'
+import { desktopCall, desktopLibrary } from './desktop/api'
 import { pageLink } from './editor'
 import type { PageTreeState } from './tree'
 import type { Binding } from './points'
@@ -11,7 +12,7 @@ type Source = { id:string; revision:number; choices:Choice[]; text:string }
 type Intent = { mode:'insert'; accept:(markdown:string,embed:boolean)=>void } | { mode:'copy'; id:string; start:number; end:number; revision:number }
   | { mode:'repair'; id:string; anchor:string }
   | { mode:'evidence'; accept:(binding:Binding)=>void }
-const props = defineProps<{tree:PageTreeState}>()
+const props = defineProps<{tree:Pick<PageTreeState,'notes'|'byId'|'path'>}>()
 const emit = defineEmits<{active:[value:boolean]; repaired:[]; copied:[]}>()
 const modal = ref<HTMLDialogElement>()
 const intent = shallowRef<Intent>()
@@ -83,10 +84,10 @@ async function choose(id:string) {
   loading.value = true
   error.value = ''
   try {
-    const res = await authorized('/api/notes/'+encodeURIComponent(id)+'/targets')
-    const data = await res.json()
+    const res = desktopLibrary.value ? null : await authorized('/api/notes/'+encodeURIComponent(id)+'/targets')
+    const data = res ? await res.json() : await desktopCall(desktopLibrary.value,'targets',{id})
     if (ticket!==request || !intent.value) return
-    if (!res.ok || data.id!==id || data.library!==account.value?.library) throw new Error(data.error || '无法读取来源')
+    if (res && !res.ok || data.id!==id || data.library!==(desktopLibrary.value || account.value?.library)) throw new Error(data.error || '无法读取来源')
     const mode = intent.value
     if (mode.mode==='copy' && data.revision!==mode.revision) throw new Error('来源已更新，请重新打开后再选择。')
     page.value = data
@@ -124,15 +125,15 @@ async function confirm() {
     let anchor: string | undefined
     if (kind.value!=='page') {
       anchor = repair ? operation.anchor : anchorId
-      const payload = {library:account.value!.library, base:source.revision, kind:kind.value,
+      const payload = {library:desktopLibrary.value || account.value!.library, base:source.revision, kind:kind.value,
         start:span.start, end:span.end, anchor, repair}
-      const res = await authorized('/api/notes/'+source.id+'/anchors',{
+      const res = desktopLibrary.value ? null : await authorized('/api/notes/'+source.id+'/anchors',{
         method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload),
       })
-      const data = await res.json()
+      const data = res ? await res.json() : await desktopCall(desktopLibrary.value,'anchors',{id:source.id,...payload})
       if (request!==ticket) return
-      if (!res.ok) throw new Error(data.error || '无法定位来源。')
-      if (data.library!==account.value?.library || data.id!==source.id || data.anchor!==anchor ||
+      if (res && !res.ok) throw new Error(data.error || '无法定位来源。')
+      if (data.library!==(desktopLibrary.value || account.value?.library) || data.id!==source.id || data.anchor!==anchor ||
           data.revision!==source.revision || data.start!==span.start || data.end!==span.end || data.state!=='ok') {
         throw new Error('来源或范围已变化，请重新选择。')
       }

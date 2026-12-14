@@ -23,7 +23,7 @@ export const searchHighlight = StateField.define({
   provide: field => EditorView.decorations.from(field),
 })
 
-export function locate(view: EditorView, session: Session, hit: Destination) {
+export function locate(view: EditorView, session: Pick<Session,'status'|'revision'>, hit: Destination) {
   const { line, query } = hit
   if (!line || !query) return ''
   if (session.status !== 'clean') return '此页有本机修改，已保留原位置。可用 Ctrl+F 查找当前输入。'

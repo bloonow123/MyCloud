@@ -118,9 +118,9 @@ function format(view: EditorView, action: Tool) {
 export function createEditor(parent: HTMLElement, s: EditorDocument, source: boolean,
     changed: (view: EditorView, textChanged: boolean) => void, warn: (msg: string) => void,
     openPage: (id:string, anchor?:string) => void, repair: ((id:string, anchor:string) => void) | null,
-    pickReference: () => void) {
+    pickReference: () => void, confirm:(message:string)=>boolean|Promise<boolean> = message=>window.confirm(message)) {
   const mode = new Compartment()
-  const live = liveMarkdown(path => assetUrl(s, path, inserted), openPage, repair, warn)
+  const live = liveMarkdown(path => assetUrl(s, path, inserted), openPage, repair, warn, confirm)
   const display = (raw: boolean) => raw ? [lineNumbers(), EditorView.editorAttributes.of({class:'raw'})] : live
   let inserted: Asset | undefined
   let destroyed = false

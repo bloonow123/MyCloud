@@ -1,14 +1,16 @@
 import { invoke } from '@tauri-apps/api/core'
 import { shallowReactive, shallowRef } from 'vue'
-import type { Text, ChangeSet } from '@codemirror/state'
-import type { Asset } from '../session'
+import { ChangeSet, type Text } from '@codemirror/state'
+import { editsOf, loadChanges, shifted, type Edit } from '../edits.ts'
+import type { Asset, Backlink } from '../session'
 
 export type PageId = string
 type Note = { id: PageId; revision: number; text: string; assets: Asset[] }
-type Submission = { library:string; id:PageId; requestId:string; base:number; text:string; assets:Asset[] }
+type Submission = { library:string; id:PageId; requestId:string; base:number; text:string; assets:Asset[]; edits?:Edit[]; confirmation?:string }
 type Pending = { request:Submission; digest:string }
 type Receipt = { library:string; id:PageId; requestId:string; revision:number }
-type Draft = Note & { pending?: Pending }
+type Draft = Note & { pending?: Pending; changes?:unknown; tail?:unknown }
+type Impact = {token:string;items:Backlink[]}
 
 // A desktop window is the exclusive writer of its library. Page IDs alone
 // are not unique: two independent libraries can both contain "scratch".
@@ -77,8 +79,8 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     try {
       const receipt=await lookup(library,id,pending.value)
       if (receipt) {
-        recovery=recovery.text===pending.value.request.text ? undefined
-          : {...recovery,revision:receipt.revision,pending:undefined}
+        recovery=recovery.text===pending.value.request.text && !shifted(loadChanges(recovery.tail,recovery.text.length)) ? undefined
+          : {...recovery,revision:receipt.revision,pending:undefined,changes:recovery.tail,tail:undefined}
         pending.value=undefined
         await drafts(library,id,recovery ?? null).catch(()=>{warning=storageWarning})
       } else {
@@ -90,22 +92,40 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     }
   }
   let saved=await invoke<Note>('read_note',{library,id})
+  saved.text=saved.text.replace(/\r\n?/g,'\n')
+  let changes:ChangeSet|undefined=ChangeSet.empty(saved.text.length)
+  let tail:ChangeSet|undefined
+  const restored=recovery && recovery.revision===saved.revision ? loadChanges(recovery.changes,recovery.text.length) : undefined
   let current:Text|undefined
+  let serialized:string|undefined
   let timer:number|undefined
   let lastWrite:Promise<unknown>=Promise.resolve()
   let discarding=false
   const page=shallowReactive({
     id, revision:saved.revision, assets:saved.assets.slice(),
-    get text(){ return current?.toString() ?? saved.text },
+    // A save takes snapshots before, during and after IPC. Flatten a large
+    // immutable document only once; the next edit invalidates that string.
+    get text(){ return current ? (serialized ??= current.toString()) : saved.text },
     get pending(){ return !!pending.value },
     dirty:false, writing:false, draftSaved:false, error:warning,
-    retry, recovery:!pending.value && recovery?.text===saved.text ? undefined : recovery,
+    retry, recovery:!pending.value && recovery?.text===saved.text && !shifted(restored) ? undefined : recovery,
+    impact:undefined as Impact|undefined,
     edit, save, flush, discard,
   })
 
   // Keep CodeMirror's immutable document until a draft or Ctrl+S needs bytes.
-  function edit(doc:Text, _changes:ChangeSet, image?:Asset) {
+  function edit(doc:Text, delta:ChangeSet, image?:Asset) {
     current=doc
+    serialized=undefined
+    // Restoring replaces the whole buffer in the view, not in the original edit trace.
+    if (page.recovery) {
+      changes=restored
+      tail=loadChanges(page.recovery.tail,doc.length)
+    } else {
+      changes=delta ? changes?.compose(delta) : undefined
+      tail=delta ? tail?.compose(delta) : undefined
+    }
+    page.impact=undefined
     if (image && !page.assets.some(item=>item.name===image.name)) page.assets.push(image)
     page.dirty=true
     page.draftSaved=false
@@ -135,8 +155,9 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     if (page.recovery || discarding) return
     const version=current
     const note=snapshot()
-    page.dirty=!!pending.value || note.text!==saved.text
-    const buffer=page.dirty ? {...note,pending:pending.value} : null
+    page.dirty=!!pending.value || note.text!==saved.text || shifted(changes)
+    if (!page.dirty) changes=ChangeSet.empty(saved.text.length)
+    const buffer=page.dirty ? {...note,pending:pending.value,changes:changes?.toJSON(),tail:tail?.toJSON()} : null
     const write=persist(buffer)
     try {
       await write
@@ -171,6 +192,10 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
       throw new Error('输入已变化，请重新确认是否丢弃。')
     }
     current=undefined
+    serialized=undefined
+    changes=ChangeSet.empty(saved.text.length)
+    tail=undefined
+    page.impact=undefined
     page.recovery=undefined
     page.assets=saved.assets.slice()
     page.dirty=false
@@ -178,8 +203,10 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     page.error=''
   }
 
-  async function save() {
+  async function save(confirmation?:string) {
     if (!page.dirty || page.writing || page.recovery || discarding) return
+    if (confirmation && confirmation!==page.impact?.token) return
+    page.impact=undefined
     page.writing=true
     page.error=''
     const retry=page.retry
@@ -195,9 +222,10 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
         }
       } else {
         const sent=snapshot()
-        if (sent.text===saved.text) return
+        if (sent.text===saved.text && !shifted(changes)) return
         const assets=sent.assets.filter(item=>!saved.assets.some(a=>a.name===item.name))
-        const request={library,id,requestId:crypto.randomUUID(),base:sent.revision,text:sent.text,assets}
+        const request={library,id,requestId:crypto.randomUUID(),base:sent.revision,text:sent.text,assets,edits:editsOf(changes),confirmation}
+        tail=ChangeSet.empty(sent.text.length)
         pending.value={request,digest:await digest(request)}
         await flush()
       }
@@ -209,6 +237,8 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
           // A lookup failure (even a rejection) cannot settle an earlier write.
           if (error && typeof error==='object' && 'kind' in error && error.kind==='rejected') {
             pending.value=undefined
+            if ('impact' in error && page.text===request.text && !shifted(tail)) page.impact=error.impact as Impact
+            tail=undefined
           }
           throw error
         }
@@ -219,6 +249,12 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
         saved={id,revision:receipt.revision,text:request.text,assets}
         page.revision=receipt.revision
       }
+      // A failed startup lookup can be followed by a successful read of the
+      // very revision we confirm now. Its post-submit edits are still valid.
+      if (receipt.revision===saved.revision && request.text===saved.text) {
+        changes=tail
+      }
+      tail=undefined
       pending.value=undefined
     } catch (error) {
       page.error=reason(error)+(pending.value ? ' · 未确认保存，请核对原操作。' : '')

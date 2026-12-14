@@ -1,5 +1,6 @@
 import { onActivated, onDeactivated, onMounted, onUnmounted, watch } from 'vue'
 import { account, authorized } from './access'
+import { desktopCall, desktopLibrary } from './desktop/api'
 
 const minimum = 1000
 const heartbeat = 15_000
@@ -10,6 +11,7 @@ export function useVisits(current: () => string | undefined, kind?: 'point') {
   let sequence = 0
   let mounted = false
   let id: string | undefined
+  let library: string | undefined
   let timer: number | undefined
   let started = 0
   let reported = 0
@@ -18,10 +20,15 @@ export function useVisits(current: () => string | undefined, kind?: 'point') {
   function report(now: number) {
     const end = Math.min(now, lastInput + idle)
     const elapsedMs = Math.min(idle, Math.floor(end - reported))
-    if (!id || !account.value || end - started < minimum || elapsedMs < 1) return
+    if (!id || !library || end - started < minimum || elapsedMs < 1) return
     reported = end
     // No offline queue or retry: estimates must never hold up a save or a switch.
-    const data = { library: account.value.library, kind, id, source, sequence: ++sequence, elapsedMs }
+    const data = { library, kind, id, source, sequence: ++sequence, elapsedMs }
+    if (desktopLibrary.value) {
+      void desktopCall(library,'visit',data).catch(()=>{})
+      return
+    }
+    if (account.value?.library!==library) return
     void authorized('/api/visits', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body:JSON.stringify(data), keepalive:true,
@@ -59,15 +66,17 @@ export function useVisits(current: () => string | undefined, kind?: 'point') {
   }
 
   function sync() {
-    const next = mounted && account.value && !document.hidden && document.hasFocus() ? current() : undefined
-    if (next === id) return
+    const currentLibrary=desktopLibrary.value || account.value?.library
+    const next = mounted && currentLibrary && !document.hidden && document.hasFocus() ? current() : undefined
+    if (next === id && library===currentLibrary) return
     stop()
+    library=currentLibrary
     id = next
     if (id) begin(performance.now())
   }
 
   const inputs = ['keydown', 'pointerdown', 'wheel', 'touchstart', 'scroll']
-  watch(() => account.value && current(), sync)
+  watch([account,desktopLibrary,current], sync)
   onMounted(() => {
     mounted = true
     window.addEventListener('focus',sync)

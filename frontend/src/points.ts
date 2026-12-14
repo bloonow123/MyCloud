@@ -1,6 +1,23 @@
 import { computed, ref, shallowRef } from 'vue'
 import { account, authorized } from './access'
 import { useCommands } from './commands'
+import { desktopCall, desktopLibrary } from './desktop/api'
+
+export const knowledgeLibrary=computed(()=>desktopLibrary.value || account.value?.library)
+
+// The graph has the same read model in both clients. Never feed desktop data
+// through account state or mistake a late response for a different library.
+export async function readKnowledge<T>(op:string,args:object,path:string,signal?:AbortSignal):Promise<T> {
+  const library=knowledgeLibrary.value
+  if (!library) throw new Error('尚未打开知识库。')
+  if (desktopLibrary.value) return desktopCall<T>(library,op,args)
+  const res=await authorized(path,{signal})
+  const data=await res.json()
+  if (!res.ok || knowledgeLibrary.value!==library || data.library!==library) {
+    throw new Error(data.error || '知识库已变化，请刷新后重试。')
+  }
+  return data
+}
 
 export type Binding = {
   note:string; anchor:string|null; title:string; revision:number

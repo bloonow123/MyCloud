@@ -13,6 +13,8 @@ fn edit(ws: &Workspace, text: &str) -> Save {
         base: 1,
         text: text.into(),
         assets: vec![],
+        edits: None,
+        confirmation: None,
     }
 }
 
@@ -129,6 +131,55 @@ fn third_version_or_missing_dependency_never_publishes() {
         assert!(Workspace::open(dir.path(), None).is_err());
         assert_eq!(fs::read(&original).unwrap(), before);
         assert!(!images.join(name).exists());
+    }
+}
+
+#[test]
+fn pending_reference_plan_recovers_once_and_rejects_altered_coordinates() {
+    for phase in ["accepted", "published", "corrupt"] {
+        let dir = tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), false).unwrap();
+        ws.save(edit(&ws, "原文")).unwrap();
+        let anchor = "b".repeat(32);
+        let target = serde_json::json!({"id":"scratch","anchor":anchor,"base":2,
+                                     "kind":"range","start":0,"end":1});
+        references::query(&ws, "anchors", &target).unwrap();
+        let mut req = edit(&ws, "标题\n原文");
+        req.request_id = SECOND.into();
+        req.base = 2;
+        req.edits = Some(
+            serde_json::from_value(serde_json::json!([
+                {"from":0,"to":0,"insert":"标题\n"}
+            ]))
+            .unwrap(),
+        );
+        let verified = req.validate(&ws.id).unwrap();
+        let plan = ws.prepare(&req, &verified).unwrap();
+        let notes = dir.path().join("notes");
+        let stage = notes.join(format!(".{}-scratch.md", plan.batch));
+        let original = notes.join("scratch.md");
+        ws.accept(&req, &verified, plan).unwrap();
+        match phase {
+            "published" => fs::rename(stage, &original).unwrap(),
+            "corrupt" => {
+                ws.db.execute(
+                    "UPDATE operations SET pending=json_set(pending,'$.anchors[0][2]',0) WHERE request=?",
+                    [SECOND],
+                ).unwrap();
+            }
+            _ => {}
+        }
+        drop(ws);
+        if phase == "corrupt" {
+            assert!(Workspace::open(dir.path(), None).is_err());
+            assert_eq!(fs::read_to_string(original).unwrap(), "原文");
+            continue;
+        }
+        let mut ws = Workspace::open(dir.path(), None).unwrap();
+        assert_eq!(ws.save(req).unwrap().revision, 3);
+        let preview = references::query(&ws, "preview", &target).unwrap();
+        assert_eq!(preview["start"], 1);
+        assert_eq!(preview["parts"][0]["text"], "原文");
     }
 }
 

@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onActivated, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, ArrowUpRight, Clock3, FileText, GitMerge, Link2, LogOut, Network, Pencil, Plus, RefreshCw, Search, X } from '@lucide/vue'
-import { account, authorized } from './access'
+import { desktopCall, desktopLibrary } from './desktop/api'
 import PointDialog from './PointDialog.vue'
 import PointMap from './PointMap.vue'
 import ReferenceDialog from './ReferenceDialog.vue'
-import { bindingLabel, sameSource, type Binding, type PointState } from './points'
+import { bindingLabel, knowledgeLibrary, readKnowledge, sameSource, type Binding, type PointState } from './points'
 import type { Citation, Layer } from './citations'
 import type { Destination } from './searchNavigation'
 import TraceDialog from './TraceDialog.vue'
@@ -13,8 +13,9 @@ import { useMapSearch } from './mapSearch'
 import type { PageTreeState } from './tree'
 import { useVisits } from './visits'
 
-const props = defineProps<{model:PointState; tree:PageTreeState; visible:boolean; selected?:string}>()
-const emit = defineEmits<{back:[]; logout:[]; select:[id?:string]; read:[binding:Binding]; document:[hit:Destination]; repaired:[]}>()
+type MapTree=Pick<PageTreeState,'notes'|'byId'|'path'|'refresh'>
+const props = defineProps<{model:PointState; tree:MapTree; visible:boolean; selected?:string}>()
+const emit = defineEmits<{active:[active:boolean];back:[]; logout:[]; select:[id?:string]; read:[binding:Binding]; document:[hit:Destination]; repaired:[]}>()
 const {points,byId,version,busy,pending,retry,onlyInMemory,warning} = props.model
 const current = computed(()=>byId.value.get(props.selected ?? ''))
 const {query,limit,hits,status,matches,local,shown} = useMapSearch(props.model,()=>props.visible)
@@ -39,21 +40,20 @@ const snippet = computed(()=>{
   return current.value.bindings.find(b=>b.state==='ok' && (!preview.value || sameSource(b,preview.value)))
 })
 watch(()=>props.selected,()=>{ preview.value=undefined })
-watch([current,snippet,account,()=>props.visible],async ([point,binding,user,visible],_,cleanup)=>{
+watch([current,snippet,knowledgeLibrary,()=>props.visible],async ([point,binding,library,visible],_,cleanup)=>{
   excerpt.value=excerptIssue.value=''
-  if (!point || !binding || !user || !visible) return
+  if (!point || !binding || !library || !visible) return
   const controller=new AbortController()
   cleanup(()=>controller.abort())
   const {note,anchor,revision,start,end}=binding
   const params=new URLSearchParams({note,revision:String(revision)})
   if (anchor) params.set('anchor',anchor)
   try {
-    const res=await authorized('/api/points/'+point.id+'/excerpt?'+params, {
-      signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)]),
-    })
-    const result=await res.json()
+    const result=await readKnowledge<Pick<Binding,'note'|'anchor'|'revision'|'start'|'end'> &
+      {id:string;text:string;truncated:boolean}>('points.excerpt',{id:point.id,note,anchor,revision},
+      '/api/points/'+point.id+'/excerpt?'+params,AbortSignal.any([controller.signal,AbortSignal.timeout(10000)]))
     if (controller.signal.aborted) return
-    if (!res.ok || result.library!==user.library || result.id!==point.id || result.note!==note ||
+    if (result.id!==point.id || result.note!==note ||
         result.anchor!==anchor || result.start!==start || result.end!==end || result.revision!==revision ||
         typeof result.text!=='string') throw new Error()
     excerpt.value=result.text+(result.truncated?'…':'')
@@ -78,7 +78,9 @@ const locked = computed(()=>busy.value || !!pending.value || !version.value || l
 const incoming = computed(()=>points.value.flatMap(point=>point.id===props.selected ? [] :
   point.references.filter(r=>r.target===props.selected).map(r=>({id:point.id,name:point.name,context:r.context}))))
 
-useVisits(()=>props.visible && account.value && !editing.value && !picking.value && !tracing.value && !loading.value ? current.value?.id : undefined,'point')
+const modalActive=computed(()=>editing.value || picking.value || tracing.value)
+watch(modalActive,active=>emit('active',active))
+useVisits(()=>props.visible && knowledgeLibrary.value && !modalActive.value && !loading.value ? current.value?.id : undefined,'point')
 
 let request = 0
 async function reload() {
@@ -93,7 +95,7 @@ async function reload() {
       emit('select')
     }
   } catch {
-    if (ticket===request) error.value='无法更新云图。请检查连接后刷新。'
+    if (ticket===request) error.value=desktopLibrary.value?'无法更新云图，请核对知识库。':'无法更新云图。请检查连接后刷新。'
   } finally {
     if (ticket===request) loading.value=false
   }
@@ -142,9 +144,32 @@ async function reconcile() {
 async function read(binding:Binding, citation?:Citation) {
   const source=citation?.source ?? props.selected
   const selection=props.selected
+  if (!source) return
+  if (desktopLibrary.value) {
+    // Revalidate this exact source and optional citation, not the entire graph.
+    const ticket=++request
+    error.value=''
+    loading.value=true
+    const {note,anchor,revision,kind,start,end}=binding
+    try {
+      const checked=await desktopCall<Binding>(desktopLibrary.value,'points.read',{
+        id:source,note,anchor,revision,kind,start,end,
+        citation:citation && {target:citation.link.target,context:citation.link.context},
+      })
+      if (request!==ticket || !props.visible || props.selected!==selection || modalActive.value) return
+      if (!sameSource(checked,binding) || checked.state!=='ok' || checked.revision!==revision ||
+          checked.kind!==kind || checked.start!==start || checked.end!==end) throw new Error('依据已变化，请刷新云图。')
+      emit('read',checked)
+    } catch(e) {
+      if (request===ticket) error.value=e instanceof Error ? e.message : '无法核实来源。'
+    } finally {
+      if (request===ticket) loading.value=false
+    }
+    return
+  }
   const ticket=request+1
   await reload()
-  if (request!==ticket || error.value || !props.visible || !source || selection!==props.selected ||
+  if (request!==ticket || error.value || !props.visible || selection!==props.selected ||
       editing.value || tracing.value) return
   const point=byId.value.get(source)
   const latest=point?.bindings.find(b=>sameSource(b,binding))
@@ -175,7 +200,7 @@ function repaired() {
       <span class="counts">{{ points.length }} 个知识点 · {{ points.filter(p=>p.lit).length }} 个已点亮</span>
       <button class="icon" aria-label="刷新云图" title="刷新云图" :disabled="loading || busy" @click="reload"><RefreshCw/></button>
       <button class="primary" :disabled="locked" @click="edit?.open()"><Plus/>新建知识点</button>
-      <button class="icon" :disabled="busy" aria-label="退出登录" title="退出登录" @click="emit('logout')"><LogOut/></button>
+      <button v-if="!desktopLibrary" class="icon" :disabled="busy" aria-label="退出登录" title="退出登录" @click="emit('logout')"><LogOut/></button>
     </div>
     <div v-if="pending || warning || error || message" class="banner" role="status">
       <span>{{ error || warning || (pending ? retry ? '未查到凭据，只能重试原操作。' : '知识点变更待核对。' : message) }}</span>

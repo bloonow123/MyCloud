@@ -10,7 +10,7 @@ use std::{
 const DB: &str = "mycloud.sqlite3";
 const LOCK: &str = ".writer";
 const APPLICATION: i64 = 0x4d434c44; // MCLD, distinct from the Web and D1 libraries.
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 const V1: &str = "
     CREATE TABLE library(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL
@@ -48,7 +48,23 @@ const V3: &str = "
     CREATE UNIQUE INDEX one_tree_pending ON tree_operations((1)) WHERE pending IS NOT NULL;
     PRAGMA user_version=3;";
 
+fn upgrade_v4(tx: &rusqlite::Transaction<'_>, root: &Path) -> Checked<()> {
+    tx.execute_batch(
+        "ALTER TABLE notes ADD COLUMN deleted_at TEXT;
+         DROP INDEX sibling_titles;
+         CREATE UNIQUE INDEX sibling_titles ON notes(ifnull(parent,''),title) WHERE deleted_at IS NULL;"
+    )?;
+    tx.execute_batch(crate::organize::SCHEMA)?;
+    tx.execute_batch(crate::references::SCHEMA)?;
+    tx.execute_batch(crate::points::SCHEMA)?;
+    tx.execute_batch(crate::discovery::SCHEMA)?;
+    crate::references::rebuild(tx, root)?;
+    tx.pragma_update(None, "user_version", VERSION)?;
+    Ok(())
+}
+
 pub(crate) struct Workspace {
+    pub index: crate::discovery::Index,
     pub root: PathBuf,
     pub db: Connection,
     pub id: String,
@@ -174,24 +190,43 @@ fn inspect(db: &Connection) -> Checked<(i64, String)> {
     if result.0 >= 3 {
         db.prepare("SELECT request,fingerprint,action,note,tree_version,pending FROM tree_operations LIMIT 0")?;
         // A parent reference can exist and still be part of a disconnected cycle.
+        let active = if result.0 >= 4 {
+            "WHERE deleted_at IS NULL"
+        } else {
+            ""
+        };
         let valid: bool = db.query_row(
-            "WITH RECURSIVE reachable(id) AS (
-               SELECT id FROM notes WHERE parent IS NULL
-               UNION ALL SELECT n.id FROM notes n JOIN reachable r ON n.parent=r.id
+            &format!("WITH RECURSIVE active AS (SELECT id,parent,position FROM notes {active}),
+             reachable(id) AS (
+               SELECT id FROM active WHERE parent IS NULL
+               UNION ALL SELECT n.id FROM active n JOIN reachable r ON n.parent=r.id
              )
-             SELECT (SELECT count(*) FROM reachable)=(SELECT count(*) FROM notes)
-               AND NOT EXISTS (SELECT 1 FROM notes GROUP BY parent
+             SELECT (SELECT count(*) FROM reachable)=(SELECT count(*) FROM active)
+               AND NOT EXISTS (SELECT 1 FROM active GROUP BY parent
                  HAVING min(position)<>1 OR max(position)<>count(*) OR count(DISTINCT position)<>count(*))
                AND NOT EXISTS (SELECT 1 FROM operations JOIN tree_operations USING(request))
                AND (SELECT tree_version FROM library WHERE singleton=1)
                    = coalesce((SELECT max(tree_version) FROM tree_operations WHERE pending IS NULL),1)
                AND (SELECT count(*) FROM operations WHERE pending IS NOT NULL)
-                   + (SELECT count(*) FROM tree_operations WHERE pending IS NOT NULL) <= 1",
+                   + (SELECT count(*) FROM tree_operations WHERE pending IS NOT NULL) <= 1"),
             [],
             |r| r.get(0),
         )?;
         if !valid {
             return Err("页面树或变更凭据不一致，请保留原库".into());
+        }
+    }
+    if result.0 >= 4 {
+        let consistent: bool = db.query_row(
+            "SELECT point_version=coalesce((SELECT max(version) FROM point_operations),1)
+             AND NOT EXISTS (SELECT 1 FROM point_operations JOIN operations USING(request))
+             AND NOT EXISTS (SELECT 1 FROM point_operations JOIN tree_operations USING(request))
+             FROM library WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
+        if !consistent {
+            return Err("知识点版本与变更凭据不一致".into());
         }
     }
     Ok(result)
@@ -222,6 +257,7 @@ fn initialize(root: &Path, examples: bool) -> Checked<()> {
     }
     append("scratch", "随手记", "")?;
     tx.execute_batch(V3)?;
+    upgrade_v4(&tx, root)?;
     sync_dir(&notes)?;
     tx.commit()?;
     drop(db);
@@ -260,6 +296,7 @@ impl Workspace {
             return Err("不能切换到同一知识库的副本".into());
         }
         let mut workspace = Self {
+            index: Default::default(),
             root: root.to_owned(),
             db,
             id,
@@ -278,7 +315,10 @@ impl Workspace {
             if version == 1 {
                 tx.execute_batch(V2)?;
             }
-            tx.execute_batch(V3)?;
+            if version < 3 {
+                tx.execute_batch(V3)?;
+            }
+            upgrade_v4(&tx, root)?;
             if inspect(&tx)? != (VERSION, workspace.id.clone()) {
                 return Err("升级后的工作区校验失败".into());
             }
@@ -539,6 +579,55 @@ mod tests {
                 .exists(params![request, hash])?
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn v3_pending_create_is_recovered_before_the_v4_tables_exist() -> Checked<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("library");
+        let library = legacy(&root)?;
+        let db = connect(&root.join(DB))?;
+        db.execute_batch(V2)?;
+        db.execute_batch(V3)?;
+        let request = "78509430-c91c-4cab-bfcd-ab37514bf570";
+        // Freeze the v3 wire format: a future serializer change must not
+        // silently invalidate an already accepted request.
+        let pending = format!(
+            r#"{{"library":"{library}","requestId":"{request}","base":1,"action":"create","title":"子页","parent":"scratch"}}"#
+        );
+        let hash = digest(pending.as_bytes());
+        let child = format!("n{}", &hash[..32]);
+        db.execute(
+            "INSERT INTO tree_operations VALUES(?,?,'create',?,2,?)",
+            params![request, hash, child, pending],
+        )?;
+        drop(db);
+
+        let mut ws = Workspace::open(&root, None)?;
+        assert_eq!(ws.tree_version()?, 2);
+        let pages = ws.pages()?;
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[1].id, child);
+        assert_eq!(pages[1].parent.as_deref(), Some("scratch"));
+        assert!(fs::read(root.join(format!("notes/{child}.md")))?.is_empty());
+        let receipt = ws.change_tree(serde_json::from_str(&pending)?).unwrap();
+        assert_eq!(serde_json::to_value(receipt)?["id"], child);
+        assert_eq!(ws.tree_version()?, 2);
+        let path = dir
+            .path()
+            .join("library.backups")
+            .read_dir()?
+            .next()
+            .unwrap()?
+            .path();
+        let snapshot = connect(&path)?;
+        assert_eq!(inspect(&snapshot)?, (3, library));
+        assert!(
+            snapshot
+                .prepare("SELECT 1 FROM tree_operations WHERE request=? AND pending IS NULL")?
+                .exists([request])?
+        );
         Ok(())
     }
 

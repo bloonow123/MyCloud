@@ -2,6 +2,7 @@
 import { computed, onDeactivated, onUnmounted, ref, shallowRef } from 'vue'
 import { ArrowLeft, RotateCcw, X } from '@lucide/vue'
 import { account, authorized } from './access'
+import { desktopCall, desktopLibrary } from './desktop/api'
 import type { Backlink } from './session'
 import type { Change, PageTreeState } from './tree'
 
@@ -16,7 +17,10 @@ type Extraction = Preview & Section & { blocked:string|null }
 type Removed = { id:string; title:string; parent:string|null; deletedAt:string; revision:number }
 type Trash = { treeVersion:number; notes:Removed[] }
 
-const props = defineProps<{tree:PageTreeState; unsafe:ReadonlySet<string>}>()
+type OrganizeTree = Pick<PageTreeState,'notes'|'byId'|'version'|'busy'|'refresh'|'path'> & {
+  submit(change:Change,base:number):Promise<{id:string}|undefined>
+}
+const props = defineProps<{tree:OrganizeTree; unsafe:ReadonlySet<string>}>()
 const emit = defineEmits<{active:[value:boolean]; completed:[change:Change,id:string]}>()
 const { notes, byId, version, busy, submit } = props.tree
 const modal = ref<HTMLDialogElement>()
@@ -59,7 +63,15 @@ function dismiss() {
 onDeactivated(dismiss)
 onUnmounted(()=>request?.abort())
 
-async function read<T>(path:string, signal:AbortSignal):Promise<T> {
+async function read<T>(op:'trash'|'targets'|'deletion'|'extraction',signal:AbortSignal,id?:string,start?:number):Promise<T> {
+  const library=desktopLibrary.value
+  if (library) {
+    const data=await desktopCall<T>(library,'organize.'+op,{id,start})
+    signal.throwIfAborted()
+    return data
+  }
+  const path=op==='trash' ? '/api/trash'
+    : '/api/notes/'+encodeURIComponent(id!)+'/'+op+(start===undefined?'':'?start='+start)
   const response = await authorized(path,{signal:AbortSignal.any([signal,AbortSignal.timeout(15000)])})
   const data = await response.json()
   signal.throwIfAborted()
@@ -84,39 +96,39 @@ async function load(recheck=false) {
     }
     if (task.mode==='trash') {
       restoring.value = undefined
-      trash.value = await read<Trash>('/api/trash',signal)
+      trash.value = await read<Trash>('trash',signal)
       return
     }
-    const api = '/api/notes/'+encodeURIComponent(task.id)
     if (task.mode==='delete') {
-      const info = await read<Deletion>(api+'/deletion',signal)
+      const info = await read<Deletion>('deletion',signal,task.id)
       if (info.id!==task.id) throw new Error('页面已变化。')
       deletion.value = info
       parent.value = info.children.length ? undefined : null
       return
     }
     if (!source.value || recheck) {
-      const document = await read<Source>(api+'/targets',signal)
+      const document = await read<Source>('targets',signal,task.id)
       if (document.id!==task.id) throw new Error('页面已变化。')
       source.value = document
       start.value = sections.value.find(s=>s.start===start.value)?.start ?? sections.value[0]?.start
     }
     const selected = sections.value.find(s=>s.start===start.value)
     if (!selected) return
-    const info = await read<Extraction>(api+'/extraction?start='+selected.start,signal)
+    const info = await read<Extraction>('extraction',signal,task.id,selected.start)
     if (info.id!==task.id || info.revision!==source.value.revision ||
         info.start!==selected.start || info.end!==selected.end) throw new Error('正文或章节范围已变化。')
     extraction.value = info
     title.value = info.label
   } catch (e) {
-    if (!signal.aborted) error.value = e instanceof Error && e.name==='Error' ? e.message : '无法核对，请检查网络。'
+    if (!signal.aborted) error.value = e instanceof Error && e.name==='Error' ? e.message :
+      desktopLibrary.value ? '无法核对，请检查知识库。' : '无法核对，请检查网络。'
   } finally {
     if (!signal.aborted) loading.value = false
   }
 }
 
 function open(task:Intent) {
-  if (modal.value?.open || !account.value) return
+  if (modal.value?.open || !(account.value || desktopLibrary.value)) return
   intent.value = task
   start.value = undefined
   loading.value = false
@@ -156,7 +168,7 @@ async function confirm() {
   if (!change || base.value===undefined) return
   try {
     const result = await submit(change,base.value)
-    if (task!==intent.value || !account.value) return
+    if (task!==intent.value || !(account.value || desktopLibrary.value)) return
     dismiss()
     if (result) emit('completed',change,result.id)
   } catch (e) {

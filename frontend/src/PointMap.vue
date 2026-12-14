@@ -31,6 +31,38 @@ const groups=computed(()=>clouds(coasts.value.groups,colors))
 const regionEdges=computed(()=>connections(layout.value,'region'))
 const groupEdges=computed(()=>connections(layout.value,'group'))
 const pointEdges=computed(()=>connections(layout.value,'point'))
+// Index by endpoint once per layout, not once per wheel or pointer event.
+// Sort the small visible subset by original draw order to preserve hit priority.
+const incident=computed(()=>{
+  const byId=new Map<string,number[]>()
+  pointEdges.value.forEach((edge,index)=>{
+    for (const id of [edge.from,edge.to]) {
+      const list=byId.get(id)
+      if (list) list.push(index)
+      else byId.set(id,[index])
+    }
+  })
+  return byId
+})
+function visibleEdges(centers:Map<string,Position>,focus?:string) {
+  const all=pointEdges.value
+  if (all.length<256) return all
+  const visible=new Set<number>()
+  if (centers.size<=120) {
+    for (const id of centers.keys()) {
+      for (const index of incident.value.get(id) ?? []) {
+        const edge=all[index]
+        if (edge.from===id && centers.has(edge.to)) visible.add(index)
+      }
+    }
+  }
+  if (focus) for (const index of incident.value.get(focus) ?? []) visible.add(index)
+  if (hovered?.edge) {
+    const index=all.indexOf(hovered.edge)
+    if (index>=0) visible.add(index)
+  }
+  return [...visible].sort((a,b)=>a-b).map(i=>all[i])
+}
 function edges(level:Layer) {
   return level==='region' ? regionEdges.value : level==='group' ? groupEdges.value : pointEdges.value
 }
@@ -188,6 +220,9 @@ let hits:Hit[]=[]
 let hovered:Hit|undefined
 let tracedArea:string|undefined
 const font = '"Segoe UI","Microsoft YaHei UI",sans-serif'
+// A pan changes positions but not the text metrics. Bound the cache to one zoom.
+let labelScale=0
+const pointLabels=new Map<string,{text:string;width:number}>()
 function draw(now:number) {
   frame=0
   advance(now)
@@ -272,9 +307,12 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
   if (grouped) {
     for (const area of areas) centers.set(area.id,project(area))
   } else {
+    const {x:cx,y:cy}=view.value
     for (const [id,dot] of dots) {
-      const p=project(dot)
-      if (visible(p.x,p.y,130,94)) centers.set(id,p)
+      const x=width/2+(dot.x-cx)*z
+      if (x<=-130 || x>=width+130) continue
+      const y=(height-44)/2+(dot.y-cy)*z
+      if (y>-94 && y<height+94) centers.set(id,{x,y})
     }
   }
   const painted:Hit[]=[]
@@ -282,7 +320,7 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
   // inspected through the complete citation list.
   const occupied:Position[]=[]
   if (grouped) for (const p of centers.values()) occupied.push(p)
-  for (const edge of edgesHere) {
+  for (const edge of grouped ? edgesHere : visibleEdges(centers,focus)) {
     if (edge.from===edge.to) continue
     const active=edge.from===focus || edge.to===focus || hovered?.edge===edge
     if (active) {nearby.add(edge.from);nearby.add(edge.to)}
@@ -384,6 +422,7 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
       painted.push({x,y,w:w/2,h:count?26:14,title:area.name+' · 点击展开',area,id:area.id})
     }
   } else {
+    if (labelScale!==z) {labelScale=z;pointLabels.clear()}
     const drawPoint=(id:string,pos:Position)=>{
       const {point}=dots.get(id)!
       const {x,y}=pos, match=props.matches?.has(id), active=id===focus || id===props.selected
@@ -399,11 +438,17 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
         return
       }
       ctx.font=(active?'600 ':'500 ')+Math.max(12,Math.min(16,14*z))+'px '+font
-      const text=label(point.name,Math.min(184,z*126))
+      let metrics=active?undefined:pointLabels.get(id)
+      if (!metrics) {
+        const text=label(point.name,Math.min(184,z*126))
+        metrics={text,width:ctx.measureText(text).width}
+        if (!active) pointLabels.set(id,metrics)
+      }
+      const {text}=metrics
       ctx.lineWidth=4;ctx.lineJoin='round';ctx.strokeStyle='#fafaf4'
       ctx.strokeText(text,x,y+radius+16);ctx.fillStyle=active?'#134e84':'#243f3d'
       ctx.fillText(text,x,y+radius+16)
-      painted.push({id,x,y:y+10,w:Math.max(18,ctx.measureText(text).width/2+4),h:30,title:point.name})
+      painted.push({id,x,y:y+10,w:Math.max(18,metrics.width/2+4),h:30,title:point.name})
     }
     for (const [id,pos] of centers) if (id!==focus && id!==props.selected) drawPoint(id,pos)
     if (props.selected && props.selected!==focus && centers.has(props.selected)) drawPoint(props.selected,centers.get(props.selected)!)
@@ -518,6 +563,7 @@ function clearHover() {
 function cancel() {drag=undefined;clearHover()}
 
 watch([()=>props.points,props.tree.notes],()=>{
+  pointLabels.clear()
   const hadFocus=!!selected()
   tracedArea=undefined
   layout.value=layoutPoints(props.points,props.tree,layout.value)
