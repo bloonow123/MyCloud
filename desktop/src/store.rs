@@ -35,8 +35,11 @@ pub struct Note {
 
 #[derive(Serialize)]
 pub struct Page {
-    id: String,
-    title: String,
+    pub id: String,
+    pub title: String,
+    pub parent: Option<String>,
+    pub position: i64,
+    pub revision: i64,
 }
 
 #[derive(Deserialize)]
@@ -112,7 +115,7 @@ fn fingerprint(
     ))?))
 }
 
-fn request_valid(request: &str) -> bool {
+pub(crate) fn request_valid(request: &str) -> bool {
     Uuid::parse_str(request).is_ok_and(|uuid| uuid.to_string() == request)
 }
 
@@ -224,8 +227,14 @@ pub fn verify_documents(ws: &Workspace) -> Checked<()> {
         let data = read_image(&ws.root.join("notes/assets").join(&name), &name)?;
         sizes.insert(name, data.len());
     }
-    for page in ws.pages()? {
-        let (_, text) = document(ws, &page.id)?;
+    // Verification also runs before older workspaces have tree columns.
+    let mut notes = ws.db.prepare("SELECT id,title FROM notes")?;
+    for row in notes.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, title) = row?;
+        if title.trim().is_empty() {
+            return Err("页面标题无效".into());
+        }
+        let (_, text) = document(ws, &id)?;
         let mut size = text.len();
         for name in images(&text)? {
             count_image(
@@ -238,15 +247,26 @@ pub fn verify_documents(ws: &Workspace) -> Checked<()> {
 }
 
 impl Workspace {
+    pub fn tree_version(&self) -> Checked<i64> {
+        Ok(self.db.query_row(
+            "SELECT tree_version FROM library WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn pages(&self) -> Checked<Vec<Page>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT id,title FROM notes ORDER BY rowid")?;
+        let mut stmt = self.db.prepare(
+            "SELECT id,title,parent,position,revision FROM notes ORDER BY parent,position,id",
+        )?;
         let pages = stmt
             .query_map([], |r| {
                 Ok(Page {
                     id: r.get(0)?,
                     title: r.get(1)?,
+                    parent: r.get(2)?,
+                    position: r.get(3)?,
+                    revision: r.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -283,6 +303,13 @@ impl Workspace {
     }
 
     fn receipt(&self, request: &Save, verified: &Verified) -> Checked<Option<Receipt>> {
+        if self
+            .db
+            .prepare("SELECT 1 FROM tree_operations WHERE request=?")?
+            .exists([&request.request_id])?
+        {
+            return Err("该操作标识已用于页面变更".into());
+        }
         let record = self
             .db
             .query_row(
@@ -424,6 +451,9 @@ impl Workspace {
 
     pub fn recover(&mut self) -> Checked<()> {
         self.check()?;
+        if self.version >= 3 {
+            crate::tree::recover(self)?;
+        }
         let pending = self
             .db
             .query_row(

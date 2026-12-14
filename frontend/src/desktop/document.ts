@@ -65,7 +65,9 @@ const storageWarning='无法更新本机草稿，未保存的输入可能只在�
 
 export async function openDocument(library:string, id:PageId, drafts=draft) {
   let warning=''
+  let readable=true
   let recovery=await drafts(library,id).catch(()=>{
+    readable=false
     warning='无法读取本机草稿，退出前请先手动保存。'
     return undefined
   })
@@ -90,14 +92,15 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
   let saved=await invoke<Note>('read_note',{library,id})
   let current:Text|undefined
   let timer:number|undefined
-  let writeSequence=0
+  let lastWrite:Promise<unknown>=Promise.resolve()
+  let discarding=false
   const page=shallowReactive({
     id, revision:saved.revision, assets:saved.assets.slice(),
     get text(){ return current?.toString() ?? saved.text },
     get pending(){ return !!pending.value },
     dirty:false, writing:false, draftSaved:false, error:warning,
     retry, recovery:!pending.value && recovery?.text===saved.text ? undefined : recovery,
-    edit, save, flush,
+    edit, save, flush, discard,
   })
 
   // Keep CodeMirror's immutable document until a draft or Ctrl+S needs bytes.
@@ -114,31 +117,69 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     return {id, revision:saved.revision, text, assets:page.assets.filter(a=>text.includes('assets/'+a.name))}
   }
 
+  // A close or discard must commit after every older write for this slot.
+  // A failed write must not block the next attempt.
+  function persist(buffer:Draft|null) {
+    const write=()=>{
+      // A failed read is not proof that no earlier pending save exists.
+      if (!readable) throw new Error('原草稿未能读取')
+      return drafts(library,id,buffer)
+    }
+    lastWrite=lastWrite.then(write,write)
+    return lastWrite
+  }
+
   async function flush() {
     window.clearTimeout(timer)
     timer=undefined
-    if (page.recovery) return
-    const sequence=++writeSequence
+    if (page.recovery || discarding) return
     const version=current
     const note=snapshot()
     page.dirty=!!pending.value || note.text!==saved.text
     const buffer=page.dirty ? {...note,pending:pending.value} : null
+    const write=persist(buffer)
     try {
-      await drafts(library,id,buffer)
-      if (sequence===writeSequence && version===current) {
+      await write
+      if (write===lastWrite && version===current) {
         page.draftSaved=!!buffer
         if (page.error===storageWarning) page.error=''
       }
     } catch {
-      if (sequence===writeSequence) {
+      if (write===lastWrite && version===current) {
         page.draftSaved=false
         page.error=storageWarning
       }
     }
   }
 
+  async function discard() {
+    if (page.writing || pending.value || discarding) throw new Error('操作尚未完成，不能丢弃草稿。')
+    discarding=true
+    const version=current
+    window.clearTimeout(timer)
+    timer=undefined
+    try {
+      await persist(null)
+    } catch {
+      page.error='无法清除本机草稿，请保留当前页面后重试。'
+      throw new Error(page.error)
+    } finally {
+      discarding=false
+    }
+    if (version!==current) {
+      await flush()
+      throw new Error('输入已变化，请重新确认是否丢弃。')
+    }
+    current=undefined
+    page.recovery=undefined
+    page.assets=saved.assets.slice()
+    page.dirty=false
+    page.draftSaved=false
+    page.error=''
+  }
+
   async function save() {
-    if (!page.dirty || page.writing || page.recovery) return
+    if (!page.dirty || page.writing || page.recovery || discarding) return
     page.writing=true
     page.error=''
     const retry=page.retry

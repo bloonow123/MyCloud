@@ -7,12 +7,13 @@ import {
 } from '@lucide/vue'
 
 import type { Page } from './tree'
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   notes: readonly Page[]
   active?: string
   dirty: ReadonlySet<string>
   busy: boolean
-}>()
+  allowOrganize?: boolean
+}>(), { allowOrganize:true })
 const emit = defineEmits<{
   select: [id: string]
   refresh: []
@@ -103,8 +104,10 @@ onDeactivated(() => { menu.value = undefined })
               <button @click="emit('move', page.id)"><FolderInput/>移动到…</button>
               <button :disabled="first" @click="emit('reorder', page.id, -1)"><ArrowUp/>上移</button>
               <button :disabled="last" @click="emit('reorder', page.id, 1)"><ArrowDown/>下移</button>
-              <button @click="emit('organize','extract',page.id)"><FileOutput/>提取章节</button>
-              <button class="remove" @click="emit('organize','delete',page.id)"><Trash2/>删除页面</button>
+              <template v-if="allowOrganize">
+                <button @click="emit('organize','extract',page.id)"><FileOutput/>提取章节</button>
+                <button class="remove" @click="emit('organize','delete',page.id)"><Trash2/>删除页面</button>
+              </template>
             </div>
           </QMenu>
         </button>

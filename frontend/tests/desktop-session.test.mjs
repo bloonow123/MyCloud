@@ -9,7 +9,7 @@ const receipt=({library,id,requestId,base})=>({library,id,requestId,revision:bas
 
 // Exercise the same Vue session as WebView2. The backend and the durable
 // draft slot are controlled independently to interrupt different save steps.
-function setup(t,handle) {
+function setup(t,handle,beforeWrite) {
   globalThis.window={setTimeout,clearTimeout}
   t.after(()=>{clearMocks();delete globalThis.window})
   const slots=new Map()
@@ -18,15 +18,16 @@ function setup(t,handle) {
   async function drafts(library,id,value) {
     const key=library+'/'+id
     if (value===undefined) return structuredClone(slots.get(key))
+    if (beforeWrite) await beforeWrite(value)
     if (value===null) slots.delete(key)
     else slots.set(key,structuredClone(value))
   }
   mockIPC(async(cmd,args)=>{
-    if (cmd==='read_note') return structuredClone(note)
+    if (cmd==='read_note') return structuredClone({...note,id:args.id})
     if (cmd==='save_note') writes.push(structuredClone(args.request))
     return handle(cmd,args.request)
   })
-  return {note,writes,open:(library='home')=>openDocument(library,note.id,drafts),
+  return {note,writes,open:(library='home',id=note.id)=>openDocument(library,id,drafts),
     draft:()=>slots.get('home/scratch')}
 }
 
@@ -43,6 +44,7 @@ test('desktop: pending request is durable before submission, later edits survive
   const saving=page.save()
   const snapshot=await started.promise
   assert.deepEqual(snapshot.pending.request,lib.writes[0])
+  await assert.rejects(page.discard(),/不能丢弃/)
   edit(page,'追加输入')
   await page.save()
   finish.resolve()
@@ -66,6 +68,7 @@ test('desktop: lost confirmation across restart isolates libraries and retains o
   edit(page,'已提交')
   await page.save()
   assert.equal(page.pending,true)
+  await assert.rejects(page.discard(),/不能丢弃/)
   edit(page,'未提交的后续内容')
   await page.flush()
   const other=await lib.open('elsewhere')
@@ -137,5 +140,98 @@ test('desktop: neither a failed lookup nor a damaged local request allows a fres
   assert.equal(reopened.pending,true)
   assert.match(reopened.error,/已损坏/)
   assert.equal(reopened.recovery.text,'请求正文')
+  await assert.rejects(reopened.discard(),/不能丢弃/)
+  assert.equal(lib.draft().pending.request.text,'损坏')
   assert.equal(lib.writes.length,1)
+})
+
+test('desktop: closing with a draft waits for older writes and keeps only this page’s latest images',async t=>{
+  const started=Promise.withResolvers()
+  const finish=Promise.withResolvers()
+  const lib=setup(t,assert.fail,async draft=>{
+    if (draft?.text==='较旧草稿') {
+      started.resolve()
+      await finish.promise
+    }
+  })
+  const page=await lib.open()
+  edit(page,'较旧草稿')
+  const older=page.flush()
+  await started.promise
+  const image={name:'image.png',data:'AA=='}
+  edit(page,'![图片](assets/image.png)',image)
+  const closing=page.flush()
+  const other=await lib.open('home','second')
+  edit(other,'另一页的输入')
+  await other.flush()
+  assert.equal(page.draftSaved,false)
+  finish.resolve()
+  await Promise.all([older,closing])
+  assert.equal(page.draftSaved,true)
+  const reopened=await lib.open()
+  assert.equal(reopened.text,'原文')
+  assert.deepEqual(reopened.recovery.assets,[image])
+  await reopened.discard()
+  assert.equal(reopened.recovery,undefined)
+  assert.equal((await lib.open()).recovery,undefined)
+  assert.equal((await lib.open('home','second')).recovery.text,'另一页的输入')
+  assert.equal(lib.writes.length,0)
+})
+
+test('desktop: discard drains an in-flight write without resurrecting the discarded draft',async t=>{
+  const started=Promise.withResolvers()
+  const finish=Promise.withResolvers()
+  const lib=setup(t,assert.fail,async draft=>{
+    if (draft) {
+      started.resolve()
+      await finish.promise
+    }
+  })
+  const page=await lib.open()
+  edit(page,'![图片](assets/image.png)',{name:'image.png',data:'AA=='})
+  const older=page.flush()
+  await started.promise
+  const closing=page.discard()
+  finish.resolve()
+  await Promise.all([older,closing])
+  assert.equal(page.text,'原文')
+  assert.deepEqual(page.assets,[])
+  assert.equal(page.dirty,false)
+  assert.equal((await lib.open()).recovery,undefined)
+  assert.equal(lib.writes.length,0)
+})
+
+test('desktop: a failed draft removal keeps the recovery choice and permits another attempt',async t=>{
+  let fail=true
+  const lib=setup(t,assert.fail,draft=>{
+    if (draft===null && fail) throw new Error('删除失败')
+  })
+  const page=await lib.open()
+  edit(page,'尚未保存')
+  await page.flush()
+  const reopened=await lib.open()
+  await assert.rejects(reopened.discard(),/无法清除/)
+  assert.equal(reopened.recovery.text,'尚未保存')
+  assert.equal(lib.draft().text,'尚未保存')
+  fail=false
+  await reopened.discard()
+  assert.equal(lib.draft(),undefined)
+  assert.equal(lib.writes.length,0)
+})
+
+test('desktop: an unreadable slot is not erased or overwritten by a later flush',async t=>{
+  setup(t,assert.fail)
+  const writes=[]
+  const page=await openDocument('home','scratch',async(_library,_id,value)=>{
+    if (value===undefined) throw new Error('读取中断')
+    writes.push(value)
+  })
+  assert.match(page.error,/无法读取/)
+  await page.flush()
+  edit(page,'只在内存中的文字')
+  await page.flush()
+  assert.equal(page.draftSaved,false)
+  assert.equal(page.dirty,true)
+  assert.equal(page.text,'只在内存中的文字')
+  assert.deepEqual(writes,[])
 })

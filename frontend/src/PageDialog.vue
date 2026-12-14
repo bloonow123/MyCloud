@@ -5,7 +5,11 @@ import type { Change, PageTreeState } from './tree'
 
 type Form = { kind:'create'; parent:string|null; link?:boolean }
   | { kind:'rename'|'move'; id:string }
-const props = defineProps<{tree:PageTreeState}>()
+type Edit = Extract<Change,{action:'create'|'rename'|'move'}>
+type DialogTree = Pick<PageTreeState,'notes'|'byId'|'path'|'version'|'busy'> & {
+  submit(change:Edit, base:number): Promise<{id:string}|undefined>
+}
+const props = defineProps<{tree:DialogTree}>()
 const emit = defineEmits<{ active:[value:boolean]; created:[id:string,link:boolean] }>()
 const { notes, byId, path, submit, busy } = props.tree
 const modal = ref<HTMLDialogElement>()
@@ -43,7 +47,7 @@ async function confirm() {
   if (busy.value) return
   const f = form.value
   const text = title.value.trim()
-  let change: Change
+  let change: Edit
   switch (f.kind) {
     case 'create': change = {action:'create',parent:f.parent,title:text}; break
     case 'rename': change = {action:'rename',id:f.id,title:text}; break

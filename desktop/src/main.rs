@@ -3,6 +3,7 @@
 mod files;
 mod samples;
 mod store;
+mod tree;
 mod workspace;
 
 use files::Checked;
@@ -14,6 +15,7 @@ use std::{
 use store::{Failure, Note, Page, Receipt, Save};
 use tauri::{State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
+use tree::{Change, TreeReceipt};
 use workspace::Workspace;
 
 #[derive(Deserialize, Clone, Copy)]
@@ -25,10 +27,12 @@ enum Action {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Library {
     id: String,
     name: String,
     pages: Vec<Page>,
+    tree_version: i64,
 }
 
 fn describe(ws: &Workspace) -> Checked<Library> {
@@ -41,6 +45,7 @@ fn describe(ws: &Workspace) -> Checked<Library> {
             .to_string_lossy()
             .into_owned(),
         pages: ws.pages()?,
+        tree_version: ws.tree_version()?,
     })
 }
 
@@ -76,7 +81,14 @@ impl Desktop {
 fn current_library(state: State<'_, Desktop>) -> Result<Option<Library>, String> {
     state
         .active()
-        .and_then(|guard| guard.as_ref().map(describe).transpose())
+        .and_then(|mut guard| {
+            let Some(ws) = guard.as_mut() else {
+                return Ok(None);
+            };
+            // A WebView reload can interrupt a tree command without closing the library.
+            ws.recover()?;
+            describe(ws).map(Some)
+        })
         .map_err(store::describe)
 }
 
@@ -107,6 +119,45 @@ fn select_library(
         .select(current.as_deref(), action, &root)
         .map(Some)
         .map_err(store::describe)
+}
+
+#[tauri::command(async)]
+fn read_tree(state: State<'_, Desktop>, library: String) -> Result<TreeSnapshot, String> {
+    let mut guard = state.active().map_err(store::describe)?;
+    let ws = guard
+        .as_mut()
+        .filter(|w| w.id == library)
+        .ok_or("知识库已切换")?;
+    ws.recover().map_err(store::describe)?;
+    Ok(TreeSnapshot {
+        library,
+        tree_version: ws.tree_version().map_err(store::describe)?,
+        notes: ws.pages().map_err(store::describe)?,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TreeSnapshot {
+    library: String,
+    tree_version: i64,
+    notes: Vec<Page>,
+}
+
+#[tauri::command(async)]
+fn change_tree(state: State<'_, Desktop>, request: Change) -> Result<TreeReceipt, Failure> {
+    let mut guard = state.active().map_err(|_| Failure::unknown())?;
+    let ws = guard
+        .as_mut()
+        .ok_or_else(|| Failure::rejected("未打开知识库".into()))?;
+    ws.change_tree(request)
+}
+
+#[tauri::command(async)]
+fn lookup_tree(state: State<'_, Desktop>, request: Change) -> Result<Option<TreeReceipt>, String> {
+    let mut guard = state.active().map_err(store::describe)?;
+    let ws = guard.as_mut().ok_or("未打开知识库")?;
+    ws.lookup_tree(&request).map_err(store::describe)
 }
 
 #[tauri::command(async)]
@@ -142,6 +193,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             current_library,
             select_library,
+            read_tree,
+            change_tree,
+            lookup_tree,
             read_note,
             save_note,
             lookup_save

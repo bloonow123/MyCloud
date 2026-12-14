@@ -10,7 +10,7 @@ use std::{
 const DB: &str = "mycloud.sqlite3";
 const LOCK: &str = ".writer";
 const APPLICATION: i64 = 0x4d434c44; // MCLD, distinct from the Web and D1 libraries.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 const V1: &str = "
     CREATE TABLE library(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL
@@ -30,12 +30,29 @@ const V2: &str = "
     );
     CREATE UNIQUE INDEX one_pending ON operations((1)) WHERE pending IS NOT NULL;
     PRAGMA user_version=2;";
+const V3: &str = "
+    ALTER TABLE library ADD COLUMN tree_version INTEGER NOT NULL DEFAULT 1 CHECK(tree_version>0);
+    ALTER TABLE notes ADD COLUMN parent TEXT REFERENCES notes(id) CHECK(parent IS NOT id);
+    ALTER TABLE notes ADD COLUMN position INTEGER NOT NULL DEFAULT 1 CHECK(position>0);
+    WITH ordered AS MATERIALIZED (
+        SELECT id, row_number() OVER (ORDER BY rowid) AS n FROM notes
+    ) UPDATE notes SET position=(SELECT n FROM ordered WHERE ordered.id=notes.id);
+    CREATE INDEX children ON notes(parent,position);
+    CREATE UNIQUE INDEX sibling_titles ON notes(ifnull(parent,''),title);
+    CREATE TABLE tree_operations(
+        request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
+        action TEXT NOT NULL CHECK(action IN ('create','rename','move')),
+        note TEXT NOT NULL, tree_version INTEGER NOT NULL UNIQUE, pending TEXT
+        CHECK(pending IS NULL OR action='create')
+    );
+    CREATE UNIQUE INDEX one_tree_pending ON tree_operations((1)) WHERE pending IS NOT NULL;
+    PRAGMA user_version=3;";
 
 pub(crate) struct Workspace {
     pub root: PathBuf,
     pub db: Connection,
     pub id: String,
-    version: i64,
+    pub(crate) version: i64,
     files: [FileKey; 2],
     _writer: File,
 }
@@ -148,10 +165,33 @@ fn inspect(db: &Connection) -> Checked<(i64, String)> {
         return Err("工作区完整性检查未通过".into());
     }
     db.prepare("SELECT name FROM assets LIMIT 0")?;
-    if result.0 == 2 {
+    if result.0 >= 2 {
         db.prepare("SELECT request,fingerprint,note,revision,pending FROM operations LIMIT 0")?;
         if !db.prepare("SELECT 1 FROM pragma_index_list('operations') WHERE name='one_pending' AND [unique] AND partial")?.exists([])? {
             return Err("保存凭据索引不完整".into());
+        }
+    }
+    if result.0 >= 3 {
+        db.prepare("SELECT request,fingerprint,action,note,tree_version,pending FROM tree_operations LIMIT 0")?;
+        // A parent reference can exist and still be part of a disconnected cycle.
+        let valid: bool = db.query_row(
+            "WITH RECURSIVE reachable(id) AS (
+               SELECT id FROM notes WHERE parent IS NULL
+               UNION ALL SELECT n.id FROM notes n JOIN reachable r ON n.parent=r.id
+             )
+             SELECT (SELECT count(*) FROM reachable)=(SELECT count(*) FROM notes)
+               AND NOT EXISTS (SELECT 1 FROM notes GROUP BY parent
+                 HAVING min(position)<>1 OR max(position)<>count(*) OR count(DISTINCT position)<>count(*))
+               AND NOT EXISTS (SELECT 1 FROM operations JOIN tree_operations USING(request))
+               AND (SELECT tree_version FROM library WHERE singleton=1)
+                   = coalesce((SELECT max(tree_version) FROM tree_operations WHERE pending IS NULL),1)
+               AND (SELECT count(*) FROM operations WHERE pending IS NOT NULL)
+                   + (SELECT count(*) FROM tree_operations WHERE pending IS NOT NULL) <= 1",
+            [],
+            |r| r.get(0),
+        )?;
+        if !valid {
+            return Err("页面树或变更凭据不一致，请保留原库".into());
         }
     }
     Ok(result)
@@ -181,6 +221,7 @@ fn initialize(root: &Path, examples: bool) -> Checked<()> {
         append("long", "数值计算手记", &samples::long_sample())?;
     }
     append("scratch", "随手记", "")?;
+    tx.execute_batch(V3)?;
     sync_dir(&notes)?;
     tx.commit()?;
     drop(db);
@@ -226,21 +267,23 @@ impl Workspace {
             files,
             _writer: writer,
         };
-        if version == 1 {
-            // V1 had no publication intents. The sole upgrade adds an empty
-            // receipt table, so validate the documents before touching SQLite.
-            store::verify_documents(&workspace)?;
+        // Resolve accepted writes using the old schema before taking a snapshot.
+        if version >= 2 {
+            workspace.recover()?;
+        }
+        store::verify_documents(&workspace)?;
+        if version < VERSION {
             workspace.backup()?;
             let tx = workspace.db.transaction()?;
-            tx.execute_batch(V2)?;
+            if version == 1 {
+                tx.execute_batch(V2)?;
+            }
+            tx.execute_batch(V3)?;
             if inspect(&tx)? != (VERSION, workspace.id.clone()) {
                 return Err("升级后的工作区校验失败".into());
             }
             tx.commit()?;
             workspace.version = VERSION;
-        } else {
-            workspace.recover()?;
-            store::verify_documents(&workspace)?;
         }
         Ok(workspace)
     }
@@ -255,7 +298,7 @@ impl Workspace {
         let nonce: String = self
             .db
             .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
-        let stem = format!("before-v1-{nonce}");
+        let stem = format!("before-v{}-{nonce}", self.version);
         let part = folder.join(format!("{stem}.part"));
         create(&part, &[])?;
         let mut saved = connect(&part)?;
@@ -391,7 +434,7 @@ mod tests {
         let root = dir.path().join("library");
         legacy(&root)?;
         let path = root.join(DB);
-        for (app, version) in [(APPLICATION, 3), (0x4d434431, 1), (0x4d59434c, 1)] {
+        for (app, version) in [(APPLICATION, VERSION + 1), (0x4d434431, 1), (0x4d59434c, 1)] {
             let db = connect(&path)?;
             db.pragma_update(None, "application_id", app)?;
             db.pragma_update(None, "user_version", version)?;
@@ -426,6 +469,76 @@ mod tests {
             snapshot.query_row("SELECT revision FROM notes", [], |r| r.get::<_, i64>(0))?,
             7
         );
+        Ok(())
+    }
+
+    #[test]
+    fn v2_save_is_finished_before_snapshot_and_tree_upgrade() -> Checked<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("library");
+        let id = legacy(&root)?;
+        let notes = root.join("notes");
+        let db = connect(&root.join(DB))?;
+        db.execute_batch(V2)?;
+        create(&notes.join("long.md"), b"second")?;
+        db.execute(
+            "INSERT INTO notes VALUES('long','第二篇',1,?)",
+            [digest(b"second")],
+        )?;
+
+        // A D2 save that reached the intent log, but published neither file.
+        let request = "7c519a80-f53e-4275-831f-d2c61db73aaa";
+        let batch = "a".repeat(32);
+        let image = b"GIF89a-test";
+        let name = format!("{}.gif", digest(image));
+        let text = format!("![图](assets/{name})\r\n");
+        create(&notes.join(format!("assets/.{batch}-{name}")), image)?;
+        create(&notes.join(format!(".{batch}-scratch.md")), text.as_bytes())?;
+        let new = digest(text.as_bytes());
+        let hash = digest(&serde_json::to_vec(&(
+            &id,
+            request,
+            "scratch",
+            7,
+            &new,
+            [&name],
+        ))?);
+        let plan = serde_json::json!({
+            "batch":batch, "old":digest(b"legacy\r\n"), "new":new, "supplied":[name]
+        });
+        db.execute(
+            "INSERT INTO operations VALUES(?,?,'scratch',8,?)",
+            params![request, hash, plan.to_string()],
+        )?;
+        drop(db);
+
+        let ws = Workspace::open(&root, None)?;
+        assert_eq!(ws.id, id);
+        assert_eq!(ws.tree_version()?, 1);
+        let pages = ws.pages()?;
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].id, "scratch");
+        assert_eq!(pages[1].id, "long");
+        assert_eq!(fs::read(notes.join("scratch.md"))?, text.as_bytes());
+        assert_eq!(fs::read(notes.join("assets").join(&name))?, image);
+        let path = dir
+            .path()
+            .join("library.backups")
+            .read_dir()?
+            .next()
+            .unwrap()?
+            .path();
+        let snapshot = connect(&path)?;
+        assert_eq!(inspect(&snapshot)?, (2, id));
+        for db in [&snapshot, &ws.db] {
+            assert!(
+                db.prepare(
+                    "SELECT 1 FROM operations JOIN notes ON notes.id=operations.note
+                 WHERE request=? AND fingerprint=? AND pending IS NULL AND notes.revision=8",
+                )?
+                .exists(params![request, hash])?
+            );
+        }
         Ok(())
     }
 

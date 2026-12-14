@@ -15,6 +15,7 @@ export default defineConfig(({mode})=>({
           groups: [
             { name: 'math', test: /node_modules[/\\]katex[/\\]/ },
             { name: 'syntax', test: /node_modules[/\\]@lezer[/\\]/ },
+            { name: 'editor', test: /node_modules[/\\]@codemirror[/\\]/ },
           ],
         },
       },
