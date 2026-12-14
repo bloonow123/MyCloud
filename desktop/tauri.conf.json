@@ -1,7 +1,7 @@
 {
   "$schema": "../frontend/node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "MyCloud D1",
-  "identifier": "com.my-cloud.desktop.d1",
+  "productName": "MyCloud",
+  "identifier": "com.my-cloud.desktop",
   "build": {
     "beforeBuildCommand": { "cwd": "../frontend", "script": "npm run build:desktop" },
     "frontendDist": "../frontend/dist-desktop"
@@ -9,7 +9,7 @@
   "app": {
     "windows": [
       {
-        "title": "MyCloud · 桌面验证版",
+        "title": "MyCloud · 本地知识库",
         "width": 1210,
         "height": 806,
         "minWidth": 820,

@@ -1,48 +1,102 @@
 import { invoke } from '@tauri-apps/api/core'
-import { shallowReactive } from 'vue'
+import { shallowReactive, shallowRef } from 'vue'
 import type { Text, ChangeSet } from '@codemirror/state'
 import type { Asset } from '../session'
 
-export const titles = {welcome:'浮点数的有效精度', long:'数值计算手记', scratch:'随手记'}
-export type PageId = keyof typeof titles
+export type PageId = string
 type Note = { id: PageId; revision: number; text: string; assets: Asset[] }
+type Submission = { library:string; id:PageId; requestId:string; base:number; text:string; assets:Asset[] }
+type Pending = { request:Submission; digest:string }
+type Receipt = { library:string; id:PageId; requestId:string; revision:number }
+type Draft = Note & { pending?: Pending }
 
-// D1 has a single, isolated sample library. Its recovery buffer belongs to
-// this WebView profile, never to the published Markdown or a backup.
+// A desktop window is the exclusive writer of its library. Page IDs alone
+// are not unique: two independent libraries can both contain "scratch".
 let database: Promise<IDBDatabase> | undefined
-async function draft(id:PageId, value?:Note|null) {
+async function draft(library:string, id:PageId, value?:Draft|null) {
   database ??= new Promise<IDBDatabase>((resolve,reject)=>{
-    const open=indexedDB.open('mycloud-d1',1)
+    const open=indexedDB.open('mycloud-desktop',1)
     open.onupgradeneeded=()=>open.result.createObjectStore('drafts')
     open.onsuccess=()=>resolve(open.result)
     open.onerror=()=>reject(open.error)
   })
   const db=await database
-  return new Promise<Note|undefined>((resolve,reject)=>{
+  return new Promise<Draft|undefined>((resolve,reject)=>{
     const tx=db.transaction('drafts',value===undefined ? 'readonly' : 'readwrite')
     const store=tx.objectStore('drafts')
-    const read=value===undefined ? store.get(id) : undefined
-    if (value===null) store.delete(id)
-    else if (value) store.put(value,id)
+    const key=[library,id]
+    const read=value===undefined ? store.get(key) : undefined
+    if (value===null) store.delete(key)
+    else if (value) store.put(value,key)
     tx.oncomplete=()=>resolve(read?.result)
     tx.onabort=()=>reject(tx.error)
   })
 }
 
-export async function openDocument(id:PageId) {
-  let saved=await invoke<Note>('read_note',{id})
+async function digest(request:Submission) {
+  const bytes=new TextEncoder().encode(JSON.stringify(request))
+  const hash=await crypto.subtle.digest('SHA-256',bytes)
+  return btoa(String.fromCharCode(...new Uint8Array(hash)))
+}
+
+function checkReceipt(receipt:Receipt, request:Submission) {
+  if (receipt.library!==request.library || receipt.id!==request.id || receipt.requestId!==request.requestId
+      || receipt.revision!==request.base+1) throw new Error('保存凭据与原请求不一致')
+}
+
+async function lookup(library:string, id:PageId, pending:Pending) {
+  const {request}=pending
+  // An intact request is necessary even when the core has no record of it:
+  // otherwise a damaged local copy could become a different, valid edit.
+  if (request.library!==library || request.id!==id || pending.digest!==await digest(request)) {
+    throw new Error('待核保存记录已损坏，不能重试')
+  }
+  const receipt=await invoke<Receipt|null>('lookup_save',{request})
+  if (receipt!==null) checkReceipt(receipt,request)
+  return receipt
+}
+
+function reason(error:unknown) {
+  return error && typeof error==='object' && 'message' in error ? String(error.message) : String(error)
+}
+
+const retryHint='未找到凭据。重试只会提交上次保存的内容，后续输入仍需另存。'
+const storageWarning='无法更新本机草稿，未保存的输入可能只在内存中，请勿直接退出。'
+
+export async function openDocument(library:string, id:PageId, drafts=draft) {
   let warning=''
-  const recovery=await draft(id).catch(()=>{
+  let recovery=await drafts(library,id).catch(()=>{
     warning='无法读取本机草稿，退出前请先手动保存。'
     return undefined
   })
+  const pending=shallowRef(recovery?.pending)
+  let retry=false
+  if (recovery && pending.value) {
+    try {
+      const receipt=await lookup(library,id,pending.value)
+      if (receipt) {
+        recovery=recovery.text===pending.value.request.text ? undefined
+          : {...recovery,revision:receipt.revision,pending:undefined}
+        pending.value=undefined
+        await drafts(library,id,recovery ?? null).catch(()=>{warning=storageWarning})
+      } else {
+        retry=true
+        warning=retryHint
+      }
+    } catch (error) {
+      warning=reason(error)+' · 上次保存尚未核实，请先恢复草稿。'
+    }
+  }
+  let saved=await invoke<Note>('read_note',{library,id})
   let current:Text|undefined
   let timer:number|undefined
+  let writeSequence=0
   const page=shallowReactive({
     id, revision:saved.revision, assets:saved.assets.slice(),
     get text(){ return current?.toString() ?? saved.text },
+    get pending(){ return !!pending.value },
     dirty:false, writing:false, draftSaved:false, error:warning,
-    recovery:recovery?.text===saved.text ? undefined : recovery,
+    retry, recovery:!pending.value && recovery?.text===saved.text ? undefined : recovery,
     edit, save, flush,
   })
 
@@ -60,20 +114,26 @@ export async function openDocument(id:PageId) {
     return {id, revision:saved.revision, text, assets:page.assets.filter(a=>text.includes('assets/'+a.name))}
   }
 
-  async function flush(pending=page.dirty ? snapshot() : null) {
+  async function flush() {
     window.clearTimeout(timer)
     timer=undefined
     if (page.recovery) return
+    const sequence=++writeSequence
     const version=current
-    if (!page.writing && pending?.text===saved.text) {
-      page.dirty=false
-      pending=null
-    }
+    const note=snapshot()
+    page.dirty=!!pending.value || note.text!==saved.text
+    const buffer=page.dirty ? {...note,pending:pending.value} : null
     try {
-      await draft(id,pending)
-      if (version===current) page.draftSaved=!!pending
+      await drafts(library,id,buffer)
+      if (sequence===writeSequence && version===current) {
+        page.draftSaved=!!buffer
+        if (page.error===storageWarning) page.error=''
+      }
     } catch {
-      page.error='无法保存恢复草稿，请先手动保存。'
+      if (sequence===writeSequence) {
+        page.draftSaved=false
+        page.error=storageWarning
+      }
     }
   }
 
@@ -81,21 +141,49 @@ export async function openDocument(id:PageId) {
     if (!page.dirty || page.writing || page.recovery) return
     page.writing=true
     page.error=''
-    const version=current
-    const sent=snapshot()
+    const retry=page.retry
+    page.retry=false
     try {
-      await flush(sent)
-      const assets=sent.assets.filter(item=>!saved.assets.some(a=>a.name===item.name))
-      const result=await invoke<Note>('save_note',{id,base:sent.revision,text:sent.text,assets})
-      if (result.id!==id || result.text!==sent.text) throw new Error('回读的正文与本次保存不一致')
-      saved=result
-      page.revision=saved.revision
-      page.dirty=current!==version
-      page.error=''
-      await flush()
+      let receipt:Receipt|null=null
+      if (pending.value) {
+        receipt=await lookup(library,id,pending.value)
+        if (!receipt && !retry) {
+          page.retry=true
+          page.error=retryHint
+          return
+        }
+      } else {
+        const sent=snapshot()
+        if (sent.text===saved.text) return
+        const assets=sent.assets.filter(item=>!saved.assets.some(a=>a.name===item.name))
+        const request={library,id,requestId:crypto.randomUUID(),base:sent.revision,text:sent.text,assets}
+        pending.value={request,digest:await digest(request)}
+        await flush()
+      }
+      const {request}=pending.value
+      if (!receipt) {
+        try {
+          receipt=await invoke<Receipt>('save_note',{request})
+        } catch (error) {
+          // A lookup failure (even a rejection) cannot settle an earlier write.
+          if (error && typeof error==='object' && 'kind' in error && error.kind==='rejected') {
+            pending.value=undefined
+          }
+          throw error
+        }
+        checkReceipt(receipt,request)
+      }
+      if (receipt.revision>saved.revision) {
+        const assets=[...saved.assets,...request.assets].filter(a=>request.text.includes('assets/'+a.name))
+        saved={id,revision:receipt.revision,text:request.text,assets}
+        page.revision=receipt.revision
+      }
+      pending.value=undefined
     } catch (error) {
-      page.error=String(error)+' · 未确认保存，请保留输入并核对。'
+      page.error=reason(error)+(pending.value ? ' · 未确认保存，请核对原操作。' : '')
     } finally {
+      // Write the latest buffer, not the frozen request: typing continues during IPC.
+      await flush()
       page.writing=false
     }
   }

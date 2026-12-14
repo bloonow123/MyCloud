@@ -4,12 +4,16 @@
 
 ## 桌面验证版
 
-**D1 只用于试写，不要放入正式资料。** 启动 MyCloud D1 即可使用，无需登录、网络服务或 Python。安装包面向 Windows x64 当前用户，运行需要 WebView2。若系统缺少运行时，安装时需联网补装。
+**D2 已支持本地建库和可靠保存，仍用于试写，不要迁入正式资料。** 启动 MyCloud，无需登录、网络服务或 Python。安装包面向 Windows x64 当前用户，运行需要 WebView2。若系统缺少运行时，安装时需联网补装。
 
-- 「浮点数的有效精度」试公式、表格、代码块与源码切换；「数值计算手记」用 `Ctrl+End` 到万行长文末尾；「随手记」可自由输入、粘贴图片。
-- `Ctrl+S` 手动提交到本机，`Ctrl+/` 切换源码，`Ctrl+F` 篇内查找。退出可保留草稿或保存。草稿暂存于此应用的 WebView2 本地配置中，不是正式文件或备份。
-- 「知识云图」使用独立的 5,000 点合成数据，可缩放、拖动、选择、查看引用并返回笔记。云图不随这三篇文章的改动而变化。
-- 首次启动在 `%LOCALAPPDATA%\com.my-cloud.desktop.d1\samples` 建立专属试写库。已有库只重开，不从个人目录导入。D1 不提供任意建库、全局检索、真实知识绑定、同步及整库恢复；不可混用 Web 版数据库或备份命令。
+1. 首次体验建议选「用三篇示例创建新库」，通过系统窗口选择仓库及安装目录之外的本机空文件夹。「新建知识库」只创建一篇空白「随手记」。以后选「打开知识库」，选择含 `mycloud.sqlite3` 的原文件夹。
+2. 在「随手记」输入、粘贴图片，按 `Ctrl+S` 保存，`Ctrl+/` 切换源码，`Ctrl+F` 篇内查找。示例库另有「浮点数的有效精度」、万行长文和 5,000 点合成云图；云图不随试写内容变化。
+3. 在侧栏底部「切换知识库」。未保存的输入只保留在本机草稿中；再次打开原库和原页可手动恢复。取消或选错目录不关闭原库。草稿在当前 WebView2 配置中按库和页面隔离，不是正式文件或备份。
+4. 如出现「核对保存」，先核对原操作。查无凭据时才可点「重试原保存」，后续输入要另行保存。若提示正文被外部修改或文件损坏，先保留完整目录，不要删除锁文件、数据库或暂存文件来强行重开。
+
+正文在 `notes/`，图片在 `notes/assets/`，修订和操作凭据在 SQLite。单篇正文上限 16 MiB，单张图片上限 8 MiB，正文和图片 Base64 合计上限 40 MiB。请勿在库内直接改写或用同步盘双写。升级时生成的同级 `<库名>.backups/` 仅含升级前数据库，不能代替整库备份。
+
+D1 试写库和 Web 库不能由 D2 直接打开，不要对桌面库执行 Web 版备份命令。新建更多页面、页面树与多标签属于 D3，检索和真实引用属于 D4，同步与整库恢复属于 D5。
 
 ### 从源码构建 Windows 版
 
@@ -19,9 +23,10 @@
 npm --prefix frontend ci
 npm --prefix frontend run desktop
 cargo test --release --locked --manifest-path desktop/Cargo.toml --features custom-protocol
+node --test frontend/tests/desktop-session.test.mjs
 ```
 
-直接运行 `desktop\target\release\mycloud.exe`，或使用同目录 `bundle\nsis\` 下的安装包。构建自动生成 `frontend/dist-desktop/`，与旧 Web 版产物分开。只运行 Rust 测试时也要先执行 `npm --prefix frontend run build:desktop` 准备嵌入资源。
+直接运行 `desktop\target\release\mycloud.exe`，或使用同目录 `bundle\nsis\MyCloud_版本号_x64-setup.exe`（不是旧的 MyCloud D1）。构建自动生成 `frontend/dist-desktop/`，与旧 Web 版产物分开。只运行 Rust 测试时也要先执行 `npm --prefix frontend run build:desktop` 准备嵌入资源。
 
 ---
 

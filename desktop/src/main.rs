@@ -1,48 +1,151 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod files;
+mod samples;
 mod store;
+mod workspace;
 
-use std::sync::Mutex;
-use store::{Asset, Note, Store};
-use tauri::{Manager, State};
+use files::Checked;
+use serde::{Deserialize, Serialize};
+use std::{
+    path::Path,
+    sync::{Mutex, MutexGuard},
+};
+use store::{Failure, Note, Page, Receipt, Save};
+use tauri::{State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+use workspace::Workspace;
 
-struct Library(Mutex<Result<Store, String>>);
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+enum Action {
+    Open,
+    Create,
+    Samples,
+}
 
-impl Library {
-    fn with_store(
-        &self,
-        operation: impl FnOnce(&mut Store) -> Result<Note, String>,
-    ) -> Result<Note, String> {
-        let mut guard = self.0.lock().map_err(|_| "工作区发生异常，请重新启动")?;
-        let store = guard.as_mut().map_err(|message| message.clone())?;
-        operation(store)
+#[derive(Serialize)]
+struct Library {
+    id: String,
+    name: String,
+    pages: Vec<Page>,
+}
+
+fn describe(ws: &Workspace) -> Checked<Library> {
+    Ok(Library {
+        id: ws.id.clone(),
+        name: ws
+            .root
+            .file_name()
+            .ok_or("目录名无效")?
+            .to_string_lossy()
+            .into_owned(),
+        pages: ws.pages()?,
+    })
+}
+
+#[derive(Default)]
+struct Desktop(Mutex<Option<Workspace>>);
+
+impl Desktop {
+    fn active(&self) -> Checked<MutexGuard<'_, Option<Workspace>>> {
+        self.0
+            .lock()
+            .map_err(|_| "本机工作区异常，请重新启动".into())
+    }
+
+    fn select(&self, current: Option<&str>, action: Action, folder: &Path) -> Checked<Library> {
+        let mut active = self.active()?;
+        if active.as_ref().map(|w| w.id.as_str()) != current {
+            return Err("工作区已切换，请重新加载".into());
+        }
+        // Keep the old lock and editor valid until the candidate has recovered
+        // and passed the complete library checks.
+        let candidate = match action {
+            Action::Open => Workspace::open(folder, current)?,
+            Action::Create => Workspace::create(folder, false)?,
+            Action::Samples => Workspace::create(folder, true)?,
+        };
+        let info = describe(&candidate)?;
+        *active = Some(candidate);
+        Ok(info)
     }
 }
 
 #[tauri::command(async)]
-fn read_note(library: State<'_, Library>, id: String) -> Result<Note, String> {
-    library.with_store(|store| store.read(&id))
+fn current_library(state: State<'_, Desktop>) -> Result<Option<Library>, String> {
+    state
+        .active()
+        .and_then(|guard| guard.as_ref().map(describe).transpose())
+        .map_err(store::describe)
 }
 
 #[tauri::command(async)]
-fn save_note(
-    library: State<'_, Library>,
-    id: String,
-    base: i64,
-    text: String,
-    assets: Vec<Asset>,
-) -> Result<Note, String> {
-    library.with_store(|store| store.save(&id, base, &text, assets))
+fn select_library(
+    window: WebviewWindow,
+    state: State<'_, Desktop>,
+    current: Option<String>,
+    action: Action,
+) -> Result<Option<Library>, String> {
+    let title = match action {
+        Action::Open => "打开本地知识库",
+        Action::Create => "选择空文件夹以新建知识库",
+        Action::Samples => "选择空文件夹以创建示例库",
+    };
+    // No filesystem path or general filesystem permission crosses the IPC boundary.
+    let Some(selection) = window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title(title)
+        .blocking_pick_folder()
+    else {
+        return Ok(None);
+    };
+    let root = selection.into_path().map_err(|_| "请选择本机目录")?;
+    state
+        .select(current.as_deref(), action, &root)
+        .map(Some)
+        .map_err(store::describe)
+}
+
+#[tauri::command(async)]
+fn read_note(state: State<'_, Desktop>, library: String, id: String) -> Result<Note, String> {
+    let mut active = state.active().map_err(store::describe)?;
+    let ws = active
+        .as_mut()
+        .filter(|w| w.id == library)
+        .ok_or("知识库已切换")?;
+    ws.read(&id).map_err(store::describe)
+}
+
+#[tauri::command(async)]
+fn save_note(state: State<'_, Desktop>, request: Save) -> Result<Receipt, Failure> {
+    let mut active = state.active().map_err(|_| Failure::unknown())?;
+    let ws = active
+        .as_mut()
+        .ok_or_else(|| Failure::rejected("未打开知识库".into()))?;
+    ws.save(request)
+}
+
+#[tauri::command(async)]
+fn lookup_save(state: State<'_, Desktop>, request: Save) -> Result<Option<Receipt>, String> {
+    let mut active = state.active().map_err(store::describe)?;
+    let ws = active.as_mut().ok_or("未打开知识库")?;
+    ws.lookup(&request).map_err(store::describe)
 }
 
 fn main() {
     tauri::Builder::default()
-        .setup(|app| {
-            let root = app.path().app_local_data_dir()?.join("samples");
-            app.manage(Library(Mutex::new(Store::open(&root))));
-            Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![read_note, save_note])
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Desktop::default())
+        .invoke_handler(tauri::generate_handler![
+            current_library,
+            select_library,
+            read_note,
+            save_note,
+            lookup_save
+        ])
         .run(tauri::generate_context!())
         .expect("无法启动 MyCloud 桌面窗口");
 }

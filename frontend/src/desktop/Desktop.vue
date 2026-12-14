@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, ref, shallowReactive, shallowRef } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
   ArrowLeft, Bold, Braces, Check, ChevronRight, CodeXml, FileText, FolderOpen, HardDrive,
@@ -7,9 +8,16 @@ import {
   Redo2, Save, Search, Sigma, Table2, Undo2,
 } from '@lucide/vue'
 import { createEditor, outline, type Heading, type Tool } from '../editor'
-import { openDocument, titles, type DocumentState, type PageId } from './document'
+import { openDocument, type DocumentState, type PageId } from './document'
+import LibraryPicker from './LibraryPicker.vue'
 
 const Atlas=defineAsyncComponent(()=>import('./Atlas.vue'))
+type Library={id:string; name:string; pages:{id:string; title:string}[]}
+const library=shallowRef<Library>()
+const titles=computed(()=>new Map(library.value?.pages.map(page=>[page.id,page.title])))
+const picking=ref(true)
+const switching=ref(true)
+const selectionError=ref('')
 const tools: [Tool,string,typeof Bold][] = [
   ['undo','撤销',Undo2],['redo','重做',Redo2],['h1','一级标题',Heading1],['h2','二级标题',Heading2],
   ['bold','加粗',Bold],['italic','斜体',Italic],['quote','引用',Quote],['list','列表',List],
@@ -48,13 +56,13 @@ function refreshOutline() {
 }
 
 async function openNote(id:PageId) {
-  if (opening.value) return
+  if (opening.value || !library.value) return
   opening.value=true
   failure.value=''
   try {
     let page=pages.get(id)
     if (!page) {
-      page=await openDocument(id)
+      page=await openDocument(library.value.id,id)
       const entry=createEditor(host.value!,page,source.value,(view,changed)=>{
         if (view!==editor.value?.view) return
         line.value=view.state.doc.lineAt(view.state.selection.main.head).number
@@ -65,9 +73,9 @@ async function openNote(id:PageId) {
           else if (headings.value.length) headings.value=[]
         }
       },warn,(target,anchor)=>{
-        if (!anchor && Object.hasOwn(titles,target)) void openNote(target as PageId)
-        else warn('桌面验证版仅可打开三篇样例笔记')
-      },null,()=>warn('引用选择器暂未迁入桌面验证版'))
+        if (!anchor && titles.value.has(target)) void openNote(target)
+        else warn('未找到对应页面或暂不支持此定位')
+      },null,()=>warn('引用选择器将在知识管理阶段迁入'))
       editors.set(id,entry)
       pages.set(id,page)
     }
@@ -114,7 +122,7 @@ function insertImage() {
 }
 
 function keydown(event:KeyboardEvent) {
-  if (!(event.ctrlKey || event.metaKey) || event.isComposing || closing.value?.open) return
+  if (picking.value || leaving.value || !(event.ctrlKey || event.metaKey) || event.isComposing || closing.value?.open) return
   if (!['s','/'].includes(event.key.toLowerCase())) return
   event.preventDefault()
   if (inAtlas.value || active.value?.recovery) return
@@ -125,8 +133,50 @@ function keydown(event:KeyboardEvent) {
 const dirty=computed(()=>[...pages.values()].filter(page=>page.dirty))
 const saving=computed(()=>[...pages.values()].some(page=>page.writing))
 const leaving=ref(false)
+const unresolved=computed(()=>dirty.value.some(page=>page.pending))
+
+async function showLibrary(selected:Library) {
+  clearTimeout(outlineTimer)
+  for (const entry of editors.values()) entry.destroy()
+  editors.clear()
+  pages.clear()
+  active.value=undefined
+  mountedAtlas.value=false
+  inAtlas.value=false
+  sidebar.value=true
+  source.value=false
+  headings.value=[]
+  library.value=selected
+  picking.value=false
+  await nextTick()
+  await openNote(selected.pages[0].id)
+}
+
+async function choose(action:'open'|'create'|'samples') {
+  if (switching.value || opening.value || saving.value) return
+  switching.value=true
+  selectionError.value=''
+  try {
+    // While the picker is visible the old editor is hidden, not destroyed.
+    // A failed or cancelled selection must leave its views and lock intact.
+    for (const page of dirty.value) {
+      await page.flush()
+      if (page.dirty && !page.draftSaved) {
+        selectionError.value='草稿尚未保留，请返回原知识库手动保存。'
+        return
+      }
+    }
+    const selected=await invoke<Library|null>('select_library',{action,current:library.value?.id ?? null})
+    if (selected) await showLibrary(selected)
+  } catch (error) {
+    selectionError.value=String(error)
+  } finally {
+    switching.value=false
+  }
+}
+
 async function exit(keepDrafts:boolean) {
-  if (leaving.value || saving.value) return
+  if (leaving.value || saving.value || (!keepDrafts && unresolved.value)) return
   leaving.value=true
   try {
     for (const page of dirty.value) {
@@ -144,25 +194,31 @@ onMounted(async()=>{
   window.addEventListener('keydown',keydown)
   try {
     await getCurrentWindow().onCloseRequested(event=>{
+      if (switching.value) { event.preventDefault(); return }
       if (!dirty.value.length && !saving.value) return
       event.preventDefault()
       if (!closing.value?.open) closing.value?.showModal()
     })
-    await openNote('welcome')
+    const current=await invoke<Library|null>('current_library')
+    if (current) await showLibrary(current)
   } catch (error) {
-    failure.value='桌面窗口初始化失败：'+String(error)
+    selectionError.value='桌面窗口初始化失败：'+String(error)
+  } finally {
+    switching.value=false
   }
 })
 </script>
 
 <template>
   <div class="workspace desktop">
-    <aside v-if="sidebar">
-      <div class="brand"><img src="/static/cloud.svg" alt="">MyCloud <small>D1</small></div>
-      <button class="entry" :aria-pressed="inAtlas" :disabled="opening"
+    <LibraryPicker v-if="picking" :current="library?.name" :busy="switching" :error="selectionError"
+      @choose="choose" @back="picking=false; selectionError=''; editor?.view.focus()"/>
+    <aside v-if="library && sidebar && !picking">
+      <div class="brand"><img src="/static/cloud.svg" alt="">MyCloud</div>
+      <button v-if="titles.has('welcome')" class="entry" :aria-pressed="inAtlas" :disabled="opening"
         @click="mountedAtlas=true; inAtlas=true"><Network/>知识云图</button>
-      <div class="side-label"><FolderOpen/>本地样例</div>
-      <button v-for="(title,id) in titles" :key="id" class="entry" :aria-pressed="!inAtlas && active?.id===id"
+      <div class="side-label"><FolderOpen/>{{ library.name }}</div>
+      <button v-for="{id,title} in library.pages" :key="id" class="entry" :aria-pressed="!inAtlas && active?.id===id"
         :disabled="opening" @click="openNote(id)">
         <NotebookPen v-if="id==='scratch'"/><FileText v-else/>{{ title }}
         <i v-if="pages.get(id)?.dirty" title="未保存"></i>
@@ -174,14 +230,14 @@ onMounted(async()=>{
             :title="h.text" @click="editor?.jump(h.line)">{{ h.text }}</button>
         </div>
       </template>
-      <div class="device"><HardDrive/>本机存储 · 独立试写库</div>
+      <button class="device" :disabled="opening || saving" @click="picking=true"><HardDrive/>切换知识库</button>
     </aside>
-    <main>
+    <main v-show="!picking">
       <header>
         <button class="icon" title="切换侧栏" aria-label="切换侧栏" @click="sidebar=!sidebar"><PanelLeft/></button>
         <div class="crumb">
-          <span>MyCloud</span><ChevronRight/>
-          {{ inAtlas ? '知识云图' : active ? titles[active.id] : '本地样例' }}
+          <span>{{ library?.name }}</span><ChevronRight/>
+          {{ inAtlas ? '知识云图' : active ? titles.get(active.id) : '本地笔记' }}
         </div>
         <div class="actions" v-if="active && !inAtlas">
           <div class="modes" :inert="!!active.recovery">
@@ -189,7 +245,7 @@ onMounted(async()=>{
             <button :aria-pressed="source" @click="!source && toggleSource()"><CodeXml/>源码</button>
           </div>
           <button class="save" title="保存到本机 (Ctrl+S)" :disabled="active.writing || !active.dirty || !!active.recovery"
-            @click="active.save"><Save/>{{ active.writing?'保存中':'保存' }}</button>
+            @click="active.save"><Save/>{{ active.writing?'处理中':active.pending?(active.retry?'重试原保存':'核对保存'):'保存' }}</button>
         </div>
         <button v-else-if="active" class="actions" @click="openNote(active.id)"><ArrowLeft/>返回笔记</button>
       </header>
@@ -208,17 +264,21 @@ onMounted(async()=>{
           <div v-if="active?.recovery" class="restore">
             <div class="card">
               <h2>发现上次未保存的草稿</h2>
-              <p>{{ active.recovery.revision===active.revision ? '恢复后仍需手动保存。' : '正文修订已变化。请先对照，恢复仅替换编辑区。' }}</p>
+              <p v-if="active.pending">上次保存待核。恢复输入后可继续核对，不会自动提交。</p>
+              <p v-else>{{ active.recovery.revision===active.revision ? '恢复后仍需手动保存。' : '正文修订已变化。请先对照，恢复仅替换编辑区。' }}</p>
               <pre v-if="active.recovery.revision!==active.revision">{{ active.text }}</pre>
               <pre>{{ active.recovery.text }}</pre>
-              <div class="row"><button @click="recover(false)">丢弃草稿</button><button class="primary" @click="recover(true)">恢复草稿</button></div>
+              <div class="row">
+                <button :disabled="active.pending" @click="recover(false)">丢弃草稿</button>
+                <button class="primary" @click="recover(true)">{{ active.recovery.revision===active.revision?'恢复草稿':'采用草稿替换编辑区' }}</button>
+              </div>
             </div>
           </div>
         </div>
         <footer v-if="active">
           <div class="status">
-            <i v-if="active.dirty"></i><Check v-else/>
-            {{ active.writing?'正在保存':active.recovery?'等待核对草稿':active.dirty?(active.draftSaved?'草稿已保留 · 未正式保存':'未保存'):'已保存到本机' }}
+            <i v-if="active.dirty || active.recovery"></i><Check v-else/>
+            {{ active.writing?'正在保存':active.pending?'保存结果待核':active.recovery?'等待核对草稿':active.dirty?(active.draftSaved?'草稿已保留 · 未正式保存':'未保存'):'已保存到本机' }}
           </div>
           <span class="stat">第 {{ line }} 行 / 共 {{ lines }} 行　 ·　修订 {{ active.revision }}</span>
         </footer>
@@ -228,11 +288,11 @@ onMounted(async()=>{
     <dialog ref="closing">
       <div class="card">
         <h2>{{ saving ? '正在保存…' : '关闭 MyCloud？' }}</h2>
-        <p v-for="page in dirty" :key="page.id">{{ titles[page.id] }} · {{ page.error || '有未保存内容' }}</p>
+        <p v-for="page in dirty" :key="page.id">{{ titles.get(page.id) }} · {{ page.error || '有未保存内容' }}</p>
         <div class="row">
           <button @click="closing?.close()">取消</button>
           <button :disabled="saving || leaving" @click="exit(true)">保留草稿退出</button>
-          <button class="primary" :disabled="saving || leaving" @click="exit(false)">保存并退出</button>
+          <button class="primary" :disabled="saving || leaving || unresolved" @click="exit(false)">保存并退出</button>
         </div>
       </div>
     </dialog>
@@ -245,12 +305,11 @@ onMounted(async()=>{
   --sidebar:#f5f8f7; --line:#e2e9e6;
 }
 .desktop aside { position:static }
-.brand small { color:var(--muted); font:11px var(--mono); background:#e7efeb; border-radius:5px; padding:3px 5px }
 .entry { justify-content:flex-start; padding:0 11px; height:39px; gap:11px; flex-shrink:0; margin-bottom:3px }
 .entry[aria-pressed=true] { color:var(--accent); background:#dceee8; font-weight:600 }
 .entry i { margin-left:auto }
-.side-label { margin:18px 0 4px; font-size:12px }
-.device { margin-top:auto; display:flex; align-items:center; gap:9px; padding:18px 9px; color:var(--muted); font-size:12px }
+.side-label { margin:18px 0 4px; font-size:12px; overflow:hidden; overflow-wrap:anywhere }
+.device { margin:auto 0 12px; justify-content:flex-start; gap:9px; color:var(--muted); font-size:13px }
 .device svg { width:16px }
 .writing { flex:1; min-height:0; display:flex; flex-direction:column }
 .actions { margin-left:auto }
