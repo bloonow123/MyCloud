@@ -223,7 +223,7 @@ function renderExcerpt(root:HTMLElement, text:string, open:OpenPage) {
   render(block,tree.topNode)
 }
 
-function decorate(state: EditorState, span: Span, assetUrl: AssetUrl, actions:EmbedActions) {
+function decorate(state: EditorState, span: Span, assetUrl: AssetUrl, actions?:EmbedActions) {
   const { doc, selection } = state
   const ranges: Range<Decoration>[] = []
   const active = (from: number, to: number) => selection.ranges.some(r => r.from <= to && r.to >= from)
@@ -268,7 +268,7 @@ function decorate(state: EditorState, span: Span, assetUrl: AssetUrl, actions:Em
         if (!url) return
         const page = pageURL.exec(doc.sliceString(url.from, url.to))
         const row = doc.lineAt(from)
-        if (page && to <= row.to && /^ {0,3}$/.test(doc.sliceString(row.from,from))
+        if (actions && page && to <= row.to && /^ {0,3}$/.test(doc.sliceString(row.from,from))
             && /^[ \t]*$/.test(doc.sliceString(to,row.to))
             && doc.sliceString(url.to,to)===' "mc:embed")'
             && !selection.ranges.some(r=>r.from < row.to && r.to > row.from)) {
@@ -424,9 +424,9 @@ function buffered(state: EditorState, { from, to }: Span) {
   }
 }
 
-export function liveMarkdown(assetUrl: AssetUrl, openPage:OpenPage, repair:EmbedActions['repair'],
+export function liveMarkdown(assetUrl: AssetUrl, openPage:OpenPage, repair:EmbedActions['repair'] | null,
                             warn:EmbedActions['warn']): Extension {
-  const actions:EmbedActions = {open:openPage,repair,warn,render:renderExcerpt}
+  const actions:EmbedActions | undefined = repair ? {open:openPage,repair,warn,render:renderExcerpt} : undefined
   const navigation = EditorView.domEventHandlers({
     beforeinput(event, view) {
       // Native multiline insertText can reconstruct the whole contenteditable

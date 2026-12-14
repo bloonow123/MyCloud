@@ -11,7 +11,7 @@ const props = defineProps<{
   points:readonly KnowledgePoint[]
   selected?:string
   matches:ReadonlySet<string>|null
-  tree:PageTreeState
+  tree:Pick<PageTreeState,'notes'|'path'>
   excerpt:string
   localCount:number
 }>()

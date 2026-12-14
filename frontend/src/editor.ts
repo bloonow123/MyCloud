@@ -53,8 +53,9 @@ const translated = EditorState.phrases.of({
 })
 
 type Asset = Session['assets'][number]
+type EditorDocument = Pick<Session, 'text' | 'assets' | 'edit'>
 const types: Record<string, string> = {png:'image/png', jpg:'image/jpeg', webp:'image/webp', gif:'image/gif'}
-function assetUrl(session: Session, path: string, inserted?: Asset): string | null {
+function assetUrl(session: EditorDocument, path: string, inserted?: Asset): string | null {
   const match = /^assets\/([a-f0-9]{64}\.(png|jpg|webp|gif))$/.exec(path)
   if (!match) return null
   const item = inserted?.name === match[1] ? inserted : session.assets.find(a => a.name === match[1])
@@ -114,9 +115,9 @@ function format(view: EditorView, action: Tool) {
   return true
 }
 
-export function createEditor(parent: HTMLElement, s: Session, source: boolean,
+export function createEditor(parent: HTMLElement, s: EditorDocument, source: boolean,
     changed: (view: EditorView, textChanged: boolean) => void, warn: (msg: string) => void,
-    openPage: (id:string, anchor?:string) => void, repair: (id:string, anchor:string) => void,
+    openPage: (id:string, anchor?:string) => void, repair: ((id:string, anchor:string) => void) | null,
     pickReference: () => void) {
   const mode = new Compartment()
   const live = liveMarkdown(path => assetUrl(s, path, inserted), openPage, repair, warn)
@@ -187,7 +188,7 @@ export function createEditor(parent: HTMLElement, s: Session, source: boolean,
       EditorView.updateListener.of(update => {
         if (update.docChanged) {
           const {doc, selection} = update.state
-          s.edit(doc.toString(),update.changes,inserted)
+          s.edit(doc,update.changes,inserted)
           const at = selection.main.head
           if (at >= 2 && selection.main.empty && doc.sliceString(at-2,at)==='[['
               && update.transactions.some(tr=>tr.isUserEvent('input.type')) && !update.view.composing) {

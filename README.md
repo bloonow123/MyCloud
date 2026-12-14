@@ -1,10 +1,35 @@
 # MyCloud · 个人知识云图
 
-在不同电脑上用浏览器读写同一份 Markdown 笔记，逐步把笔记中的引用组织成知识云图。
+本地优先的个人 Markdown 知识管理软件。先把一台电脑上的写作、查阅与知识探索做好，再提供可选的多端同步。Windows 优先，设计与实现进度见[开发任务书](docs/开发任务书.md#推进顺序)与[推进记录](docs/设计与推进.md#当前接手位置)。
 
-**当前处于 P5 上线准备，尚未开放公网。** 已支持日常笔记、知识云图和[本地整库备份与恢复](#整库备份与恢复)。当前只有一套程序：[浏览器前端](frontend/)和[同源后端](backend/)。阶段进展见[设计与推进](docs/设计与推进.md)。
+## 桌面验证版
 
-## 第一次启动
+**D1 只用于试写，不要放入正式资料。** 启动 MyCloud D1 即可使用，无需登录、网络服务或 Python。安装包面向 Windows x64 当前用户，运行需要 WebView2。若系统缺少运行时，安装时需联网补装。
+
+- 「浮点数的有效精度」试公式、表格、代码块与源码切换；「数值计算手记」用 `Ctrl+End` 到万行长文末尾；「随手记」可自由输入、粘贴图片。
+- `Ctrl+S` 手动提交到本机，`Ctrl+/` 切换源码，`Ctrl+F` 篇内查找。退出可保留草稿或保存。草稿暂存于此应用的 WebView2 本地配置中，不是正式文件或备份。
+- 「知识云图」使用独立的 5,000 点合成数据，可缩放、拖动、选择、查看引用并返回笔记。云图不随这三篇文章的改动而变化。
+- 首次启动在 `%LOCALAPPDATA%\com.my-cloud.desktop.d1\samples` 建立专属试写库。已有库只重开，不从个人目录导入。D1 不提供任意建库、全局检索、真实知识绑定、同步及整库恢复；不可混用 Web 版数据库或备份命令。
+
+### 从源码构建 Windows 版
+
+准备 Node.js 24、npm、Rust stable MSVC（至少 1.89）、Visual Studio 的 C++ 桌面开发工具、Windows SDK 和 WebView2。在仓库根目录运行：
+
+```powershell
+npm --prefix frontend ci
+npm --prefix frontend run desktop
+cargo test --release --locked --manifest-path desktop/Cargo.toml --features custom-protocol
+```
+
+直接运行 `desktop\target\release\mycloud.exe`，或使用同目录 `bundle\nsis\` 下的安装包。构建自动生成 `frontend/dist-desktop/`，与旧 Web 版产物分开。只运行 Rust 测试时也要先执行 `npm --prefix frontend run build:desktop` 准备嵌入资源。
+
+---
+
+## Web 版对照
+
+**以下功能、服务命令、数据库与测试仅适用于 P5.1 Web 版。** 桌面迁移期间保留[浏览器前端](frontend/)和[同源后端](backend/)用于行为对照；原公网部署路线已暂停。
+
+### 第一次启动
 
 使用 Python 3.12+、uv、Node.js 24 和 npm。全文检索需要 Python 自带的 SQLite 支持 FTS5 trigram。以下命令在仓库根目录执行。
 

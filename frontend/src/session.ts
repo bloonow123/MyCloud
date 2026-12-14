@@ -1,5 +1,5 @@
 import { shallowReactive } from 'vue'
-import { ChangeSet } from '@codemirror/state'
+import { ChangeSet, type Text } from '@codemirror/state'
 import { account, authorized } from './access'
 
 export type Asset = { name: string; data: string }
@@ -52,7 +52,7 @@ export type Session = {
   unresolved: boolean
   retry: boolean
   impact?: {token:string; items:Backlink[]}
-  edit(text: string, changes: ChangeSet, asset?: Asset): void
+  edit(doc: Text, changes: ChangeSet, asset?: Asset): void
   flush(): Promise<void>
   dispose(): void
   save(confirmation?: string): Promise<void>
@@ -228,8 +228,9 @@ export async function openSession(id: string, published: () => void): Promise<Se
     recovery = undefined
   }
 
-  function edit(text: string, delta: ChangeSet, asset?: Asset) {
+  function edit(doc: Text, delta: ChangeSet, asset?: Asset) {
     if (recovery) return
+    const text = doc.toString()
     changes = changes?.compose(delta)
     tail = tail?.compose(delta)
     if (s.impact) {

@@ -1,0 +1,40 @@
+{
+  "$schema": "../frontend/node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "MyCloud D1",
+  "identifier": "com.my-cloud.desktop.d1",
+  "build": {
+    "beforeBuildCommand": { "cwd": "../frontend", "script": "npm run build:desktop" },
+    "frontendDist": "../frontend/dist-desktop"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "MyCloud · 桌面验证版",
+        "width": 1210,
+        "height": 806,
+        "minWidth": 820,
+        "minHeight": 540,
+        "center": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'",
+      "capabilities": [
+        {
+          "identifier": "editor",
+          "windows": ["main"],
+          "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-destroy"]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "windows": {
+      "nsis": { "installMode": "currentUser", "languages": ["SimpChinese", "English"] }
+    }
+  }
+}
