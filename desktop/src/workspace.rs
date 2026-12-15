@@ -10,7 +10,7 @@ use std::{
 const DB: &str = "mycloud.sqlite3";
 const LOCK: &str = ".writer";
 const APPLICATION: i64 = 0x4d434c44; // MCLD, distinct from the Web and D1 libraries.
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 const V1: &str = "
     CREATE TABLE library(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL
@@ -59,7 +59,25 @@ fn upgrade_v4(tx: &rusqlite::Transaction<'_>, root: &Path) -> Checked<()> {
     tx.execute_batch(crate::points::SCHEMA)?;
     tx.execute_batch(crate::discovery::SCHEMA)?;
     crate::references::rebuild(tx, root)?;
+    tx.pragma_update(None, "user_version", 4)?;
+    Ok(())
+}
+
+fn upgrade_v5(tx: &rusqlite::Transaction<'_>) -> Checked<()> {
+    tx.execute_batch("ALTER TABLE library ADD COLUMN tree_floor INTEGER NOT NULL DEFAULT 1 CHECK(tree_floor>0 AND tree_floor<=tree_version);
+         ALTER TABLE library ADD COLUMN point_floor INTEGER NOT NULL DEFAULT 1 CHECK(point_floor>0 AND point_floor<=point_version);")?;
+    tx.execute_batch(crate::vault::SCHEMA)?;
     tx.pragma_update(None, "user_version", VERSION)?;
+    Ok(())
+}
+
+pub(crate) fn empty_schema(tx: &rusqlite::Transaction<'_>, root: &Path) -> Checked<()> {
+    tx.pragma_update(None, "application_id", APPLICATION)?;
+    tx.execute_batch(V1)?;
+    tx.execute_batch(V2)?;
+    tx.execute_batch(V3)?;
+    upgrade_v4(tx, root)?;
+    upgrade_v5(tx)?;
     Ok(())
 }
 
@@ -91,7 +109,7 @@ fn file_key(path: &Path) -> Checked<FileKey> {
     }
 }
 
-fn location(root: &Path) -> Checked<()> {
+pub(crate) fn location(root: &Path) -> Checked<()> {
     check_dirs(root)?;
     if !root.is_dir() || root.file_name().is_none() {
         return Err("请选择一个已存在的本地工作区目录".into());
@@ -167,7 +185,7 @@ fn identity(db: &Connection) -> Checked<(i64, String)> {
     Ok((version, id))
 }
 
-fn inspect(db: &Connection) -> Checked<(i64, String)> {
+pub(crate) fn inspect(db: &Connection) -> Checked<(i64, String)> {
     let result = identity(db)?;
     if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
         || db.prepare("PRAGMA foreign_key_check")?.exists([])?
@@ -189,6 +207,11 @@ fn inspect(db: &Connection) -> Checked<(i64, String)> {
     }
     if result.0 >= 3 {
         db.prepare("SELECT request,fingerprint,action,note,tree_version,pending FROM tree_operations LIMIT 0")?;
+        let floor = if result.0 >= 5 {
+            "(SELECT tree_floor FROM library)"
+        } else {
+            "1"
+        };
         // A parent reference can exist and still be part of a disconnected cycle.
         let active = if result.0 >= 4 {
             "WHERE deleted_at IS NULL"
@@ -206,7 +229,7 @@ fn inspect(db: &Connection) -> Checked<(i64, String)> {
                  HAVING min(position)<>1 OR max(position)<>count(*) OR count(DISTINCT position)<>count(*))
                AND NOT EXISTS (SELECT 1 FROM operations JOIN tree_operations USING(request))
                AND (SELECT tree_version FROM library WHERE singleton=1)
-                   = coalesce((SELECT max(tree_version) FROM tree_operations WHERE pending IS NULL),1)
+                   = max({floor},coalesce((SELECT max(tree_version) FROM tree_operations WHERE pending IS NULL),1))
                AND (SELECT count(*) FROM operations WHERE pending IS NOT NULL)
                    + (SELECT count(*) FROM tree_operations WHERE pending IS NOT NULL) <= 1"),
             [],
@@ -217,17 +240,30 @@ fn inspect(db: &Connection) -> Checked<(i64, String)> {
         }
     }
     if result.0 >= 4 {
+        let floor = if result.0 >= 5 { "point_floor" } else { "1" };
         let consistent: bool = db.query_row(
-            "SELECT point_version=coalesce((SELECT max(version) FROM point_operations),1)
+            &format!("SELECT point_version=max({floor},coalesce((SELECT max(version) FROM point_operations),1))
              AND NOT EXISTS (SELECT 1 FROM point_operations JOIN operations USING(request))
              AND NOT EXISTS (SELECT 1 FROM point_operations JOIN tree_operations USING(request))
-             FROM library WHERE singleton=1",
+             FROM library WHERE singleton=1"),
             [],
             |r| r.get(0),
         )?;
         if !consistent {
             return Err("知识点版本与变更凭据不一致".into());
         }
+    }
+    if result.0 >= 5
+        && !db
+            .prepare(
+                "SELECT 1 FROM vault WHERE singleton=1 AND
+         (receiving IS NULL OR (outgoing IS NULL AND base IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM operations WHERE pending IS NOT NULL)
+            AND NOT EXISTS(SELECT 1 FROM tree_operations WHERE pending IS NOT NULL)))",
+            )?
+            .exists([])?
+    {
+        return Err("本机接收记录不完整或与未决操作冲突".into());
     }
     Ok(result)
 }
@@ -258,6 +294,7 @@ fn initialize(root: &Path, examples: bool) -> Checked<()> {
     append("scratch", "随手记", "")?;
     tx.execute_batch(V3)?;
     upgrade_v4(&tx, root)?;
+    upgrade_v5(&tx)?;
     sync_dir(&notes)?;
     tx.commit()?;
     drop(db);
@@ -318,7 +355,10 @@ impl Workspace {
             if version < 3 {
                 tx.execute_batch(V3)?;
             }
-            upgrade_v4(&tx, root)?;
+            if version < 4 {
+                upgrade_v4(&tx, root)?;
+            }
+            upgrade_v5(&tx)?;
             if inspect(&tx)? != (VERSION, workspace.id.clone()) {
                 return Err("升级后的工作区校验失败".into());
             }
@@ -396,6 +436,43 @@ mod tests {
             [digest(b"legacy\r\n")],
         )?;
         Ok(identity(&db)?.1)
+    }
+
+    #[test]
+    fn v4_is_upgraded_with_sync_disabled_and_local_receipts_preserved() -> Checked<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("migrate");
+        let id = legacy(&root)?;
+        let mut db = connect(&root.join(DB))?;
+        let tx = db.transaction()?;
+        tx.execute_batch(V2)?;
+        tx.execute_batch(V3)?;
+        upgrade_v4(&tx, &root)?;
+        tx.execute(
+            "INSERT INTO operations VALUES('old','hash','scratch',7,NULL)",
+            [],
+        )?;
+        tx.commit()?;
+        drop(db);
+        let ws = Workspace::open(&root, None)?;
+        assert_eq!(ws.id, id);
+        assert_eq!(ws.version, 5);
+        assert!(ws.db.prepare("SELECT 1 FROM vault WHERE enabled=0 AND automatic=0 AND base IS NULL AND lineage=?")?.exists([&id])?);
+        assert!(
+            ws.db
+                .prepare("SELECT 1 FROM operations WHERE request='old' AND revision=7")?
+                .exists([])?
+        );
+        assert_eq!(fs::read(root.join("notes/scratch.md"))?, b"legacy\r\n");
+        let snapshot = dir
+            .path()
+            .join("migrate.backups")
+            .read_dir()?
+            .next()
+            .unwrap()?
+            .path();
+        assert_eq!(inspect(&connect(&snapshot)?)?, (4, id));
+        Ok(())
     }
 
     #[test]

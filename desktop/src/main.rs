@@ -1,13 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod archive;
 mod discovery;
 mod files;
 mod organize;
 mod points;
 mod references;
 mod samples;
+mod station;
 mod store;
+mod transfer;
 mod tree;
+mod vault;
 mod workspace;
 
 use files::Checked;
@@ -231,8 +235,10 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Desktop::default())
+        .manage(vault::Service::default())
         .invoke_handler(tauri::generate_handler![
             current_library,
+            vault::vault,
             knowledge,
             select_library,
             read_tree,

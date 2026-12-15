@@ -526,6 +526,23 @@ fn follow(
     Ok(("ok", left, right))
 }
 
+pub(crate) fn verify_ranges(db: &Connection, id: &str, text: &str) -> Checked<()> {
+    let anchors = live(db, id)?;
+    if anchors.is_empty() {
+        return Ok(());
+    }
+    let text = lf(text);
+    let doc = Structure::new(&text);
+    for a in anchors {
+        if doc.range(&a.kind, a.start, a.end) != Some((a.start, a.end))
+            || text[doc.starts[a.start]..doc.stop(a.end)].trim().is_empty()
+        {
+            return Err("快照中的有效引用范围与原文不符".into());
+        }
+    }
+    Ok(())
+}
+
 fn live(db: &Connection, id: &str) -> Checked<Vec<Anchor>> {
     let mut stmt=db.prepare("SELECT id,kind,start,end,revision,state FROM anchors WHERE note=? AND state='ok' ORDER BY id")?;
     Ok(stmt

@@ -523,6 +523,9 @@ impl Workspace {
 
     pub fn recover(&mut self) -> Checked<()> {
         self.check()?;
+        if self.version >= 5 {
+            crate::transfer::resume(self)?;
+        }
         if self.version >= 3 {
             crate::tree::recover(self)?;
         }

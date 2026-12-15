@@ -265,6 +265,55 @@ test('desktop: discard drains an in-flight write without resurrecting the discar
   assert.equal(lib.writes.length,0)
 })
 
+test('desktop: identical saved text removes a stale closed-tab slot without publishing a revision',async t=>{
+  const lib=setup(t,assert.fail)
+  const old=await lib.open()
+  edit(old,'同一份文字')
+  await old.flush()
+  Object.assign(lib.note,{text:'同一份文字',revision:2})
+  const reopened=await lib.open()
+  assert.equal(reopened.recovery,undefined)
+  assert.equal(lib.draft(),undefined)
+  assert.equal(lib.writes.length,0)
+})
+
+test('desktop: cleanup failure keeps an identical draft visible until the slot can be removed',async t=>{
+  let failed=true
+  const lib=setup(t,assert.fail,value=>{if (!value && failed) throw Error('无法清理')})
+  const old=await lib.open()
+  edit(old,'重复内容')
+  await old.flush()
+  lib.note.text='重复内容'
+  const reopened=await lib.open()
+  assert.match(reopened.error,/清除/)
+  assert.equal(reopened.recovery.text,'重复内容')
+  assert.ok(lib.draft())
+  failed=false
+  await reopened.discard()
+  assert.equal(lib.draft(),undefined)
+})
+
+test('desktop: matching bytes cannot resolve an unconfirmed save or erase an intentional move',async t=>{
+  const lib=setup(t,()=>{throw {kind:'unknown',message:'尚未核实'}})
+  const old=await lib.open()
+  edit(old,'回执丢失')
+  await old.save()
+  Object.assign(lib.note,{text:'回执丢失',revision:2})
+  const reopened=await lib.open()
+  assert.ok(reopened.recovery.pending)
+  assert.equal(reopened.pending,true)
+  assert.ok(lib.draft().pending)
+
+  lib.note.text='甲\n甲'
+  const another=await lib.open('home','another')
+  const move=ChangeSet.of([{from:0,to:2},{from:3,insert:'\n甲'}],3)
+  another.edit(move.apply(Text.of(['甲','甲'])),move)
+  await another.flush()
+  const restored=await lib.open('home','another')
+  assert.equal(restored.recovery.text,lib.note.text)
+  assert.deepEqual(restored.recovery.changes,move.toJSON())
+})
+
 test('desktop: a failed draft removal keeps the recovery choice and permits another attempt',async t=>{
   let fail=true
   const lib=setup(t,assert.fail,draft=>{

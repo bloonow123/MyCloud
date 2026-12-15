@@ -1,16 +1,16 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
-  ArrowLeft, BookOpen, Copy, Trash2, ListTree, Bold, Braces, Check, ChevronRight, CodeXml, FilePlus2, FileText, HardDrive,
+  ArrowLeft, BookOpen, Cloud, Copy, Trash2, ListTree, Bold, Braces, Check, ChevronRight, CodeXml, FilePlus2, FileText, HardDrive,
   Heading1, Heading2, ImagePlus, Italic, Link2, List, Network, PanelLeft, Plus, Quote,
   Redo2, Save, Search, Sigma, Table2, Undo2, X,
 } from '@lucide/vue'
 import { createEditor, outline, pageLink, type Heading, type Tool } from '../editor'
 import PageTree from '../PageTree.vue'
 import PageDialog from '../PageDialog.vue'
-import type { Change, Page } from '../tree'
+import type { Change } from '../tree'
 import type { Backlink } from '../session'
 import { desktopCall, desktopLibrary } from './api'
 import { useDesktopPoints } from './points'
@@ -21,13 +21,15 @@ import SearchDialog from '../SearchDialog.vue'
 import ReferenceDialog from '../ReferenceDialog.vue'
 import OrganizeDialog from '../OrganizeDialog.vue'
 import { useDesktopTree } from './tree'
-import { openDocument, type DocumentState, type PageId } from './document'
+import { firstDraft, openDocument, type DocumentState, type PageId } from './document'
 import LibraryPicker from './LibraryPicker.vue'
+import { sameRevision, useVault, type Library } from './vault'
+import VaultDialog from './VaultDialog.vue'
 
 const Knowledge=defineAsyncComponent(()=>import('../Knowledge.vue'))
 const Atlas=defineAsyncComponent(()=>import('./Atlas.vue'))
-type Library={id:string; name:string; pages:Page[]; treeVersion:number}
 const library=shallowRef<Library>()
+const vaultDialog=ref<InstanceType<typeof VaultDialog>>()
 const tree=useDesktopTree()
 const {notes,byId,busy,pending,retry,warning}=tree
 const pageDialog=ref<InstanceType<typeof PageDialog>>()
@@ -205,6 +207,7 @@ function pickLink(trigger=false) {
       return warn('编辑位置已变，请重新插入。')
     }
     original.insertLink(markdown,embed,trigger)
+    if (markdown.includes('#mc-')) vault.committed()
   }})
 }
 
@@ -224,6 +227,11 @@ function repair(id:string,anchor:string) {
 
 function refreshVisible() {
   if (editor.value && !knowledge.value && !inAtlas.value) refreshEmbeds(editor.value.view)
+}
+
+function repaired() {
+  refreshVisible()
+  vault.committed()
 }
 
 function showKnowledge(id?:string) {
@@ -329,6 +337,23 @@ async function saveCurrent(confirmed=false) {
   if (page===active.value && page.impact && !document.querySelector('dialog[open]')) impact.value?.showModal()
 }
 
+async function openOrganizer(mode:'extract'|'delete',id:string) {
+  const current=library.value
+  if (!current || treeBlocked.value || locked.value) return
+  const ticket=++navigation
+  if (!unsafe.value.has(id)) {
+    try {
+      const stored=await firstDraft(current.id,id)
+      if (ticket!==navigation || current!==library.value || treeBlocked.value || locked.value ||
+          picking.value || knowledge.value || document.querySelector('dialog[open]')) return
+      if (stored) return warn('「'+byId.value.get(id)?.title+'」有本机草稿，请先打开该页并处理草稿。')
+    } catch {
+      return warn('无法核实本机草稿，已暂停页面整理。')
+    }
+  }
+  organize.value?.open({mode,id})
+}
+
 async function organized(change:Change,id:string) {
   if (change.action==='delete' || change.action==='extract') {
     const old=pages.get(change.id)
@@ -366,7 +391,7 @@ function insertImage() {
 }
 
 function keydown(event:KeyboardEvent) {
-  if (picking.value || leaving.value || knowledge.value || event.isComposing || document.querySelector('dialog[open]')) return
+  if (locked.value || picking.value || leaving.value || knowledge.value || event.isComposing || document.querySelector('dialog[open]')) return
   if (event.altKey && event.key==='ArrowLeft' && previousPage.value) {
     event.preventDefault()
     void backToDraft()
@@ -403,17 +428,66 @@ const unresolved=computed(()=>dirty.value.some(page=>page.pending))
 const unsafe=computed(()=>new Set([...pages.values()].filter(p=>p.dirty || p.pending || p.recovery || p.writing).map(p=>p.id)))
 useVisits(()=>reading.value && !picking.value && !switching.value && !managing.value && !knowledge.value && !inAtlas.value &&
   !closingPage.value && !active.value?.recovery ? active.value?.id : undefined)
-watch(()=>[...pages.values()].map(p=>p.revision),refreshVisible,{flush:'post'})
+const vault=useVault({
+  current:()=>library.value?.id ?? null,
+  beforeJoin:keepDrafts,
+  async load(selected) {
+    vaultDialog.value?.dismiss()
+    await showLibrary(selected)
+  },
+  paused:()=>picking.value || switching.value || leaving.value,
+  blocked() {
+    if (unsafe.value.size) return '请先保存或处理本机草稿，再接收远端变更。'
+    if (busy.value || pending.value || warning.value || points.value?.busy.value || points.value?.pending.value || points.value?.warning.value) {
+      return '请先核对页面树和知识云图中的操作。'
+    }
+    if (picking.value || switching.value || leaving.value || opening.value || recovering.value || managing.value ||
+        knowledge.value || inAtlas.value || document.querySelector('dialog[open]') || editor.value?.view.composing) {
+      return '远端有新版本，请返回编辑区后接收。'
+    }
+    return ''
+  },
+  async draft(id) {
+    const key=await firstDraft(id)
+    if (!key) return
+    const page=byId.value.get(key)
+    if (page) return '「'+page.title+'」有本机草稿，请先打开该页，保存或丢弃草稿后再接收。'
+    const trash=await desktopCall<{notes:{id:string;title:string}[]}>(id,'organize.trash')
+    const title=trash.notes.find(item=>item.id===key)?.title
+    return (title?'「'+title+'」':'已移除的页面')+'有本机草稿，请先到回收站恢复原页并处理草稿。'
+  },
+})
+const {locked,running,badge,unverified}=vault
+watch(locked,lockedNow=>{
+  if (!lockedNow && !picking.value && !active.value?.recovery && !document.querySelector('dialog[open]')) editor.value?.view.focus()
+},{flush:'post'})
+
+// Only committed revisions trigger publication. Opening a tab or loading
+// point metadata for the first time is not a local change.
+watch(()=>new Map([...pages].map(([id,p])=>[id,p.revision])),(current,old)=>{
+  if (!locked.value && !switching.value && [...current].some(([id,rev])=>old.has(id) && old.get(id)!==rev)) vault.committed()
+  refreshVisible()
+},{flush:'post'})
+watch([tree.version,()=>points.value?.version.value],([version,graph],[before,previous])=>{
+  if (!locked.value && !switching.value && (version!==before || (previous && graph!==previous))) vault.committed()
+})
 
 async function showLibrary(selected:Library) {
+  const receiving=library.value?.id===selected.id
+  const previous=receiving ? new Map(pages) : undefined
+  const focus=active.value?.id
+  const retained=sameRevision(library.value?.id,pages,selected)
   clearTimeout(outlineTimer)
-  for (const entry of editors.values()) entry.destroy()
-  editors.clear()
+  for (const [id,entry] of editors) {
+    if (retained.has(id)) continue
+    entry.destroy()
+    editors.delete(id)
+  }
   pages.clear()
   active.value=undefined
   mountedAtlas.value=false
   inAtlas.value=false
-  sidebar.value=true
+  if (!receiving) sidebar.value=true
   source.value=false
   headings.value=[]
   navigation++
@@ -426,27 +500,39 @@ async function showLibrary(selected:Library) {
   await tree.attach({library:selected.id,treeVersion:selected.treeVersion,notes:selected.pages})
   picking.value=false
   await nextTick()
+  if (previous) {
+    for (const [id,page] of previous) {
+      if (retained.has(id)) pages.set(id,page)
+      else if (byId.value.has(id)) await openNote(id,false)
+    }
+    if (focus && pages.has(focus)) return openNote(focus,false)
+    if (pages.size) return openNote([...pages.keys()][0],false)
+  }
   if (notes.value.length) await openNote(notes.value[0].id,false)
 }
 
+async function keepDrafts() {
+  for (const page of dirty.value) {
+    await page.flush()
+    if (page.dirty && !page.draftSaved) throw new Error('草稿尚未保留，请返回原知识库手动保存。')
+  }
+}
+
 async function choose(action:'open'|'create'|'samples') {
-  if (switching.value || opening.value || saving.value || busy.value || recovering.value) return
+  if (switching.value || running.value || locked.value || opening.value || saving.value || busy.value || recovering.value) return
   switching.value=true
   selectionError.value=''
   try {
     // While the picker is visible the old editor is hidden, not destroyed.
     // A failed or cancelled selection must leave its views and lock intact.
-    for (const page of dirty.value) {
-      await page.flush()
-      if (page.dirty && !page.draftSaved) {
-        selectionError.value='草稿尚未保留，请返回原知识库手动保存。'
-        return
-      }
-    }
+    await keepDrafts()
     const selected=await invoke<Library|null>('select_library',{action,current:library.value?.id ?? null})
-    if (selected) await showLibrary(selected)
+    if (selected) {
+      await showLibrary(selected)
+      void vault.attach()
+    }
   } catch (error) {
-    selectionError.value=String(error)
+    selectionError.value=error instanceof Error ? error.message : String(error)
   } finally {
     switching.value=false
   }
@@ -498,6 +584,7 @@ async function finishClose(action:'save'|'keep'|'discard') {
       closing.value?.close()
       await removeTab(target)
     } else {
+      await vault.finish()
       await getCurrentWindow().destroy()
     }
   } catch (error) {
@@ -511,43 +598,55 @@ onMounted(async()=>{
   window.addEventListener('keydown',keydown)
   window.addEventListener('pagehide',flushActiveDraft)
   try {
-    await getCurrentWindow().onCloseRequested(event=>{
-      if (switching.value || busy.value || points.value?.busy.value || managing.value || recovering.value || document.querySelector('dialog[open]')) {
+    await getCurrentWindow().onCloseRequested(async event=>{
+      if (switching.value || leaving.value || (running.value && vault.action.value!=='sync') ||
+          busy.value || points.value?.busy.value || managing.value || recovering.value || document.querySelector('dialog[open]')) {
         event.preventDefault()
         return
       }
-      if (!dirty.value.length && !saving.value) return
+      if (!dirty.value.length && !saving.value) {
+        if (vault.status.value?.enabled && !unverified.value) {
+          event.preventDefault()
+          await finishClose('keep')
+        }
+        return
+      }
       event.preventDefault()
       closingPage.value=undefined
       if (!closing.value?.open) closing.value?.showModal()
     })
     const current=await invoke<Library|null>('current_library')
-    if (current) await showLibrary(current)
+    if (current) {
+      await showLibrary(current)
+      void vault.attach()
+    }
   } catch (error) {
     selectionError.value='桌面窗口初始化失败：'+String(error)
   } finally {
     switching.value=false
   }
 })
+onUnmounted(vault.stop)
 </script>
 
 <template>
   <div class="workspace desktop">
-    <LibraryPicker v-if="picking" :current="library?.name" :busy="switching" :error="selectionError"
+    <LibraryPicker v-if="picking" :current="library?.name" :busy="switching || !!running || locked" :error="selectionError"
+      @recover="vaultDialog?.open(true)"
       @choose="choose" @back="picking=false; selectionError=''; editor?.view.focus()"/>
     <Knowledge v-if="library && mountedKnowledge && points" :key="'map-'+library.id" v-show="knowledge"
       :visible="knowledge" :model="points" :tree="tree" :selected="selectedPoint"
-      @select="selectedPoint=$event" @active="managing=$event" @repaired="refreshVisible"
+      :inert="locked || leaving" @select="selectedPoint=$event" @active="managing=$event" @repaired="repaired"
       @read="item=>navigate({id:item.note,revision:item.revision},item.start)" @document="navigate"
       @back="knowledge=false; active && openNote(active.id)"/>
-    <aside v-if="library" v-show="sidebar && !picking && !knowledge" :key="library.id">
+    <aside v-if="library" v-show="sidebar && !picking && !knowledge" :key="library.id" :inert="locked || leaving">
       <div class="brand"><img src="/static/cloud.svg" alt="">MyCloud</div>
       <button class="entry" title="搜索和最近访问 (Ctrl+P)" aria-label="搜索与最近访问" :disabled="opening" @click="searchDialog?.open()">
         <Search/>搜索与最近访问<kbd>Ctrl P</kbd>
       </button>
       <button class="entry" :disabled="opening" @click="showKnowledge()"><Network/>知识云图</button>
       <PageTree :notes="notes" :active="active?.id" :dirty="dirtyIds" :busy="treeBlocked"
-        @organize="(mode,id)=>organize?.open({mode,id})"
+        @organize="openOrganizer"
         @select="openNote" @refresh="tree.refresh" @reorder="tree.reorder"
         @create="parent=>pageDialog?.open({kind:'create',parent})"
         @rename="id=>pageDialog?.open({kind:'rename',id})"
@@ -564,11 +663,16 @@ onMounted(async()=>{
         <button v-if="byId.has('welcome')" class="entry" :aria-pressed="inAtlas" :disabled="opening"
           @click="flushActiveDraft(); mountedAtlas=true; inAtlas=true"><BookOpen/>示例云图</button>
       </div>
-      <button class="device" :disabled="opening || saving || busy || recovering" :title="library.name" @click="picking=true">
+      <button class="device backup" aria-label="备份与同步" :title="vault.remoteIssue.value || vault.error.value || '备份与同步'"
+        @click="vaultDialog?.open()">
+        <Cloud/><span>备份与同步</span>
+        <small :class="{issue:vault.conflict.value || vault.remoteIssue.value || vault.error.value}">{{ badge }}</small>
+      </button>
+      <button class="device" :disabled="opening || saving || busy || recovering || !!running" :title="library.name" @click="picking=true">
         <HardDrive/><span>{{ library.name }}</span>切换知识库
       </button>
     </aside>
-    <main v-show="!picking && !knowledge">
+    <main v-show="!picking && !knowledge" :inert="locked || leaving">
       <header>
         <button class="icon" title="切换侧栏" aria-label="切换侧栏" @click="sidebar=!sidebar"><PanelLeft/></button>
         <button v-if="previousPage && !inAtlas" class="icon" title="返回原稿 (Alt+←)" aria-label="返回原稿" @click="backToDraft"><ArrowLeft/></button>
@@ -660,7 +764,15 @@ onMounted(async()=>{
     <PageDialog ref="pageDialog" :tree="tree" @active="managing=$event" @created="created"/>
     <SearchDialog v-if="library" :key="'search-'+library.id" ref="searchDialog" :tree="tree" @active="managing=$event"
       @pick="navigate" @point="showKnowledge"/>
-    <ReferenceDialog ref="reference" :tree="tree" @active="managing=$event" @repaired="refreshVisible" @copied="warn('已复制引用')"/>
+    <ReferenceDialog ref="reference" :tree="tree" @active="managing=$event" @repaired="repaired" @copied="vault.committed(); warn('已复制引用')"/>
+    <VaultDialog ref="vaultDialog" :vault="vault" :name="library?.name"/>
+    <div v-if="unverified" class="restore">
+      <div class="card" role="alert">
+        <h2>需要核实当前知识库</h2>
+        <p>{{ vault.error.value }}</p>
+        <button class="primary" :disabled="!!running" @click="vault.recheck">重新核对知识库</button>
+      </div>
+    </div>
     <dialog ref="confirmation" aria-label="确认引用操作">
       <div class="card">
         <h2>确认引用操作</h2>
@@ -737,6 +849,9 @@ onMounted(async()=>{
 .entry kbd { margin-left:auto; font-size:11px; color:var(--muted) }
 .device { margin:0 0 12px; justify-content:flex-start; gap:9px; color:var(--muted); font-size:13px; flex:none }
 .device span { text-align:left; overflow:hidden; text-overflow:ellipsis; flex:1 }
+.device.backup { margin-bottom:0 }
+.device small { color:var(--accent); font-size:12px }
+.device .issue { color:#9e481d }
 .device svg,.path svg { flex:none }
 .child-pages { flex:none }
 .child-pages summary { cursor:pointer; padding:5px 6px }

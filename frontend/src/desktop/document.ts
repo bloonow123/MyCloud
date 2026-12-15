@@ -15,14 +15,30 @@ type Impact = {token:string;items:Backlink[]}
 // A desktop window is the exclusive writer of its library. Page IDs alone
 // are not unique: two independent libraries can both contain "scratch".
 let database: Promise<IDBDatabase> | undefined
-async function draft(library:string, id:PageId, value?:Draft|null) {
-  database ??= new Promise<IDBDatabase>((resolve,reject)=>{
+function openDrafts() {
+  return database ??= new Promise<IDBDatabase>((resolve,reject)=>{
     const open=indexedDB.open('mycloud-desktop',1)
     open.onupgradeneeded=()=>open.result.createObjectStore('drafts')
     open.onsuccess=()=>resolve(open.result)
     open.onerror=()=>reject(open.error)
   })
-  const db=await database
+}
+
+// Receiving a remote tree may hide a locally drafted page. Check closed tabs
+// as well, without loading large unsaved image buffers into the renderer.
+export async function firstDraft(library:string,id?:PageId) {
+  const db=await openDrafts()
+  return new Promise<PageId|undefined>((resolve,reject)=>{
+    const tx=db.transaction('drafts','readonly')
+    const range=id===undefined ? IDBKeyRange.bound([library],[library,[]]) : IDBKeyRange.only([library,id])
+    const request=tx.objectStore('drafts').getKey(range)
+    tx.oncomplete=()=>resolve((request.result as [string,PageId]|undefined)?.[1])
+    tx.onabort=()=>reject(tx.error)
+  })
+}
+
+async function draft(library:string, id:PageId, value?:Draft|null) {
+  const db=await openDrafts()
   return new Promise<Draft|undefined>((resolve,reject)=>{
     const tx=db.transaction('drafts',value===undefined ? 'readonly' : 'readwrite')
     const store=tx.objectStore('drafts')
@@ -95,7 +111,20 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
   saved.text=saved.text.replace(/\r\n?/g,'\n')
   let changes:ChangeSet|undefined=ChangeSet.empty(saved.text.length)
   let tail:ChangeSet|undefined
-  const restored=recovery && recovery.revision===saved.revision ? loadChanges(recovery.changes,recovery.text.length) : undefined
+  const trace=recovery && loadChanges(recovery.changes,recovery.text.length)
+  const restored=recovery?.revision===saved.revision ? trace : undefined
+  // A byte-identical copy is not a draft unless it still carries a request
+  // or a moved (or unreadable) edit trace. Don't hide a slot until its
+  // removal succeeds: it also guards remote reception and page organization.
+  if (readable && recovery && !pending.value && recovery.text===saved.text &&
+      (recovery.changes===undefined || (trace && !shifted(trace)))) {
+    try {
+      await drafts(library,id,null)
+      recovery=undefined
+    } catch {
+      warning='无法清除重复的本机草稿，请重试。'
+    }
+  }
   let current:Text|undefined
   let serialized:string|undefined
   let timer:number|undefined
@@ -108,7 +137,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     get text(){ return current ? (serialized ??= current.toString()) : saved.text },
     get pending(){ return !!pending.value },
     dirty:false, writing:false, draftSaved:false, error:warning,
-    retry, recovery:!pending.value && recovery?.text===saved.text && !shifted(restored) ? undefined : recovery,
+    retry,recovery,
     impact:undefined as Impact|undefined,
     edit, save, flush, discard,
   })

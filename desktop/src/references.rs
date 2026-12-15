@@ -6,7 +6,7 @@ use crate::files::{Checked, digest, valid_id, valid_image_name};
 use crate::{points, store, workspace::Workspace};
 use anchors::valid_anchor;
 pub(crate) use anchors::{
-    Edit, apply, bind, binding, choices, extraction, lf, restore, search_sections,
+    Edit, apply, bind, binding, choices, extraction, lf, restore, search_sections, verify_ranges,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};

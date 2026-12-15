@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ArrowLeft, ArrowUpRight, FolderOpen, FolderPlus, LibraryBig } from '@lucide/vue'
+import { ArrowLeft, ArrowUpRight, CloudDownload, FolderOpen, FolderPlus, LibraryBig } from '@lucide/vue'
 
 defineProps<{ current?:string; busy:boolean; error:string }>()
 defineEmits<{
   choose:[action:'open'|'create'|'samples']
+  recover:[]
   back:[]
 }>()
 </script>
@@ -18,9 +19,12 @@ defineEmits<{
         <button class="primary" :disabled="busy" @click="$emit('choose','open')"><FolderOpen/>打开知识库</button>
         <button :disabled="busy" @click="$emit('choose','create')"><FolderPlus/>新建知识库</button>
       </div>
-      <button class="example" :disabled="busy" @click="$emit('choose','samples')">
-        <LibraryBig/>用三篇示例创建新库<ArrowUpRight/>
-      </button>
+      <div class="more">
+        <button :disabled="busy" @click="$emit('recover')"><CloudDownload/>恢复或接入 GitHub</button>
+        <button :disabled="busy" @click="$emit('choose','samples')">
+          <LibraryBig/>用三篇示例创建新库<ArrowUpRight/>
+        </button>
+      </div>
       <div class="feedback" aria-live="polite">
         <span v-if="busy">请在系统窗口中选择文件夹…</span>
         <span v-else-if="error" role="alert">{{ error }}</span>
@@ -71,9 +75,10 @@ p { margin:14px 0 34px; font-size:15px; color:#526865 }
 .choices button:not(.primary) { background:#ffffffd9; border:1px solid #c8d7d3 }
 .choices button:not(.primary):hover { background:#edf5f2 }
 .choices button.primary:hover { background:#0b554e }
-.example,.back { padding-inline:0; color:var(--accent); margin-top:18px; font-size:13px }
-.example:hover,.back:hover { background:transparent; text-decoration:underline }
-.example svg:last-child { width:14px }
+.more { display:flex; gap:20px; margin-top:15px }
+.more button,.back { padding-inline:0; color:var(--accent); font-size:13px }
+.more button:hover,.back:hover { background:transparent; text-decoration:underline }
+.more .lucide-arrow-up-right { width:14px }
 .back,.hint { position:absolute; bottom:7%; max-width:65%; white-space:normal }
 .hint,.feedback { color:#637875; font-size:13px }
 .feedback { margin-top:8px; max-width:390px; min-height:42px; line-height:1.6 }
