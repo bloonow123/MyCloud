@@ -12,7 +12,8 @@ const props = defineProps<{
   selected?:string
   matches:ReadonlySet<string>|null
   tree:Pick<PageTreeState,'notes'|'path'>
-  excerpt:string
+  // The sample map has no details pane. Only it needs the in-canvas card.
+  excerpt?:string
   localCount:number
 }>()
 const emit = defineEmits<{
@@ -454,8 +455,7 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
     if (props.selected && props.selected!==focus && centers.has(props.selected)) drawPoint(props.selected,centers.get(props.selected)!)
     if (focus && centers.has(focus)) drawPoint(focus,centers.get(focus)!)
 
-    // Only one verified excerpt can be open. Keep its neighbours as landmarks.
-    if (depth>2 && selectedDot) {
+    if (depth>2 && selectedDot && props.excerpt!==undefined) {
       const {x,y}=project(selectedDot)
       if (visible(x,y,0,0)) {
         const t=depth-2, w=Math.min(300,width-24)
@@ -625,14 +625,14 @@ canvas:active { cursor:grabbing }
 .legend { left:16px; bottom:22px; gap:6px; pointer-events:none }
 i { width:10px; height:10px; border-radius:50%; background:#1f5da3 }
 i+i { margin-left:8px; border:2px solid #576166; background:#fffefa }
-.zoom,.levels,.trace { background:white; border:1px solid #dce3ef; border-radius:9px; padding:3px; box-shadow:0 2px 6px #243e7310 }
+.zoom,.levels,.trace { background:var(--mc-paper,white); border:1px solid var(--line); border-radius:9px; padding:3px; box-shadow:0 2px 6px #183e3710 }
 .zoom { bottom:14px; right:16px }
-.zoom button { width:30px; height:30px; padding:0; color:#53647f }
+.zoom button { width:30px; height:30px; padding:0; color:var(--ink) }
 .zoom button:last-child { border-left:1px solid var(--line); border-radius:0 6px 6px 0; margin-left:2px }
 .zoom span { min-width:42px; text-align:center; font-variant-numeric:tabular-nums }
 .levels { top:14px; left:14px }
-.levels button { height:28px; color:#526078; font-size:13px }
+.levels button { height:28px; color:var(--ink); font-size:13px }
 .levels button[aria-pressed=true] { background:#e0eee6; color:#136456; font-weight:550 }
-.trace { top:14px; right:14px; padding:0 10px; color:#3d5b8a }
+.trace { top:14px; right:14px; padding:0 10px; color:var(--mc-accent,#3d5b8a) }
 @container(max-width:415px) { .trace { top:57px } }
 </style>

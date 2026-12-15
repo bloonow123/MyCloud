@@ -1,17 +1,17 @@
 <script setup lang="ts">
-import { ArrowLeft, ArrowUpRight, CloudDownload, FolderOpen, FolderPlus, LibraryBig } from '@lucide/vue'
+import { ArrowLeft, CloudDownload, FolderClock, FolderOpen, FolderPlus, LibraryBig } from '@lucide/vue'
 
 defineProps<{ current?:string; busy:boolean; error:string }>()
 defineEmits<{
   choose:[action:'open'|'create'|'samples']
-  recover:[]
+  recover:[source:'backup'|'github']
   back:[]
 }>()
 </script>
 
 <template>
   <section class="picker" aria-label="选择本地知识库">
-    <div class="logo"><img src="/static/cloud.svg" alt="">MyCloud</div>
+    <div class="logo"><img src="./cloud.svg" alt="">MyCloud</div>
     <div class="choose">
       <h1>本地知识库</h1>
       <p>打开已有的知识库，或选择一个空文件夹开始写作。</p>
@@ -20,18 +20,17 @@ defineEmits<{
         <button :disabled="busy" @click="$emit('choose','create')"><FolderPlus/>新建知识库</button>
       </div>
       <div class="more">
-        <button :disabled="busy" @click="$emit('recover')"><CloudDownload/>恢复或接入 GitHub</button>
-        <button :disabled="busy" @click="$emit('choose','samples')">
-          <LibraryBig/>用三篇示例创建新库<ArrowUpRight/>
-        </button>
+        <button :disabled="busy" @click="$emit('recover','backup')"><FolderClock/>恢复本机备份</button>
+        <button :disabled="busy" @click="$emit('recover','github')"><CloudDownload/>从 GitHub 接入</button>
+        <button :disabled="busy" @click="$emit('choose','samples')"><LibraryBig/>用三篇示例创建新库</button>
       </div>
       <div class="feedback" aria-live="polite">
-        <span v-if="busy">请在系统窗口中选择文件夹…</span>
+        <span v-if="busy">正在准备知识库…</span>
         <span v-else-if="error" role="alert">{{ error }}</span>
         <span v-else-if="current">切换前会保留未保存的草稿，不会自动发布正文。</span>
       </div>
     </div>
-    <button class="back" v-if="current" :disabled="busy" @click="$emit('back')"><ArrowLeft/>返回「{{ current }}」</button>
+    <button class="back" v-if="current" :disabled="busy" :title="current" @click="$emit('back')"><ArrowLeft/><span>返回「{{ current }}」</span></button>
     <div v-else class="hint">笔记与图片保存在这台电脑上，无需联网。</div>
     <svg class="landscape" viewBox="0 0 860 740" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">
       <defs>
@@ -42,7 +41,7 @@ defineEmits<{
           <stop stop-color="#30796f"/><stop offset="1" stop-color="#c6dcd0"/>
         </linearGradient>
         <linearGradient id="veil" x2="1" y2="0">
-          <stop stop-color="#fcfbf7"/><stop offset="1" stop-color="#fcfbf7" stop-opacity="0"/>
+          <stop stop-color="var(--mc-paper)"/><stop offset="1" stop-color="var(--mc-paper)" stop-opacity="0"/>
         </linearGradient>
       </defs>
       <circle cx="613" cy="223" r="48" fill="#e9ac78" opacity=".79"/>
@@ -62,29 +61,31 @@ defineEmits<{
 <style scoped>
 .picker {
   width:100%; height:100%; position:relative; isolation:isolate; overflow:hidden;
-  display:flex; align-items:center; padding-left:9%; background:#fcfbf7; color:#1e3939;
+  display:flex; align-items:center; padding-left:9%; background:var(--mc-paper); color:var(--mc-ink);
 }
 .landscape { position:absolute; z-index:-1; top:0; right:0; width:76%; height:100%; pointer-events:none }
 .logo,.choices { display:flex; align-items:center; gap:12px }
-.logo { position:absolute; top:7%; font-size:23px; font-weight:650; letter-spacing:-.7px }
+.logo { position:absolute; top:7%; font-size:23px; font-weight:650; letter-spacing:-.7px; color:var(--mc-accent) }
 .logo img { width:34px }
 .choose { padding-top:26px }
 h1 { font-size:clamp(36px,4vw,52px); margin:0; font-weight:630; letter-spacing:.03em }
-p { margin:14px 0 34px; font-size:15px; color:#526865 }
+p { margin:14px 0 32px; font-size:15px; color:var(--mc-muted) }
 .choices button { height:44px; padding:0 22px; border-radius:8px; font-size:15px }
 .choices button:not(.primary) { background:#ffffffd9; border:1px solid #c8d7d3 }
-.choices button:not(.primary):hover { background:#edf5f2 }
-.choices button.primary:hover { background:#0b554e }
+.choices button:not(.primary):hover { background:var(--mc-side) }
+.choices button.primary:hover:not(:disabled) { background:#0b554e }
 .more { display:flex; gap:20px; margin-top:15px }
-.more button,.back { padding-inline:0; color:var(--accent); font-size:13px }
-.more button:hover,.back:hover { background:transparent; text-decoration:underline }
-.more .lucide-arrow-up-right { width:14px }
-.back,.hint { position:absolute; bottom:7%; max-width:65%; white-space:normal }
-.hint,.feedback { color:#637875; font-size:13px }
-.feedback { margin-top:8px; max-width:390px; min-height:42px; line-height:1.6 }
+.more button,.back { padding-inline:0; color:var(--mc-accent); font-size:13px }
+.more button:hover:not(:disabled),.back:hover:not(:disabled) { background:transparent; text-decoration:underline; text-underline-offset:4px }
+.more svg { width:16px }
+.back,.hint { position:absolute; bottom:7%; max-width:63% }
+.back span { overflow:hidden; text-overflow:ellipsis }
+.hint,.feedback { color:var(--mc-muted); font-size:13px }
+.feedback { margin-top:8px; max-width:400px; min-height:42px; line-height:1.6; overflow-wrap:anywhere }
 .feedback [role=alert] { color:#a8432a }
 @media (max-width:1000px) {
   .landscape { width:60%; mask-image:linear-gradient(90deg,transparent,#000 62%) }
   .picker { padding-left:6% }
+  .more { gap:14px }
 }
 </style>

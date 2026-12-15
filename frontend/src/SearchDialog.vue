@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, h, nextTick, onDeactivated, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, h, onDeactivated, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { Clock3, FileText, Network, RefreshCw, Search, X } from '@lucide/vue'
 import { account, authorized } from './access'
 import { desktopCall, desktopLibrary } from './desktop/api'
+import { usePickerKeys } from './pickerKeys'
 import type { Destination } from './searchNavigation'
 import type { PageTreeState } from './tree'
 
@@ -15,13 +16,11 @@ const props = defineProps<{ tree:Pick<PageTreeState,'notes'|'path'> }>()
 const emit = defineEmits<{ active:[visible:boolean]; pick:[target:Destination]; point:[id:string] }>()
 const modal = ref<HTMLDialogElement>()
 const input = ref<HTMLInputElement>()
-const list = ref<HTMLElement>()
 const query = ref('')
 const term = computed(() => query.value.trim())
 const points = shallowRef<PointHit[]>([])
 const hits = shallowRef<Hit[]>([])
 const recent = shallowRef<Visit[]>([])
-const selected = ref(0)
 const next = ref<number|null>(null)
 const visiblePages = ref(40)
 const loading = ref(false)
@@ -43,6 +42,19 @@ const local = computed(() => {
 const rows = computed<(Page|Hit|Visit|PointHit)[]>(() => [
   ...recent.value, ...points.value, ...hits.value, ...local.value.slice(0,visiblePages.value),
 ])
+const {list,selected,resetSelection,onKey} = usePickerKeys(rows,row=>{
+  if (row) return choose(row)
+  if (!loading.value || !term.value) return
+  const key = term.value.toLowerCase()
+  const title = props.tree.notes.value.find(p=>p.title.toLowerCase().includes(key))
+  if (title) return choose(title)
+  // Enter before the debounce expires applies to this query only.
+  openFirst = true
+  if (!request) {
+    window.clearTimeout(timer)
+    void load()
+  }
+})
 const pattern = computed(() => new RegExp('(' + term.value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&') + ')','iu'))
 function Highlight({text}:{text:string}) {
   if (!term.value) return text
@@ -101,11 +113,10 @@ function refresh() {
   hits.value = []
   recent.value = []
   visiblePages.value = 40
-  selected.value = 0
+  resetSelection()
   next.value = null
   partial.value = false
   error.value = ''
-  list.value?.scrollTo(0,0)
   if (!modal.value?.open) return
   loading.value = true
   if (term.value) timer = window.setTimeout(()=>load(),130)
@@ -163,34 +174,6 @@ function choose(row:Page|Hit|Visit|PointHit) {
     ? {id:row.id,line:row.line,revision:row.revision,query:term.value}
     : {id:row.id})
 }
-async function onKey(event:KeyboardEvent) {
-  if (event.isComposing) return
-  if (event.key==='Enter') {
-    event.preventDefault()
-    const row = rows.value[selected.value]
-    if (row) choose(row)
-    else if (loading.value && term.value) {
-      const key = term.value.toLowerCase()
-      const title = props.tree.notes.value.find(p=>p.title.toLowerCase().includes(key))
-      if (title) choose(title)
-      else {
-        // Enter before the debounce expires applies to this query only.
-        openFirst = true
-        if (!request) {
-          window.clearTimeout(timer)
-          void load()
-        }
-      }
-    }
-    return
-  }
-  if (!['ArrowDown','ArrowUp'].includes(event.key) || !rows.value.length) return
-  event.preventDefault()
-  const count = rows.value.length
-  selected.value = (selected.value + (event.key==='ArrowDown' ? 1 : -1) + count) % count
-  await nextTick()
-  list.value?.querySelector('[aria-selected=true]')?.scrollIntoView({block:'nearest'})
-}
 </script>
 
 <template>
@@ -201,7 +184,7 @@ async function onKey(event:KeyboardEvent) {
         <input ref="input" v-model="query" maxlength="128" autofocus autocomplete="off" spellcheck="false"
           aria-label="搜索页面标题、章节或正文" placeholder="搜索页面标题、章节或正文…" role="combobox"
           aria-expanded="true" aria-controls="matches" :aria-activedescendant="rows[selected] ? 'hit-'+selected : undefined"
-          @keydown="onKey">
+          @keydown="onKey" @compositionstart="openFirst=false">
         <button v-if="query" class="icon" aria-label="清空搜索" @click="query=''; input?.focus()"><X/></button>
         <button class="escape" aria-label="关闭搜索" @click="dismiss">Esc</button>
       </div>
@@ -216,7 +199,7 @@ async function onKey(event:KeyboardEvent) {
             </div>
             <button :id="'hit-'+i" class="result" :class="{'search-hit':'line' in row,'recent-hit':'lastAt' in row}"
               :data-id="row.id" :data-line="'line' in row ? row.line : undefined" role="option"
-              :aria-selected="i===selected" tabindex="-1" @mousemove="selected=i" @mousedown.prevent @click="choose(row)">
+              :aria-selected="i===selected" tabindex="-1" @pointermove="selected=i" @mousedown.prevent @click="choose(row)">
               <Clock3 v-if="'lastAt' in row"/><Network v-else-if="'lit' in row"/><FileText v-else/>
               <span class="content">
                 <span class="topic"><Highlight :text="row.title"/>
@@ -244,7 +227,7 @@ async function onKey(event:KeyboardEvent) {
         </template>
       </div>
       <div class="search-foot">
-        <span class="tips"><kbd>↑</kbd><kbd>↓</kbd> 选择　<kbd>Enter</kbd> 打开</span>
+        <span class="tips"><kbd>↑</kbd><kbd>↓</kbd> 选择　<kbd>Enter</kbd> {{ rows[selected] && 'lit' in rows[selected] ? '到云图' : '打开笔记' }}</span>
         <span role="status">{{ notice }}</span>
         <button :disabled="rebuilding" @click="rebuild"><RefreshCw/>{{ rebuilding ? '重建中…' : '重建索引' }}</button>
       </div>
@@ -253,28 +236,31 @@ async function onKey(event:KeyboardEvent) {
 </template>
 
 <style scoped>
-dialog { width:min(660px,94vw); background:white; box-shadow:0 20px 75px #14264932; margin: min(14dvh,120px) auto auto }
+dialog { width:min(660px,94vw); background:var(--mc-paper,white); box-shadow:0 20px 75px #14264932; margin: min(14dvh,120px) auto auto }
 .palette { display:flex; flex-direction:column; max-height:75dvh }
 .search-bar, .search-foot { display:flex; align-items:center; gap:10px; border-bottom:1px solid var(--line); padding:0 18px; flex:none }
 .search-bar { height:62px }
 .search-bar > svg { width:21px; height:21px; color:var(--accent) }
 input { flex:1; min-width:0; height:100%; font-size:16px; color:inherit; border:none; outline:none; background:none }
-input::placeholder { color:#8995a9 }
+input::placeholder { color:var(--muted) }
+.search-bar:has(input:focus-visible) { border-bottom-color:var(--accent) }
 .escape, kbd { height:auto; padding:2px 6px; border:1px solid var(--line); border-radius:5px; color:var(--muted); font:12px/1.5 var(--mono) }
 .matches { padding:8px 10px; overflow:auto; overscroll-behavior:contain; min-height:98px }
 .category { font-size:12px; color:var(--muted); font-weight:550; padding:10px 12px 6px }
 .result { width:100%; height:auto; padding:10px 12px; gap:12px; justify-content:flex-start; text-align:left; border-radius:8px }
-.result[aria-selected=true], .result[aria-selected=true]:hover { background:var(--pale) }
-.result svg { color:#8090aa }
-.result[aria-selected=true] svg, .result[aria-selected=true] .topic { color:#2156bc }
+.result[aria-selected=true], .result[aria-selected=true]:hover {
+  background:var(--mc-selected,var(--pale)); box-shadow:inset 3px 0 var(--accent)
+}
+.result svg { color:var(--muted) }
+.result[aria-selected=true] svg, .result[aria-selected=true] .topic { color:var(--accent) }
 .content { min-width:0; flex:1 }
 .topic, .snippet, small { display:block; overflow:hidden; text-overflow:ellipsis; line-height:1.5 }
 .topic { font-weight:550 }
-.divider { color:#97a5bd }
-.snippet { margin-top:2px; color:#425473; font-size:13px; white-space:normal; overflow-wrap:anywhere;
+.divider { color:var(--muted) }
+.snippet { margin-top:2px; color:var(--mc-ink,#425473); font-size:13px; white-space:normal; overflow-wrap:anywhere;
   display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical }
 small { color:var(--muted); font-size:12px; margin-top:2px }
-.usage, .position { color:#5e708e; font-size:12px; text-align:right; font-variant-numeric:tabular-nums }
+.usage, .position { color:var(--mc-muted,#5e708e); font-size:12px; text-align:right; font-variant-numeric:tabular-nums }
 .result :deep(mark) { color:inherit; background:#ffdf92; border-radius:2px }
 .search-foot { min-height:46px; border-top:1px solid var(--line); border-bottom:0; font-size:12px; color:var(--muted) }
 .search-foot button { font-size:12px; margin-left:auto; padding:0 6px }

@@ -3,11 +3,11 @@ import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, 
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
-  ArrowLeft, BookOpen, Cloud, Copy, Trash2, ListTree, Bold, Braces, Check, ChevronRight, CodeXml, FilePlus2, FileText, HardDrive,
-  Heading1, Heading2, ImagePlus, Italic, Link2, List, Network, PanelLeft, Plus, Quote,
-  Redo2, Save, Search, Sigma, Table2, Undo2, X,
+  ArrowLeft, ArrowUpRight, BookOpen, Cloud, Trash2, Check, ChevronDown, ChevronRight, CodeXml, FileText,
+  HardDrive, PanelLeft, PanelLeftClose, Plus, Save, Search, X,
 } from '@lucide/vue'
-import { createEditor, outline, pageLink, type Heading, type Tool } from '../editor'
+import { createEditor, outline, pageLink, type Heading } from '../editor'
+import EditorTools from './EditorTools.vue'
 import PageTree from '../PageTree.vue'
 import PageDialog from '../PageDialog.vue'
 import type { Change } from '../tree'
@@ -27,6 +27,7 @@ import { sameRevision, useVault, type Library } from './vault'
 import VaultDialog from './VaultDialog.vue'
 
 const Knowledge=defineAsyncComponent(()=>import('../Knowledge.vue'))
+const knowledgeView=ref<InstanceType<typeof Knowledge>>()
 const Atlas=defineAsyncComponent(()=>import('./Atlas.vue'))
 const library=shallowRef<Library>()
 const vaultDialog=ref<InstanceType<typeof VaultDialog>>()
@@ -48,22 +49,19 @@ const points=shallowRef<ReturnType<typeof useDesktopPoints>>()
 const selectedPoint=ref<string>()
 const mountedKnowledge=ref(false)
 const knowledge=ref(false)
-const previousPage=shallowRef<{id:string; restore:()=>void}>()
+type ReturnTarget = {kind:'page'; id:string; restore:()=>void} | {kind:'map'; id:string}
+const previousPage=shallowRef<ReturnTarget>()
 let navigation=0
 const picking=ref(true)
 const switching=ref(true)
 const selectionError=ref('')
-const tools: [Tool,string,typeof Bold][] = [
-  ['undo','撤销',Undo2],['redo','重做',Redo2],['h1','一级标题',Heading1],['h2','二级标题',Heading2],
-  ['bold','加粗',Bold],['italic','斜体',Italic],['quote','引用',Quote],['list','列表',List],
-  ['block','代码块',Braces],['math','公式',Sigma],['table','表格',Table2],
-]
 const pages=shallowReactive(new Map<PageId,DocumentState>())
 const editors=new Map<PageId,ReturnType<typeof createEditor>>()
 const active=shallowRef<DocumentState>()
 const editor=computed(()=>active.value && editors.get(active.value.id))
 const sidebar=ref(true)
 const source=ref(false)
+const replacing=ref(false)
 const host=ref<HTMLElement>()
 const imageInput=ref<HTMLInputElement>()
 const inAtlas=ref(false)
@@ -78,7 +76,13 @@ const message=ref('')
 const closing=ref<HTMLDialogElement>()
 const closingPage=shallowRef<DocumentState>()
 const recovering=ref(false)
-const ancestors=computed(()=>tree.path(active.value?.id ?? null).slice(0,-1))
+const outlineOpen=ref(true)
+const currentHeading=computed(()=>{
+  const at=line.value
+  for (let i=headings.value.length-1;i>=0;i--) {
+    if (headings.value[i].line<=at) return headings.value[i].line
+  }
+})
 const children=computed(()=>notes.value.filter(n=>n.parent===active.value?.id))
 const treeBlocked=computed(()=>busy.value || !!pending.value || opening.value || recovering.value)
 const waitingForTree=computed(()=>{
@@ -166,6 +170,14 @@ function toggleSource() {
   editor.value?.setSource(source.value)
 }
 
+function toggleReplace() {
+  replacing.value=!replacing.value
+  nextTick(()=>{
+    const field=replacing.value?'replace':'search'
+    editor.value?.view.dom.querySelector<HTMLInputElement>(`.cm-search input[name=${field}]`)?.focus()
+  })
+}
+
 async function recover(useDraft:boolean) {
   if (recovering.value) return
   const page=active.value!, view=editor.value!.view
@@ -238,14 +250,17 @@ function showKnowledge(id?:string) {
   if (opening.value || picking.value) return
   navigation++
   flushActiveDraft()
+  if (previousPage.value?.kind==='map') previousPage.value=undefined
   if (id) selectedPoint.value=id
   mountedKnowledge.value=knowledge.value=true
 }
 
-async function backToDraft() {
+async function goBack() {
   const page=previousPage.value
+  if (!page || opening.value) return
+  if (page.kind==='map') return showKnowledge()
   previousPage.value=undefined
-  if (!page || !pages.has(page.id)) return
+  if (!pages.has(page.id)) return
   await openNote(page.id)
   if (active.value?.id===page.id) page.restore()
 }
@@ -258,7 +273,7 @@ async function navigate(hit:Destination, start?:number) {
   if (original && view && !knowledge.value) {
     const {doc,selection}=view.state
     const scroll=view.scrollSnapshot()
-    previousPage.value={id:original.id,restore(){
+    previousPage.value={kind:'page',id:original.id,restore(){
       if (editor.value?.view===view && view.state.doc===doc) view.dispatch({selection,effects:scroll})
     }}
   }
@@ -269,6 +284,8 @@ async function navigate(hit:Destination, start?:number) {
     if (fromMap) warn(failure.value || '无法读取原文。')
     return
   }
+  // The mounted map retains its viewport, selection and filter until the library changes.
+  if (fromMap) previousPage.value={kind:'map',id:page.id}
   const stale=unsafe.value.has(page.id)
   if (start!==undefined) {
     if (stale || hit.revision!==page.revision || !Number.isInteger(start) || start<0 || start>=entry.view.state.doc.lines) {
@@ -391,15 +408,23 @@ function insertImage() {
 }
 
 function keydown(event:KeyboardEvent) {
-  if (locked.value || picking.value || leaving.value || knowledge.value || event.isComposing || document.querySelector('dialog[open]')) return
-  if (event.altKey && event.key==='ArrowLeft' && previousPage.value) {
-    event.preventDefault()
-    void backToDraft()
+  if (locked.value || picking.value || leaving.value || event.isComposing || document.querySelector('dialog[open]')) return
+  const key=event.key.toLowerCase()
+  const modifier=event.ctrlKey || event.metaKey
+  if (knowledge.value) {
+    if (modifier && (key==='p' || key==='k')) {
+      event.preventDefault()
+      knowledgeView.value?.focus()
+    }
     return
   }
-  if (!(event.ctrlKey || event.metaKey)) return
-  const key=event.key.toLowerCase()
-  if (!['s','/','w','n','tab','p','k'].includes(key)) return
+  if (event.altKey && event.key==='ArrowLeft' && previousPage.value && !inAtlas.value) {
+    event.preventDefault()
+    void goBack()
+    return
+  }
+  if (!modifier || !['s','/','w','n','tab','p','k','f'].includes(key)) return
+  if (key==='f' && event.defaultPrevented) return
   event.preventDefault()
   if (inAtlas.value || opening.value || recovering.value) return
   if (key==='p' || key==='k') return searchDialog.value?.open()
@@ -415,7 +440,8 @@ function keydown(event:KeyboardEvent) {
     return
   }
   if (active.value.recovery || waitingForTree.value) return
-  if (key==='/') toggleSource()
+  if (key==='f') editor.value?.run('find')
+  else if (key==='/') toggleSource()
   else void saveCurrent()
 }
 
@@ -487,7 +513,10 @@ async function showLibrary(selected:Library) {
   active.value=undefined
   mountedAtlas.value=false
   inAtlas.value=false
-  if (!receiving) sidebar.value=true
+  if (!receiving) {
+    sidebar.value=true
+    outlineOpen.value=true
+  }
   source.value=false
   headings.value=[]
   navigation++
@@ -632,19 +661,22 @@ onUnmounted(vault.stop)
 <template>
   <div class="workspace desktop">
     <LibraryPicker v-if="picking" :current="library?.name" :busy="switching || !!running || locked" :error="selectionError"
-      @recover="vaultDialog?.open(true)"
+      @recover="vaultDialog?.open($event)"
       @choose="choose" @back="picking=false; selectionError=''; editor?.view.focus()"/>
-    <Knowledge v-if="library && mountedKnowledge && points" :key="'map-'+library.id" v-show="knowledge"
+    <Knowledge ref="knowledgeView" v-if="library && mountedKnowledge && points" :key="'map-'+library.id" v-show="knowledge"
       :visible="knowledge" :model="points" :tree="tree" :selected="selectedPoint"
       :inert="locked || leaving" @select="selectedPoint=$event" @active="managing=$event" @repaired="repaired"
       @read="item=>navigate({id:item.note,revision:item.revision},item.start)" @document="navigate"
       @back="knowledge=false; active && openNote(active.id)"/>
     <aside v-if="library" v-show="sidebar && !picking && !knowledge" :key="library.id" :inert="locked || leaving">
-      <div class="brand"><img src="/static/cloud.svg" alt="">MyCloud</div>
-      <button class="entry" title="搜索和最近访问 (Ctrl+P)" aria-label="搜索与最近访问" :disabled="opening" @click="searchDialog?.open()">
+      <div class="brand">
+        <img src="./cloud.svg" alt="">MyCloud
+        <button class="icon" title="收起侧栏" aria-label="收起侧栏" @click="sidebar=false"><PanelLeftClose/></button>
+      </div>
+      <button class="entry quick" title="搜索和最近访问 (Ctrl+P)" aria-label="搜索与最近访问" :disabled="opening" @click="searchDialog?.open()">
         <Search/>搜索与最近访问<kbd>Ctrl P</kbd>
       </button>
-      <button class="entry" :disabled="opening" @click="showKnowledge()"><Network/>知识云图</button>
+      <button class="entry islands" :disabled="opening" @click="showKnowledge()">知识云图<ArrowUpRight/></button>
       <PageTree :notes="notes" :active="active?.id" :dirty="dirtyIds" :busy="treeBlocked"
         @organize="openOrganizer"
         @select="openNote" @refresh="tree.refresh" @reorder="tree.reorder"
@@ -652,12 +684,16 @@ onUnmounted(vault.stop)
         @rename="id=>pageDialog?.open({kind:'rename',id})"
         @move="id=>pageDialog?.open({kind:'move',id})"/>
       <template v-if="!inAtlas && headings.length">
-        <div class="side-label">本篇大纲</div>
-        <div class="outline">
+        <button class="side-label outline-toggle" :aria-expanded="outlineOpen" @click="outlineOpen=!outlineOpen">
+          本篇大纲<ChevronDown v-if="outlineOpen"/><ChevronRight v-else/>
+        </button>
+        <div v-show="outlineOpen" class="outline">
           <button v-for="h in headings" :key="h.line" :style="{paddingLeft:(h.level*11)+'px'}"
+            :class="{here:h.line===currentHeading}" :aria-current="h.line===currentHeading ? 'location' : undefined"
             :title="h.text" @click="editor?.jump(h.line)">{{ h.text }}</button>
         </div>
       </template>
+      <div class="mountains" aria-hidden="true"></div>
       <div class="shelf">
         <button class="entry" :disabled="treeBlocked" @click="organize?.open({mode:'trash'})"><Trash2/>回收站</button>
         <button v-if="byId.has('welcome')" class="entry" :aria-pressed="inAtlas" :disabled="opening"
@@ -674,8 +710,10 @@ onUnmounted(vault.stop)
     </aside>
     <main v-show="!picking && !knowledge" :inert="locked || leaving">
       <header>
-        <button class="icon" title="切换侧栏" aria-label="切换侧栏" @click="sidebar=!sidebar"><PanelLeft/></button>
-        <button v-if="previousPage && !inAtlas" class="icon" title="返回原稿 (Alt+←)" aria-label="返回原稿" @click="backToDraft"><ArrowLeft/></button>
+        <button v-if="!sidebar" class="icon" title="展开侧栏" aria-label="展开侧栏" @click="sidebar=true"><PanelLeft/></button>
+        <button v-if="previousPage && !inAtlas" class="back" :title="previousPage.kind==='map'?'返回云图 (Alt+←)':'返回原稿 (Alt+←)'" @click="goBack">
+          <ArrowLeft/>{{ previousPage.kind==='map'?'返回云图':'返回原稿' }}
+        </button>
         <div v-if="inAtlas" class="crumb"><span>{{ library?.name }}</span><ChevronRight/>示例云图</div>
         <template v-else>
           <div ref="tabs" class="tabs" role="tablist" aria-label="已打开的页面">
@@ -709,27 +747,18 @@ onUnmounted(vault.stop)
       <Atlas v-if="mountedAtlas" v-show="inAtlas" @open="openNote"/>
       <div v-show="!inAtlas" class="writing" :inert="waitingForTree"
         @keydown="reading=true" @pointerdown="reading=true" @wheel.passive="reading=true">
-        <div v-if="active" class="tools" :inert="!!active.recovery">
-          <button v-for="[tool,label,icon] in tools" :key="tool" class="icon" :title="label" :aria-label="label"
-            @click="editor?.run(tool)"><component :is="icon"/></button>
-          <button class="icon" aria-label="插入图片" title="插入图片" @click="imageInput?.click()"><ImagePlus/></button>
-          <input ref="imageInput" type="file" hidden accept="image/png,image/jpeg,image/gif,image/webp" @change="insertImage">
-          <button class="icon" aria-label="插入引用" title="插入引用（输入 [[）" @click="pickLink()"><Link2/></button>
-          <button class="icon" aria-label="新建子页面并插入链接" title="新建子页面并插入链接" :disabled="treeBlocked"
-            @click="pageDialog?.open({kind:'create',parent:active.id,link:true})"><FilePlus2/></button>
-          <button class="icon" aria-label="复制引用" title="复制引用" @click="copyReference"><Copy/></button>
-          <button class="icon" aria-label="反向链接" title="反向链接" @click="showBacklinks"><ListTree/></button>
-          <button class="icon" aria-label="查找" title="查找 (Ctrl+F)" @click="editor?.run('find')"><Search/></button>
-        </div>
+        <EditorTools v-if="active" :inert="!!active.recovery" :tree-blocked="treeBlocked"
+          @run="editor?.run($event)" @image="imageInput?.click()" @reference="pickLink()"
+          @child="pageDialog?.open({kind:'create',parent:active.id,link:true})"
+          @copy="copyReference" @backlinks="showBacklinks"/>
+        <input ref="imageInput" type="file" hidden accept="image/png,image/jpeg,image/gif,image/webp" @change="insertImage">
         <div v-if="failure || active?.error" role="alert" class="notice">{{ failure || active?.error }}</div>
-        <div v-if="active && ancestors.length" class="path" aria-label="页面路径">
-          <template v-for="page in ancestors" :key="page.id">
-            <button @click="openNote(page.id)">{{ page.title }}</button><ChevronRight/>
-          </template>
-          <span>{{ byId.get(active.id)?.title }}</span>
-        </div>
         <div class="paper">
-          <div ref="host" class="editors" :inert="!!active?.recovery"></div>
+          <div ref="host" class="editors" :class="{replacing}" :inert="!!active?.recovery"></div>
+          <button class="replace-toggle" :aria-expanded="replacing" :disabled="!!active?.recovery"
+            :aria-label="replacing?'收起替换':'展开替换'" :title="replacing?'收起替换':'展开替换'" @click="toggleReplace">
+            <ChevronDown v-if="replacing"/><ChevronRight v-else/>
+          </button>
           <div v-if="!active && !opening" class="empty">
             <button :disabled="treeBlocked" @click="pageDialog?.open({kind:'create',parent:null})"><Plus/>新建根页面</button>
             <button @click="sidebar=true">从侧栏打开已有笔记</button>
@@ -739,8 +768,16 @@ onUnmounted(vault.stop)
               <h2>发现上次未保存的草稿</h2>
               <p v-if="active.pending">上次保存待核。恢复输入后可继续核对，不会自动提交。</p>
               <p v-else>{{ active.recovery.revision===active.revision ? '恢复后仍需手动保存。' : '正文修订已变化。请先对照，恢复仅替换编辑区。' }}</p>
-              <pre v-if="active.recovery.revision!==active.revision">{{ active.text }}</pre>
-              <pre>{{ active.recovery.text }}</pre>
+              <div class="drafts">
+                <section v-if="active.recovery.revision!==active.revision">
+                  <strong>本机正文 · 修订 {{ active.revision }}</strong>
+                  <pre>{{ active.text }}</pre>
+                </section>
+                <section>
+                  <strong>本机草稿 · 基于修订 {{ active.recovery.revision }}</strong>
+                  <pre>{{ active.recovery.text }}</pre>
+                </section>
+              </div>
               <div class="row" :inert="recovering">
                 <button :disabled="active.pending" @click="recover(false)">丢弃草稿</button>
                 <button class="primary" @click="recover(true)">{{ active.recovery.revision===active.revision?'恢复草稿':'采用草稿替换编辑区' }}</button>
@@ -753,11 +790,14 @@ onUnmounted(vault.stop)
           <div><button v-for="child in children" :key="child.id" @click="openNote(child.id)"><FileText/>{{ child.title }}</button></div>
         </details>
         <footer v-if="active">
-          <div class="status">
+          <div class="status" :class="{draft:active.dirty || active.recovery}">
             <i v-if="active.dirty || active.recovery"></i><Check v-else/>
             {{ active.writing?'正在保存':active.pending?'保存结果待核':active.recovery?'等待核对草稿':active.dirty?(active.draftSaved?'草稿已保留 · 未正式保存':'未保存'):'已保存到本机' }}
           </div>
-          <span class="stat">第 {{ line }} 行 / 共 {{ lines }} 行　 ·　修订 {{ active.revision }}</span>
+          <span class="stat">第 {{ line }} 行 / 共 {{ lines }} 行 · 修订 {{ active.revision }}</span>
+          <button v-if="badge" class="sync" :class="{issue:vault.conflict.value || vault.remoteIssue.value || vault.error.value}"
+            aria-label="查看整库同步状态" :title="vault.remoteIssue.value || vault.error.value || '仅同步已保存的内容'"
+            @click="vaultDialog?.open()"><Cloud/>整库 · {{ badge }}</button>
         </footer>
       </div>
     </main>
@@ -832,42 +872,100 @@ onUnmounted(vault.stop)
 </template>
 
 <style scoped>
-.desktop {
-  --ink:#243c3c; --accent:#14675f; --muted:#657774; --pale:#deefeb;
-  --sidebar:#f5f8f7; --line:#e2e9e6;
+.desktop { background:var(--mc-paper); color:var(--ink) }
+.desktop aside {
+  position:static; width:clamp(220px,19.2vw,264px);
+  padding-bottom:7px; font-size:13px;
 }
-.desktop aside { position:static }
-.entry { justify-content:flex-start; padding:0 11px; height:39px; gap:11px; flex-shrink:0; margin-bottom:3px }
-.entry[aria-pressed=true] { color:var(--accent); background:#dceee8; font-weight:600 }
-.desktop :deep(.node.current),.tab.chosen { background:var(--pale); color:var(--accent) }
-.desktop :deep(.tree-heading) { margin-top:8px }
-.desktop :deep(nav) { flex:0 1 auto; max-height:none; min-height:40px; margin-bottom:10px }
-.desktop aside:has(.outline) :deep(nav) { max-height:43vh }
-.side-label { margin:6px 0 4px; font-size:12px }
-.shelf { margin-top:auto; display:flex; flex:none }
-.shelf button { gap:6px; font-size:13px; color:var(--muted) }
-.entry kbd { margin-left:auto; font-size:11px; color:var(--muted) }
-.device { margin:0 0 12px; justify-content:flex-start; gap:9px; color:var(--muted); font-size:13px; flex:none }
+.brand { height:64px; padding:0 3px; margin:0; gap:8px }
+.brand img { width:33px; height:33px }
+.brand button { margin-left:auto }
+.entry { flex:none; justify-content:flex-start; color:var(--muted); height:34px; gap:8px }
+.quick { background:var(--mc-paper); border:1px solid var(--line) }
+.entry kbd { margin-left:auto; font-size:11px }
+button.islands {
+  justify-content:flex-start; align-items:flex-start; gap:4px; padding:10px 12px;
+  height:clamp(54px,8.5vh,78px); color:var(--accent); font-weight:600; font-size:14px;
+  border-radius:10px; margin:10px 0 7px;
+  background:var(--pale) url('./islands.svg') right center / cover no-repeat;
+}
+.islands svg { width:15px; margin-top:1px }
+button.islands:not(:disabled):hover { background-color:#cbe7dc; color:#0d584f; box-shadow:inset 0 0 0 1px #a3cfc1 }
+.desktop aside :deep(.tree-heading),.outline-toggle {
+  font-size:12px; font-weight:600; height:31px; padding-left:7px; margin:2px 0;
+}
+.desktop aside :deep(nav) { flex:0 1 auto; min-height:65px; max-height:none; margin:0 }
+.desktop aside:has(.outline-toggle[aria-expanded=true]) :deep(nav) { max-height:40vh }
+.desktop aside :deep(.node) { height:32px; color:var(--ink) }
+.desktop aside :deep(.node.current),.tab.chosen,.entry[aria-pressed=true] {
+  background:var(--pale); color:var(--accent); font-weight:600;
+}
+.desktop aside :deep(.node:not(.current):is(:hover,.opened)) { background:#e3ede7 }
+.desktop aside :deep(.page-link svg) { width:15px; color:var(--muted) }
+.outline-toggle { justify-content:space-between; margin-top:7px }
+.outline { flex:0 1 auto; min-height:56px; max-height:25vh; margin:0 2px 0 10px }
+.outline button { color:var(--muted); border-color:var(--line); height:27px; font-size:12px }
+.outline button.here { color:var(--accent); border-color:var(--accent) }
+.mountains {
+  flex:1 3 114px; min-height:62px; max-height:155px;
+  margin:auto -14px 0; pointer-events:none;
+  background:url('./mountains.svg') center 25% / cover no-repeat;
+  mask-image:linear-gradient(transparent,#000 11%,#000 75%,transparent);
+}
+.shelf { display:flex; flex:none }
+.shelf button { padding:0 8px; gap:5px; font-size:13px }
+.device { justify-content:flex-start; gap:8px; color:var(--muted); flex:none; padding-inline:8px; height:32px }
 .device span { text-align:left; overflow:hidden; text-overflow:ellipsis; flex:1 }
-.device.backup { margin-bottom:0 }
 .device small { color:var(--accent); font-size:12px }
-.device .issue { color:#9e481d }
-.device svg,.path svg { flex:none }
-.child-pages { flex:none }
-.child-pages summary { cursor:pointer; padding:5px 6px }
-.path span { padding-right:16px }
-.tab { max-width:100% }
-.tab [role=tab] { min-width:0 }
+.device .issue,.sync.issue,.status.draft { color:#915121 }
+.device svg,.shelf svg { width:16px }
+@media (max-height:680px) {
+  .brand { height:48px }
+  .brand img { width:28px; height:28px }
+  button.islands { height:41px; margin:6px 0 2px; background-size:auto 60px }
+  .outline-toggle { margin-top:3px }
+  .mountains { min-height:48px; flex-basis:64px }
+  .shelf button,.device { height:29px }
+}
+header { height:49px; padding:0 14px; gap:8px }
+header .back { flex:none; font-size:13px; padding-inline:6px; color:var(--accent) }
+.crumb span { color:var(--muted); text-overflow:ellipsis; overflow:hidden }
+.tab { max-width:100%; color:var(--muted) }
+.tab [role=tab] { min-width:0; height:31px }
 .tab.chosen .close-tab:hover { background:#c7e6de }
+.new-page { margin:0 }
+.actions { flex:none; gap:10px }
+.modes { background:var(--sidebar); padding:2px }
+.modes button { color:var(--muted) }
+.modes [aria-pressed=true] { color:var(--accent); background:var(--mc-paper) }
+button.save { height:31px; min-width:78px; font-size:13px; padding-inline:10px }
+button.save:disabled { background:var(--sidebar); color:var(--muted); opacity:1 }
+.writing { flex:1; min-height:0; display:flex; flex-direction:column; container-type:inline-size }
+.replace-toggle { display:none; position:absolute; top:5px; left:4px; width:26px; height:26px; padding:0; color:var(--accent) }
+.editors:has(> .cm-editor:not([hidden]) .cm-search) + .replace-toggle { display:flex }
+.child-pages { flex:none; padding:1px 14px }
+.child-pages summary { cursor:pointer; padding:5px 6px }
+footer { height:33px; color:var(--muted); padding:0 16px; gap:14px; white-space:nowrap }
+.status { color:var(--accent) }
+.stat { min-width:0; overflow:hidden; text-overflow:ellipsis }
+.sync { height:28px; padding-inline:5px; flex:none }
+.sync svg { width:15px }
+.restore { padding:12px; place-items:center; grid-template: minmax(0,1fr) / minmax(0,1fr) }
+.restore .card { max-height:100%; min-width:0; width:min(520px,100%); display:flex; flex-direction:column }
+.restore .card:has(section + section) { max-width:none; width:min(950px,100%) }
+.restore .card h2 { margin-bottom:9px }
+.drafts { display:flex; gap:14px; min-height:0; overflow:auto }
+.drafts section { flex:1; min-width:0; display:flex; flex-direction:column }
+.drafts strong { font-size:13px; color:var(--accent) }
+.drafts pre { margin:6px 0 0; max-height:44vh; flex:1 1 auto }
+@container (max-width:755px) {
+  .drafts { flex-direction:column }
+  .drafts section { min-height:86px }
+  .drafts pre { max-height:23vh }
+  .restore .card { padding:15px 18px }
+  .restore .row { margin-top:10px }
+}
 .link-list { margin-top:10px }
 .link-list button { text-align:left }
-.device svg { width:16px }
-.writing { flex:1; min-height:0; display:flex; flex-direction:column }
-.actions { margin-left:auto; flex:none }
-.crumb span { color:var(--muted) }
-.tools { padding:5px 16px; justify-content:safe center; border-bottom:1px solid var(--line); overflow-x:auto }
-.tools button { flex:none }
-.status { color:var(--accent) }
 .toast { z-index:3 }
-button.save:not(:disabled):hover,button.primary:hover { background:#0c504a }
 </style>

@@ -68,14 +68,14 @@ onDeactivated(close)
 </template>
 
 <style scoped>
-dialog { width:min(610px,94vw); background:white }
-.card { max-width:none; display:flex; flex-direction:column; max-height:85dvh }
+dialog { width:min(610px,94vw); background:var(--mc-paper,white) }
+.card { max-width:none; display:flex; flex-direction:column; max-height:85dvh; background:inherit }
 span,small { font-weight:400; font-size:12px; color:var(--muted) }
-input { font:inherit; padding:10px 12px; border:1px solid #ced9eb; border-radius:7px; outline-color:var(--accent) }
+input { font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:7px; outline-color:var(--accent) }
 .results { overflow:auto; margin-top:12px; overflow-wrap:anywhere }
 article { padding:11px 4px; border-bottom:1px solid var(--line) }
 .relation { display:flex; align-items:center; gap:8px; margin-top:4px }
-.relation svg { color:var(--muted) }
+.relation svg { color:#ae402d }
 button:not(.close) { color:var(--accent); white-space:normal; height:auto; padding:4px 0; text-align:left; overflow-wrap:anywhere }
 .read { font-size:13px }
 .card article p { margin:3px 0 5px; color:var(--ink) }

@@ -20,6 +20,10 @@ const merging = ref(false)
 const target = ref('')
 const preview = shallowRef<MergePreview>()
 const loading = ref(false)
+const confirming = ref(false)
+const keepEditing = ref<HTMLButtonElement>()
+const nameInput = ref<HTMLInputElement>()
+let initial = ''
 let generation = 0
 
 const others = computed(()=>points.value.filter(p=>p.id!==draft.value?.id))
@@ -35,6 +39,8 @@ async function open(point?:KnowledgePoint,merge=false) {
   }
   for (const link of draft.value.references) link.evidence ??= null
   aliases.value = point?.aliases.join('\n') ?? ''
+  initial = JSON.stringify([draft.value,aliases.value])
+  confirming.value = false
   base.value = version.value
   merging.value = merge
   preview.value = undefined
@@ -50,8 +56,19 @@ function close() {
   generation++
   editing.value = loading.value = false
   draft.value = undefined
+  confirming.value = false
+  initial = ''
   modal.value?.close()
   emit('active',false)
+}
+// Check only on Escape or ×, not on every edit to a long list of references.
+async function requestClose() {
+  if (busy.value) return
+  if (merging.value || JSON.stringify([draft.value,aliases.value])===initial) return close()
+  confirming.value=!confirming.value
+  await nextTick()
+  if (confirming.value) keepEditing.value?.focus()
+  else nameInput.value?.focus()
 }
 onDeactivated(()=>modal.value?.close())
 onActivated(()=>{ if (editing.value && !modal.value?.open) modal.value?.showModal() })
@@ -135,9 +152,17 @@ async function save() {
 </script>
 
 <template>
-  <dialog ref="modal" :aria-label="heading" @cancel.prevent="!busy && close()">
-    <form v-if="draft" class="card" @submit.prevent="save">
-      <button class="icon close" type="button" aria-label="关闭知识点编辑" :disabled="busy" @click="close"><X/></button>
+  <dialog ref="modal" :aria-label="heading" @cancel.prevent="requestClose">
+    <div v-if="confirming" class="card">
+      <h2>放弃未保存的知识点修改？</h2>
+      <p>这次填写的内容还没有保存，关闭后无法恢复。</p>
+      <div class="row">
+        <button class="danger" @click="close">放弃修改</button>
+        <button ref="keepEditing" class="primary" @click="requestClose">继续编辑</button>
+      </div>
+    </div>
+    <form v-if="draft" v-show="!confirming" class="card" @submit.prevent="save">
+      <button class="icon close" type="button" aria-label="关闭知识点编辑" :disabled="busy" @click="requestClose"><X/></button>
       <h2>{{ heading }}</h2>
       <fieldset :disabled="busy">
         <template v-if="merging">
@@ -160,7 +185,8 @@ async function save() {
           <button v-if="error && target && !stale" type="button" @click="review">重新核对</button>
         </template>
         <template v-else>
-          <label>名称<input v-model="draft.name" aria-label="知识点名称" autofocus required maxlength="120" placeholder="例如：HTTPS 身份验证"></label>
+          <label>名称<input ref="nameInput" v-model="draft.name" aria-label="知识点名称" autofocus required maxlength="120" placeholder="例如：HTTPS 身份验证"></label>
+          <label>问题或线索<input v-model="draft.question" maxlength="500" placeholder="还有哪一步没想通？"></label>
           <label>学科归属
             <select v-model="draft.home" aria-label="学科归属">
               <option :value="null">自动跟随第一处有效原文，无依据时归入未分类</option>
@@ -168,8 +194,10 @@ async function save() {
               <option v-for="page in tree.notes.value" :key="page.id" :value="page.id">{{ path(page.id) }}</option>
             </select>
           </label>
-          <label>问题或线索<input v-model="draft.question" maxlength="500" placeholder="还有哪一步没想通？"></label>
-          <label>别名<textarea v-model="aliases" rows="2" placeholder="每行一个，可留空"></textarea></label>
+          <details :open="!!original">
+            <summary>别名</summary>
+            <textarea aria-label="别名" v-model="aliases" rows="2" placeholder="每行一个，可留空"></textarea>
+          </details>
           <div class="group">
             <strong>原文依据</strong>
             <button type="button" @click="bind"><FilePlus2/>绑定原文</button>
@@ -213,19 +241,22 @@ async function save() {
 </template>
 
 <style scoped>
-dialog { width:min(580px,94vw); background:white }
-.card { max-width:none; max-height:88dvh }
-fieldset { border:0; padding:0; margin:0; min-width:0 }
-label, strong { display:block; font-weight:550; font-size:13px; color:#384962 }
-label + label { margin-top:14px }
-input:not([type=checkbox]),textarea,select { box-sizing:border-box; width:100%; min-width:0; border:1px solid #cdd7e7;
+dialog { width:min(580px,94vw); background:var(--mc-paper,white) }
+.card { max-width:none; max-height:88dvh; background:inherit }
+form.card { display:flex; flex-direction:column }
+fieldset { border:0; padding:4px 7px; margin:0 -7px; min-width:0; min-height:0; overflow:auto }
+label, strong, summary { font-weight:550; font-size:13px; color:var(--ink) }
+label, strong { display:block }
+label + label, details { margin-top:12px }
+summary { cursor:pointer; color:var(--accent) }
+input:not([type=checkbox]),textarea,select { box-sizing:border-box; width:100%; min-width:0; border:1px solid var(--line);
   background:white; border-radius:7px; padding:8px 10px; font:inherit; font-size:14px; font-weight:400; color:var(--ink); outline-color:var(--accent) }
-label input:not([type=checkbox]),label textarea,label select { margin-top:6px; display:block }
+label input:not([type=checkbox]),textarea,label select { margin-top:6px; display:block }
 textarea { resize:vertical }
 .source,.ref-row,.group,.lit { display:flex; gap:8px; align-items:center }
 .source,.group { justify-content:space-between }
 .group { margin:14px 0 7px; border-top:1px solid var(--line); padding-top:10px }
-.group button { color:var(--accent); background:#f1f6ff }
+.group button { color:var(--accent); background:var(--pale) }
 .lit { margin:8px 0; font-weight:400 }
 .lit input { margin:0; accent-color:var(--accent) }
 .ref-row .evidence { grid-column:1 / 3; color:var(--muted); font-size:13px; background:var(--sidebar); padding-block:5px }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onActivated, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, ArrowUpRight, Clock3, FileText, GitMerge, Link2, LogOut, Network, Pencil, Plus, RefreshCw, Search, X } from '@lucide/vue'
 import { desktopCall, desktopLibrary } from './desktop/api'
 import PointDialog from './PointDialog.vue'
@@ -18,6 +18,7 @@ const props = defineProps<{model:PointState; tree:MapTree; visible:boolean; sele
 const emit = defineEmits<{active:[active:boolean];back:[]; logout:[]; select:[id?:string]; read:[binding:Binding]; document:[hit:Destination]; repaired:[]}>()
 const {points,byId,version,busy,pending,retry,onlyInMemory,warning} = props.model
 const current = computed(()=>byId.value.get(props.selected ?? ''))
+const showList = ref(false)
 const {query,limit,hits,status,matches,local,shown} = useMapSearch(props.model,()=>props.visible)
 const map = ref<InstanceType<typeof PointMap>>()
 const trace = ref<InstanceType<typeof TraceDialog>>()
@@ -39,7 +40,10 @@ const snippet = computed(()=>{
   // An explicitly chosen source must never fall back to a different one.
   return current.value.bindings.find(b=>b.state==='ok' && (!preview.value || sameSource(b,preview.value)))
 })
-watch(()=>props.selected,()=>{ preview.value=undefined })
+watch(()=>props.selected,()=>{
+  preview.value=undefined
+  showList.value=false
+})
 watch([current,snippet,knowledgeLibrary,()=>props.visible],async ([point,binding,library,visible],_,cleanup)=>{
   excerpt.value=excerptIssue.value=''
   if (!point || !binding || !library || !visible) return
@@ -102,7 +106,13 @@ async function reload() {
 }
 watch(()=>props.visible,visible=>{ if (visible) void reload() },{immediate:true})
 onActivated(()=>{ if (props.visible && !editing.value && !loading.value) void reload() })
-function focus() { input.value?.select() }
+async function focus() {
+  if (modalActive.value) return
+  showList.value=true
+  await nextTick()
+  input.value?.focus()
+  input.value?.select()
+}
 function firstMatch(event:KeyboardEvent) {
   if (event.isComposing) return
   if (shown.value.length) choose(shown.value[0].id)
@@ -110,6 +120,7 @@ function firstMatch(event:KeyboardEvent) {
 }
 defineExpose({focus})
 function choose(id?:string) {
+  showList.value=false
   message.value=''
   if (id && id===props.selected) map.value?.reveal(id)
   emit('select',id)
@@ -198,6 +209,8 @@ function repaired() {
       <button @click="emit('back')"><ArrowLeft/>返回笔记</button>
       <div class="brandmark"><Network/>知识云图</div>
       <span class="counts">{{ points.length }} 个知识点 · {{ points.filter(p=>p.lit).length }} 个已点亮</span>
+      <button v-if="current && showList" class="panel-toggle" @click="showList=false"><FileText/>查看详情</button>
+      <button v-else-if="current" class="panel-toggle" @click="focus"><Search/>知识点列表</button>
       <button class="icon" aria-label="刷新云图" title="刷新云图" :disabled="loading || busy" @click="reload"><RefreshCw/></button>
       <button class="primary" :disabled="locked" @click="edit?.open()"><Plus/>新建知识点</button>
       <button v-if="!desktopLibrary" class="icon" :disabled="busy" aria-label="退出登录" title="退出登录" @click="emit('logout')"><LogOut/></button>
@@ -213,7 +226,7 @@ function repaired() {
       <label>未提交的知识点内容，请在离开前复制留存<textarea readonly :value="rejected" rows="4" @focus="($event.target as HTMLTextAreaElement).select()"></textarea></label>
       <button @click="rejected=''">收起并清除</button>
     </div>
-    <div class="board">
+    <div class="board" :class="{ 'show-list':showList }">
       <div class="catalog">
         <label class="filter"><Search/><input ref="input" type="search" v-model="query" placeholder="搜索知识点与笔记" aria-label="查找知识点" @keydown.enter="firstMatch"></label>
         <div class="items">
@@ -233,7 +246,6 @@ function repaired() {
       </div>
       <div class="map">
         <PointMap ref="map" :points="points" :selected="selected" :tree="tree" :matches="matches"
-          :excerpt="layer==='excerpt' && preview && !snippet ? '指定的摘录已失效' : excerpt || excerptIssue"
           :local-count="local?.size || 0" @select="choose" @level="layer=$event" @trace="edges=>trace?.open(edges)"/>
         <div v-if="!points.length" class="empty-map">
           <template v-if="loading || error">{{ loading?'正在读取知识点…':'暂时无法读取知识点' }}</template>
@@ -261,15 +273,19 @@ function repaired() {
         <h3>原文依据 <span>{{ current.bindings.length }}</span></h3>
         <p v-if="!current.bindings.length" class="sub">暂无原文，可在编辑时绑定已保存的页面或片段。</p>
         <p v-if="layer==='excerpt' && preview && !snippet" class="broken">指定的摘录已失效，请重新选择依据。</p>
-        <div v-if="snippet" class="snippet">
-          <small>原文摘录 · {{ bindingLabel(snippet) }}</small>
-          <p>{{ excerpt || excerptIssue || '正在读取…' }}</p>
-        </div>
         <div v-for="item in current.bindings" :key="item.anchor || item.note" class="binding">
-          <button v-if="item.state==='ok'" class="source" :aria-label="'打开原文：'+item.title" :disabled="loading" @click="read(item)">
-            <FileText/><span>{{ item.title }}<small>{{ item.anchor?'第 '+(item.start+1)+'–'+item.end+' 行':'整页' }}</small></span><ArrowUpRight/>
-          </button>
-          <button v-if="item.state==='ok'" class="peek" @click="peek(item)">摘录</button>
+          <template v-if="item.state==='ok'">
+            <strong>{{ bindingLabel(item) }}</strong>
+            <div class="source-actions">
+              <button :aria-label="'打开原文：'+item.title" :disabled="loading" @click="read(item)">
+                <ArrowUpRight/>打开原文
+              </button>
+              <button v-if="item!==snippet" @click="peek(item)">摘录</button>
+            </div>
+            <div v-if="item===snippet" class="snippet">
+              <p>{{ excerpt || excerptIssue || '正在读取摘录…' }}</p>
+            </div>
+          </template>
           <div v-else class="broken">{{ item.title }} · {{ item.state==='deleted'?'已移入回收站':item.state==='unresolved'?'待定位':'依据缺失' }}
             <button v-if="item.anchor && item.state!=='deleted'" @click="picker?.open({mode:'repair',id:item.note,anchor:item.anchor})">重新定位</button>
           </div>
@@ -296,14 +312,15 @@ function repaired() {
 </template>
 
 <style scoped>
-.knowledge { display:flex; flex-direction:column; width:100%; height:100%; color:var(--ink); background:white }
+.knowledge { display:flex; flex-direction:column; width:100%; height:100%; color:var(--ink); background:var(--mc-paper,white) }
 .top,.brandmark,.line,.actions,.filter,.banner,.stats div { display:flex; align-items:center; gap:8px }
-.top { height:62px; flex:none; border-bottom:1px solid var(--line); padding:0 18px; gap:12px }
-.top>button:first-child { color:#53647f }
+.top { height:52px; flex:none; border-bottom:1px solid var(--line); padding:0 14px; gap:12px }
+.top>button:first-child { color:var(--accent) }
+.panel-toggle { display:none }
 .brandmark { font-size:17px; font-weight:650; margin-right:auto; padding-left:16px; border-left:1px solid var(--line) }
 .brandmark svg { color:var(--accent); width:21px; height:21px }
 .counts,.line,.stats,.sub,.aliases,small,.items p { color:var(--muted); font-size:13px; line-height:1.65 }
-.banner { padding:6px 22px; color:#35588d; background:#f0f6ff }
+.banner { padding:6px 22px; color:var(--ink); background:var(--pale) }
 .banner button { color:var(--accent) }
 .rejected { padding:8px 20px; background:#fff8ee; font-size:13px; display:flex; align-items:center }
 .rejected label { flex:1 }
@@ -315,27 +332,30 @@ function repaired() {
 .empty-map h2 { margin:13px 0 7px; font-size:20px }
 .empty-map p { line-height:1.8; color:var(--muted); margin-bottom:12px }
 .empty-map button,.actions button:first-child { color:var(--accent); background:var(--pale) }
-.catalog { display:flex; flex-direction:column; width:clamp(200px,20vw,280px); border-right:1px solid var(--line); padding:16px 12px }
-.filter { border:1px solid #dae1ec; padding:0 10px; color:var(--muted); border-radius:8px; flex:none }
+.catalog { display:flex; flex-direction:column; width:clamp(200px,19vw,280px); border-right:1px solid var(--line);
+  background:var(--sidebar); padding:14px 12px }
+.filter { border:1px solid var(--line); background:var(--mc-paper,white); padding:0 10px; color:var(--muted); border-radius:8px; flex:none }
 .filter:focus-within { border-color:var(--accent) }
-.filter input { border:0; padding:9px 0; min-width:0; flex:1; outline:0 }
+.filter input { border:0; padding:9px 0; min-width:0; flex:1; outline:0; background:transparent; color:var(--ink) }
 .items { overflow:auto; margin-top:12px }
-.items button { width:100%; height:38px; justify-content:flex-start; gap:10px }
+.items button { width:100%; height:34px; justify-content:flex-start; gap:10px }
 .items button span { overflow:hidden; text-overflow:ellipsis }
 .items button[aria-current=true] { background:var(--pale); color:var(--accent); font-weight:550 }
 .results { border-top:1px solid var(--line); padding-top:12px; margin-top:8px }
 .results button { height:auto; padding:7px; text-align:left }
 .results small { display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-size:12px }
-.binding { display:flex; align-items:center; gap:4px }
-.binding .source { min-width:0 }
-.peek,.trail { color:var(--accent); font-size:12px; height:26px; flex:none }
-.snippet { background:#f1f6fe; border-radius:8px; padding:12px; margin-top:10px }
-.snippet p { white-space:pre-wrap; line-height:1.75; margin-top:6px; max-height:210px; overflow:auto }
+.binding { margin-top:12px; font-size:13px; line-height:1.65 }
+.binding strong { font-weight:550 }
+.source-actions { display:flex; gap:4px; margin:4px 0 0 -7px }
+.source-actions button,.trail { color:var(--accent); font-size:13px; height:28px; padding-inline:7px }
+.source-actions button:first-child { font-weight:550 }
+.snippet { background:var(--sidebar); border-radius:6px; padding:9px 12px; margin-top:7px }
+.snippet p { white-space:pre-wrap; line-height:1.75; max-height:160px; overflow:auto }
 .items p { padding:16px; text-align:center }
-.dot { background:#f3f6fa; width:10px; height:10px; border-radius:50%; border:2px solid #98a3b5; flex:none }
-.on { background:var(--accent); border-color:var(--accent) }
-.details { width:clamp(286px,25vw,380px); overflow:auto; overflow-wrap:anywhere; padding:16px 22px;
-  background:white; border-left:1px solid var(--line) }
+.dot { background:#fffefa; width:10px; height:10px; border-radius:50%; border:2px solid #576166; flex:none }
+.on { background:#1f5da3; border-color:#1f5da3 }
+.details { width:clamp(286px,24vw,380px); overflow:auto; overflow-wrap:anywhere; padding:14px 18px;
+  background:var(--mc-paper,white); border-left:1px solid var(--line) }
 .line button { margin-left:auto }
 .details h2 { font-size:21px; margin:5px 0 8px }
 .details h3 { font-size:13px; line-height:1.6; font-weight:600; margin:21px 0 6px; padding-top:14px; border-top:1px solid var(--line) }
@@ -344,23 +364,25 @@ function repaired() {
 .question { margin-top:12px; line-height:1.75 }
 .source { display:flex; gap:9px; width:100%; height:auto; padding:9px; justify-content:flex-start; text-align:left; white-space:normal }
 .source span { min-width:0; overflow-wrap:anywhere }
-.source svg { color:#6384bb }
-.source svg:last-child { margin-left:auto }
+.source svg { color:#ae402d }
 small { display:block }
 .broken { font-size:13px; color:#925124; line-height:1.7; background:#fff7ed; border-radius:6px; padding:7px 10px }
 .broken button { height:27px; color:inherit; padding-inline:3px }
 .stats { margin-top:24px }
 .stats small { font-size:12px }
-@media(max-width:900px) {
-  .details { position:absolute; right:0; inset-block:0; box-shadow:-4px 0 16px #2538550c }
+@media(max-width:990px) {
+  /* Resize the map itself so its hit targets stay inside the visible canvas. */
+  .board:not(.show-list):has(.details) .catalog,.board.show-list .details { display:none }
+  .panel-toggle { display:flex; color:var(--accent) }
   .counts { display:none }
 }
 @media(max-width:650px) {
   .top { padding-inline:5px; gap:4px }
   .brandmark { display:none }
+  .top button { padding-inline:6px }
   .top>button:first-child { margin-right:auto }
   .board { flex-direction:column }
   .catalog { width:100%; padding:8px; border:0; border-bottom:1px solid var(--line); max-height:32% }
-  .details { width:100% }
+  .details { width:100%; max-height:45%; border:0; border-top:1px solid var(--line) }
 }
 </style>

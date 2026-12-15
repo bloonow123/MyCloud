@@ -1,0 +1,50 @@
+/* Desktop-only palette. Quasar menus are mounted outside the workspace. */
+:root {
+  --mc-paper:#fcfbf8;
+  --mc-side:#eff5f1;
+  --mc-ink:#203631;
+  --mc-accent:#17665b;
+  --mc-selected:#dceee7;
+  --mc-muted:#586e67;
+  --mc-line:#dce5df;
+  --mc-citation:#aa392c;
+  --ink:var(--mc-ink);
+  --sidebar:var(--mc-side);
+  --accent:var(--mc-accent);
+  --pale:var(--mc-selected);
+  --muted:var(--mc-muted);
+  --line:var(--mc-line);
+  background:var(--mc-paper);
+}
+* { scrollbar-color:#bdcfc7 transparent; accent-color:var(--accent) }
+button.icon { color:var(--muted) }
+button:hover:not(:disabled) { background:var(--pale); color:var(--ink) }
+button.primary:hover:not(:disabled),button.save:hover:not(:disabled) { background:#104e46; color:white }
+.q-menu,.card { background:var(--mc-paper); color:var(--ink) }
+.q-menu { border:1px solid var(--line); border-radius:9px; box-shadow:0 6px 24px #133a3021 }
+.card { border-radius:12px; box-shadow:0 12px 44px #15332d1c }
+.row button.danger { color:#8e2335 }
+.editors .cm-scroller { color:var(--ink) }
+.editors .cm-content ::selection,.editors .cm-content::selection { background:#c8e9df }
+.editors .cm-live .mc-strong { color:#174e45 }
+.editors .cm-live .mc-link[data-page-id],.editors .mc-embed-node summary button { color:var(--mc-citation) }
+.editors .mc-embed-node { background:var(--mc-paper); border-color:var(--line); border-left-color:var(--mc-citation) }
+.editors .mc-embed-node summary,.editors .cm-live .mc-table th,
+.editors .cm-live .cm-line.mc-code,.editors .cm-live .mc-inline-code { background:#eef3ef }
+.editors .cm-live .cm-line.mc-quote { border-color:#71a696; background:var(--sidebar); color:#405a54 }
+.editors .cm-panels { background:var(--sidebar); color:var(--ink) }
+/* Keep CodeMirror's search commands and fields; only reveal the second row on demand. */
+.editors { isolation:isolate }
+.editors .cm-panel.cm-search { font:12px "Segoe UI","Microsoft YaHei UI",sans-serif; gap:4px; padding:5px 31px }
+.editors:not(.replacing) .cm-search :is(br,[name=replace],[name=replaceAll]) { display:none }
+.editors .cm-search .cm-textfield { width:clamp(120px,22cqw,235px); min-width:0 }
+.editors .cm-panel.cm-search .cm-button,.editors .cm-panel.cm-search .cm-textfield {
+  background:var(--mc-paper); border-color:var(--line); color:var(--ink); font-size:inherit; padding-inline:7px; margin:0;
+}
+.editors .cm-search .cm-textfield:focus { outline:2px solid var(--accent); outline-offset:-1px }
+.editors .cm-search label { margin:0; white-space:nowrap }
+.editors .cm-search input[type=checkbox] { margin:0 4px 0 2px }
+.editors .cm-search button[name=close] { width:26px; height:26px; right:3px; top:5px; padding:0 }
+@media (prefers-reduced-motion:reduce) {
+  button { transition:none }
+}
