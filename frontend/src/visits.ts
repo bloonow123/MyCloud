@@ -1,5 +1,4 @@
 import { onActivated, onDeactivated, onMounted, onUnmounted, watch } from 'vue'
-import { account, authorized } from './access'
 import { desktopCall, desktopLibrary } from './desktop/api'
 
 const minimum = 1000
@@ -24,15 +23,7 @@ export function useVisits(current: () => string | undefined, kind?: 'point') {
     reported = end
     // No offline queue or retry: estimates must never hold up a save or a switch.
     const data = { library, kind, id, source, sequence: ++sequence, elapsedMs }
-    if (desktopLibrary.value) {
-      void desktopCall(library,'visit',data).catch(()=>{})
-      return
-    }
-    if (account.value?.library!==library) return
-    void authorized('/api/visits', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(data), keepalive:true,
-    }).catch(() => {})
+    void desktopCall(library,'visit',data).catch(()=>{})
   }
 
   function stop() {
@@ -66,7 +57,7 @@ export function useVisits(current: () => string | undefined, kind?: 'point') {
   }
 
   function sync() {
-    const currentLibrary=desktopLibrary.value || account.value?.library
+    const currentLibrary=desktopLibrary.value
     const next = mounted && currentLibrary && !document.hidden && document.hasFocus() ? current() : undefined
     if (next === id && library===currentLibrary) return
     stop()
@@ -76,7 +67,7 @@ export function useVisits(current: () => string | undefined, kind?: 'point') {
   }
 
   const inputs = ['keydown', 'pointerdown', 'wheel', 'touchstart', 'scroll']
-  watch([account,desktopLibrary,current], sync)
+  watch([desktopLibrary,current], sync)
   onMounted(() => {
     mounted = true
     window.addEventListener('focus',sync)

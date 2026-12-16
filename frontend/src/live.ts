@@ -8,7 +8,6 @@ import { Embed, type EmbedActions, type OpenPage } from './embeds'
 import './live.css'
 
 import { desktopCall, desktopLibrary } from './desktop/api'
-export { refreshEmbeds } from './embeds'
 
 // Let Markdown consume escapes, inline code and fences before recognizing math.
 export const mathSyntax: MarkdownConfig = {
@@ -96,11 +95,38 @@ function renderTable(root: HTMLElement, source: string) {
 
 type PreviewKind = 'Image' | 'Table' | 'InlineMath' | 'DisplayMath'
 
+export const imageTypes: Record<string, string> = {png:'image/png', jpg:'image/jpeg', webp:'image/webp', gif:'image/gif'}
+const imagePath = /^assets\/([a-f0-9]{64}\.(?:png|jpg|webp|gif))$/
+const imageReads = new Map<string, Promise<{data:string}>>()
+
+// Pasted links and embeds may reference an existing image outside this note.
+// Share only in-flight reads, never add fetched bytes to the draft's uploads.
+function loadImage(img:HTMLImageElement, name:string, failed:()=>void, data?:string) {
+  const prefix = 'data:' + imageTypes[name.slice(name.indexOf('.')+1)] + ';base64,'
+  img.onerror = failed
+  if (data !== undefined) {
+    img.src = prefix + data
+    return
+  }
+  const library = desktopLibrary.value
+  const key = library + '/' + name
+  let request = imageReads.get(key)
+  if (!request) {
+    request = desktopCall<{data:string}>(library,'image',{name}).finally(()=>imageReads.delete(key))
+    imageReads.set(key,request)
+  }
+  void request.then(({data})=>{
+    if (img.isConnected) img.src = prefix + data
+  },()=>{
+    if (img.isConnected) failed()
+  })
+}
+
 class Preview extends WidgetType {
-  constructor(readonly kind: PreviewKind, readonly raw: string, readonly url = '') { super() }
+  constructor(readonly kind: PreviewKind, readonly raw: string, readonly image = '', readonly data?: string) { super() }
 
   eq(other: Preview) {
-    return this.kind === other.kind && this.raw === other.raw && this.url === other.url
+    return this.kind === other.kind && this.raw === other.raw && this.data === other.data
   }
 
   toDOM(view: EditorView) {
@@ -112,12 +138,11 @@ class Preview extends WidgetType {
       const img = document.createElement('img')
       img.alt = this.raw.slice(2, this.raw.indexOf(']'))
       img.onload = () => view.requestMeasure()
-      img.onerror = () => {
+      loadImage(img, this.image, () => {
         root.textContent = this.raw
         root.classList.add('mc-invalid')
         view.requestMeasure()
-      }
-      img.src = this.url
+      }, this.data)
       root.append(img)
       offset = 2
     } else if (this.kind === 'Table') {
@@ -143,7 +168,7 @@ class Preview extends WidgetType {
   }
 }
 
-type AssetUrl = (path: string) => string | null
+type LookupImage = (name: string) => string | undefined
 type Span = { from: number; to: number }
 
 const marks: Record<string, string> = {
@@ -186,17 +211,12 @@ function renderExcerpt(root:HTMLElement, text:string, open:OpenPage) {
         link.onclick = ()=>open(page[1],page[2])
         return parent.append(link)
       }
-      if (name === 'Image' && /^assets\/[a-f0-9]{64}\.(png|jpg|webp|gif)$/.test(path)) {
+      const image = name === 'Image' && imagePath.exec(path)
+      if (image) {
         const img = document.createElement('img')
         img.alt = label
         img.loading = 'lazy'
-        img.onerror = () => img.replaceWith('图片无法加载：'+label)
-        if (desktopLibrary.value) {
-          const mime=path.endsWith('.jpg')?'jpeg':path.split('.').pop()
-          void desktopCall<{data:string}>(desktopLibrary.value,'image',{name:path.slice(7)})
-            .then(({data})=>{img.src='data:image/'+mime+';base64,'+data})
-            .catch(()=>img.replaceWith('图片无法加载：'+label))
-        } else img.src = '/' + path
+        loadImage(img,image[1],()=>img.replaceWith('图片无法加载：'+label))
         return parent.append(img)
       }
       return parent.append(raw())
@@ -229,7 +249,7 @@ function renderExcerpt(root:HTMLElement, text:string, open:OpenPage) {
   render(block,tree.topNode)
 }
 
-function decorate(state: EditorState, span: Span, assetUrl: AssetUrl, actions?:EmbedActions) {
+function decorate(state: EditorState, span: Span, imageData: LookupImage, actions:EmbedActions) {
   const { doc, selection } = state
   const ranges: Range<Decoration>[] = []
   const active = (from: number, to: number) => selection.ranges.some(r => r.from <= to && r.to >= from)
@@ -248,15 +268,16 @@ function decorate(state: EditorState, span: Span, assetUrl: AssetUrl, actions?:E
       const { name, from, to } = ref
       if (name === 'Table' || name === 'DisplayMath' || name === 'InlineMath' || name === 'Image') {
         if (active(from, to)) return false
-        let url = ''
+        let image = ''
         if (name === 'Image') {
           const path = ref.node.getChild('URL')
           if (!path) return false
-          url = assetUrl(doc.sliceString(path.from, path.to)) || ''
-          if (!url) return false
+          const match = imagePath.exec(doc.sliceString(path.from, path.to))
+          if (!match) return false
+          image = match[1]
         }
         const block = doc.lineAt(from).from === from && doc.lineAt(to).to === to
-        const widget = new Preview(name, doc.sliceString(from, to), url)
+        const widget = new Preview(name, doc.sliceString(from, to), image, image ? imageData(image) : undefined)
         ranges.push(Decoration.replace({ widget, block }).range(from, to))
         return false
       }
@@ -274,7 +295,7 @@ function decorate(state: EditorState, span: Span, assetUrl: AssetUrl, actions?:E
         if (!url) return
         const page = pageURL.exec(doc.sliceString(url.from, url.to))
         const row = doc.lineAt(from)
-        if (actions && page && to <= row.to && /^ {0,3}$/.test(doc.sliceString(row.from,from))
+        if (page && to <= row.to && /^ {0,3}$/.test(doc.sliceString(row.from,from))
             && /^[ \t]*$/.test(doc.sliceString(to,row.to))
             && doc.sliceString(url.to,to)===' "mc:embed")'
             && !selection.ranges.some(r=>r.from < row.to && r.to > row.from)) {
@@ -430,9 +451,9 @@ function buffered(state: EditorState, { from, to }: Span) {
   }
 }
 
-export function liveMarkdown(assetUrl: AssetUrl, openPage:OpenPage, repair:EmbedActions['repair'] | null,
+export function liveMarkdown(imageData: LookupImage, openPage:OpenPage, repair:EmbedActions['repair'],
                             warn:EmbedActions['warn'], confirm:EmbedActions['confirm']): Extension {
-  const actions:EmbedActions | undefined = repair ? {open:openPage,repair,warn,confirm,render:renderExcerpt} : undefined
+  const actions:EmbedActions = {open:openPage,repair,warn,confirm,render:renderExcerpt}
   const navigation = EditorView.domEventHandlers({
     beforeinput(event, view) {
       // Native multiline insertText can reconstruct the whole contenteditable
@@ -453,7 +474,7 @@ export function liveMarkdown(assetUrl: AssetUrl, openPage:OpenPage, repair:Embed
     },
   })
   function build(state: EditorState, span: Span) {
-    return { span, ...decorate(state, span, assetUrl, actions) }
+    return { span, ...decorate(state, span, imageData, actions) }
   }
   const field = StateField.define<ReturnType<typeof build>>({
     create: state => build(state, buffered(state, { from: 0, to: 0 })),

@@ -367,7 +367,12 @@ fn inventory(path: &Path, mut expected: BTreeSet<String>, live: bool, assets: bo
 
 // The same pass is used for export, offline verification and materialization.
 // Never hold more than one payload in memory, even for image-heavy collections.
-fn payloads(db: &Connection, root: &Path, live: bool, dest: Option<&Path>) -> Checked<()> {
+fn payloads(
+    db: &Connection,
+    root: &Path,
+    live: bool,
+    mut write: impl FnMut(&Path, &[u8]) -> Checked<()>,
+) -> Checked<()> {
     let notes = root.join("notes");
     let assets = if live {
         notes.join("assets")
@@ -384,14 +389,8 @@ fn payloads(db: &Connection, root: &Path, live: bool, dest: Option<&Path>) -> Ch
             return Err("图片标识无效".into());
         }
         let bytes = store::read_image(&assets.join(&name), &name)?;
-        if let Some(target) = dest {
-            let folder = if live {
-                target.join("assets")
-            } else {
-                target.join("notes/assets")
-            };
-            create(&folder.join(&name), &bytes)?;
-        }
+        let folder = if live { "assets" } else { "notes/assets" };
+        write(&Path::new(folder).join(&name), &bytes)?;
         sizes.insert(name, bytes.len());
     }
     inventory(&assets, sizes.keys().cloned().collect(), live, true)?;
@@ -409,15 +408,22 @@ fn payloads(db: &Connection, root: &Path, live: bool, dest: Option<&Path>) -> Ch
         }
         references::verify_ranges(db, &id, &text)?;
         let file = format!("{id}.md");
-        if let Some(target) = dest {
-            create(&target.join("notes").join(&file), text.as_bytes())?;
-        }
+        write(&Path::new("notes").join(&file), text.as_bytes())?;
         ids.insert(file);
     }
     inventory(&notes, ids, live, false)
 }
 
 pub fn export(ws: &Workspace, dest: &Path, lineage: &str) -> Checked<Info> {
+    export_with(ws, dest, lineage, create)
+}
+
+pub(crate) fn export_with(
+    ws: &Workspace,
+    dest: &Path,
+    lineage: &str,
+    mut write_payload: impl FnMut(&Path, &[u8]) -> Checked<()>,
+) -> Checked<Info> {
     quiet(ws)?;
     check_metadata(&ws.db)?;
     check_dirs(dest)?;
@@ -429,7 +435,9 @@ pub fn export(ws: &Workspace, dest: &Path, lineage: &str) -> Checked<Info> {
     let state = project(ws, lineage, Some(dest))?;
     fs::create_dir(dest.join("notes"))?;
     fs::create_dir(dest.join("assets"))?;
-    payloads(&ws.db, &ws.root, true, Some(dest))?;
+    payloads(&ws.db, &ws.root, true, |relative, bytes| {
+        write_payload(&dest.join(relative), bytes)
+    })?;
     sync_dir(&dest.join("notes"))?;
     sync_dir(&dest.join("assets"))?;
     ws.check()?;
@@ -501,7 +509,7 @@ pub(crate) fn verified(src: &Path) -> Checked<(Connection, Info)> {
     let tx = db.transaction()?;
     workspace::empty_schema(&tx, src)?;
     let info = import(&tx, src)?;
-    payloads(&tx, src, false, None)?;
+    payloads(&tx, src, false, |_, _| Ok(()))?;
     tx.commit()?;
     Ok((db, info))
 }
@@ -524,7 +532,9 @@ pub fn materialize(src: &Path, empty: &Path) -> Checked<Workspace> {
     let notes = empty.join("notes");
     fs::create_dir(&notes)?;
     fs::create_dir(notes.join("assets"))?;
-    payloads(&db, src, false, Some(empty))?;
+    payloads(&db, src, false, |relative, bytes| {
+        create(&empty.join(relative), bytes)
+    })?;
     sync_dir(&notes.join("assets"))?;
     sync_dir(&notes)?;
     let part = tempfile::NamedTempFile::new_in(empty)?;

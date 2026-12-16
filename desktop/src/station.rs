@@ -61,13 +61,19 @@ fn job() -> Checked<std::os::windows::io::OwnedHandle> {
     Ok(job)
 }
 
-fn address(repo: &str) -> Checked<String> {
+pub fn repository(repo: &str) -> Checked<String> {
     #[cfg(test)]
     if Path::new(repo).is_absolute() {
         return Ok(repo.to_owned());
     }
-    let path = repo.strip_prefix("https://github.com/").unwrap_or(repo);
-    let path = path.strip_suffix(".git").unwrap_or(path);
+    let path = repo
+        .strip_prefix("https://github.com/")
+        .unwrap_or(repo)
+        .to_ascii_lowercase();
+    let path = path.strip_suffix(".git").unwrap_or(&path);
+    if path.ends_with(".git") {
+        return Err("仓库地址有重复的 .git 后缀，请核对目标".into());
+    }
     let (owner, name) = path.split_once('/').ok_or("请填写 GitHub 的 owner/repo")?;
     if !(1..=39).contains(&owner.len())
         || owner.starts_with('-')
@@ -83,11 +89,20 @@ fn address(repo: &str) -> Checked<String> {
     {
         return Err("只支持不含凭据的 GitHub owner/repo 地址".into());
     }
+    Ok(path.to_owned())
+}
+
+fn address(repo: &str) -> Checked<String> {
+    let path = repository(repo)?;
+    #[cfg(test)]
+    if Path::new(repo).is_absolute() {
+        return Ok(path);
+    }
     Ok(format!("https://github.com/{path}.git"))
 }
 
 pub fn validate(repo: &str, branch: &str) -> Checked<()> {
-    address(repo)?;
+    repository(repo)?;
     if !(1..=180).contains(&branch.len())
         || branch.starts_with('-')
         || branch.starts_with("refs/")
@@ -109,18 +124,6 @@ pub fn validate(repo: &str, branch: &str) -> Checked<()> {
         return Err("请使用独立数据分支，例如 knowledge，不能使用 main 或 master".into());
     }
     Ok(())
-}
-
-pub fn repository(repo: &str) -> Checked<String> {
-    let url = address(repo)?;
-    #[cfg(test)]
-    if Path::new(repo).is_absolute() {
-        return Ok(url);
-    }
-    Ok(url
-        .trim_start_matches("https://github.com/")
-        .trim_end_matches(".git")
-        .to_ascii_lowercase())
 }
 
 fn oid(text: &str) -> Checked<&str> {
@@ -330,7 +333,7 @@ impl Station {
         Ok(out)
     }
 
-    pub fn fetch(&self) -> Checked<Option<String>> {
+    pub fn head(&self) -> Checked<Option<String>> {
         let (status, out) = self.output(
             &self.cache,
             &[
@@ -352,7 +355,13 @@ impl Station {
         if reference != self.reference {
             return Err(INVALID.into());
         }
-        oid(head)?;
+        Ok(Some(oid(head)?.to_owned()))
+    }
+
+    pub fn fetch(&self) -> Checked<Option<String>> {
+        let Some(head) = self.head()? else {
+            return Ok(None);
+        };
         let (missing, _) = self.output(
             &self.cache,
             &["cat-file", "-e", &format!("{head}^{{commit}}")],
@@ -380,7 +389,7 @@ impl Station {
                 return Err("读取期间远端已变化，请重试".into());
             }
         }
-        Ok(Some(head.to_owned()))
+        Ok(Some(head))
     }
 
     pub fn ancestor(&self, old: &str, new: &str) -> Checked<bool> {

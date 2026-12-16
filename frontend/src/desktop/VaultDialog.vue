@@ -4,7 +4,7 @@ import { Archive, Check, Cloud, CloudDownload, CloudUpload, FolderClock, History
 import type { Vault } from './vault'
 
 const props=defineProps<{vault:Vault;name?:string}>()
-const {status,running,action,error,remoteIssue,message,incoming,conflict,history,run}=props.vault
+const {status,running,action,commandError,backupIssue,remoteIssue,message,incoming,conflict,history,run}=props.vault
 const modal=ref<HTMLDialogElement>()
 const picker=ref(false)
 const remote=ref(false)
@@ -15,7 +15,7 @@ const commit=ref('')
 const linked=computed(()=>!picker.value && !!status.value?.enabled)
 const location=computed(()=>({repo:repo.value.trim(),branch:branch.value.trim()}))
 const complete=computed(()=>!!location.value.repo && !!location.value.branch)
-const dismissible=computed(()=>!running.value || action.value==='sync')
+const dismissible=computed(()=>!running.value || action.value==='sync' || action.value==='connect')
 
 function open(source?:'backup'|'github') {
   picker.value=source!==undefined
@@ -37,12 +37,18 @@ function switchTab(toCloud:boolean) {
   remote.value=toCloud
   review.value=false
   message.value=''
-  error.value=''
+  commandError.value=''
 }
 
 watch([repo,branch],()=>{
   review.value=false
   history.value=[]
+})
+watch(linked,enabled=>{
+  if (enabled || picker.value || !status.value) return
+  review.value=false
+  repo.value=status.value.repo
+  branch.value=status.value.branch
 })
 watch(history,list=>{commit.value=list[0] || ''})
 watch(()=>props.vault.unverified.value && !running.value,waiting=>{if (waiting) dismiss()})
@@ -153,9 +159,10 @@ defineExpose({open,dismiss})
       </div>
       <div class="feedback">
         <p v-if="running" role="status">{{ running }}…</p>
-        <p v-else-if="error" class="issue" role="alert">{{ error }}</p>
+        <p v-else-if="commandError" class="issue" role="alert">{{ commandError }}</p>
         <p v-else-if="message" :class="{issue:message===remoteIssue}" role="status">{{ message }}</p>
-        <p v-if="remote && linked && !running && remoteIssue && remoteIssue!==message && remoteIssue!==error"
+        <p v-if="!picker && backupIssue" class="issue" role="alert">{{ backupIssue }}</p>
+        <p v-if="remote && !picker && !running && remoteIssue && remoteIssue!==message && remoteIssue!==commandError"
           class="issue" role="alert">{{ remoteIssue }}</p>
         <button v-if="!picker && !running && !status" @click="props.vault.attach()">重新读取设置</button>
       </div>

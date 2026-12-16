@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, h, onDeactivated, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { Clock3, FileText, Network, RefreshCw, Search, X } from '@lucide/vue'
-import { account, authorized } from './access'
 import { desktopCall, desktopLibrary } from './desktop/api'
 import { usePickerKeys } from './pickerKeys'
 import type { Destination } from './searchNavigation'
@@ -32,7 +31,7 @@ let timer: number | undefined
 let request: AbortController | undefined
 let openFirst = false
 
-// Keep title navigation available even when the server cannot return excerpts.
+// Title navigation remains available when the full-text index is unavailable.
 const local = computed(() => {
   if (term.value && (!error.value || hits.value.length)) return []
   const exclude = new Set(recent.value.map(page => page.id))
@@ -74,21 +73,19 @@ async function load(offset=0) {
   loading.value = true
   error.value = ''
   try {
-    const params = new URLSearchParams({q,offset:String(offset),limit:'20'})
-    const response = desktopLibrary.value ? null : await authorized(q ? '/api/search?'+params : '/api/recent', {
-      signal:AbortSignal.any([controller.signal,AbortSignal.timeout(12000)]),
-    })
-    if (response && !response.ok) throw new Error()
-    const data = response ? await response.json() : await desktopCall(desktopLibrary.value,q?'search':'recent',{q,offset,limit:20})
-    if (controller.signal.aborted) return
-    if (data.library!==(desktopLibrary.value || account.value?.library) || !Array.isArray(data.results)) throw new Error()
     if (q) {
+      const data = await desktopCall<{results:Hit[]; points:PointHit[]; next:number|null; partial:boolean}>(
+        desktopLibrary.value,'search',{q,offset,limit:20})
+      if (controller.signal.aborted) return
       if (!offset) points.value = data.points ?? []
       hits.value = offset ? [...hits.value,...data.results] : data.results
       next.value = data.next
       partial.value = data.partial
       if (openFirst && rows.value.length && document.activeElement===input.value) choose(rows.value[0])
-    } else recent.value = data.results
+    } else {
+      const data = await desktopCall<{results:Visit[]}>(desktopLibrary.value,'recent')
+      if (!controller.signal.aborted) recent.value = data.results
+    }
   } catch {
     if (controller.signal.aborted) return
     error.value = offset ? '无法加载更多结果。' : q ? '全文搜索暂不可用，以下仅匹配本机页面标题。' : '最近访问暂不可用。'
@@ -125,18 +122,12 @@ function refresh() {
 watch(term,refresh)
 
 async function rebuild() {
-  const active = desktopLibrary.value || account.value?.library
+  const active = desktopLibrary.value
   if (!active || rebuilding.value) return
   rebuilding.value = true
   notice.value = ''
   try {
-    const response = desktopLibrary.value ? null : await authorized('/api/search/rebuild',{
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({library:active}), signal:AbortSignal.timeout(60000),
-    })
-    if (response && !response.ok) throw new Error()
-    const data = response ? await response.json() : await desktopCall(active,'rebuild')
-    if (data.library!==active) throw new Error()
+    const data = await desktopCall<{partial:boolean;count:number}>(active,'rebuild')
     notice.value = data.partial ? '索引未完整重建。' : '已重建索引 · '+data.count+' 页'
     refresh()
   } catch {
@@ -145,7 +136,7 @@ async function rebuild() {
 }
 
 function open() {
-  if (!account.value && !desktopLibrary.value) return
+  if (!desktopLibrary.value) return
   notice.value = ''
   modal.value!.showModal()
   emit('active',true)

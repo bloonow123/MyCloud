@@ -1,5 +1,6 @@
 import { computed, ref, shallowRef, watch } from 'vue'
-import { knowledgeLibrary, matchesPoint, readKnowledge, type PointState } from './points'
+import { matchesPoint, type PointState } from './points'
+import { desktopCall, desktopLibrary } from './desktop/api'
 
 type Hit = {id:string; title:string; line:number; revision:number; snippet:string}
 
@@ -25,7 +26,7 @@ export function useMapSearch(model:PointState, visible:()=>boolean) {
   const shown=computed(()=>matches.value
     ? model.points.value.filter(p=>matches.value!.has(p.id)) : model.points.value)
 
-  watch([term,visible,knowledgeLibrary,model.points],([q,active,library],_,cleanup)=>{
+  watch([term,visible,desktopLibrary,model.points],([q,active,library],_,cleanup)=>{
     hits.value=[]
     limit.value=80
     status.value=''
@@ -34,9 +35,7 @@ export function useMapSearch(model:PointState, visible:()=>boolean) {
     const {signal}=controller
     const timer=window.setTimeout(async()=>{
       try {
-        const data=await readKnowledge<{results:Hit[];partial:boolean;next?:number}>(
-          'search',{q,limit:20},'/api/search?'+new URLSearchParams({q,limit:'20'}),
-          AbortSignal.any([signal,AbortSignal.timeout(12000)]))
+        const data=await desktopCall<{results:Hit[];partial:boolean;next?:number}>(library,'search',{q,limit:20})
         if (signal.aborted) return
         if (!Array.isArray(data.results)) throw new Error()
         hits.value=data.results

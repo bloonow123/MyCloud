@@ -1,6 +1,6 @@
 import { computed, ref, shallowRef } from 'vue'
 import { desktopCall } from './api.ts'
-import type { KnowledgePoint, PointChange, PointState } from '../points'
+import type { KnowledgePoint, PointChange } from '../points'
 
 type Command = PointChange & {requestId:string; library:string; base:number}
 type Pending = {command:Command; digest:string}
@@ -12,7 +12,7 @@ async function checksum(command:Command) {
   return btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))))
 }
 
-export function useDesktopPoints(library:string):PointState {
+export function useDesktopPoints(library:string) {
   const key='mycloud:desktop:points:'+library
   const points=shallowRef<KnowledgePoint[]>([])
   const byId=computed(()=>new Map(points.value.map(p=>[p.id,p])))
@@ -101,5 +101,5 @@ export function useDesktopPoints(library:string):PointState {
     }
   }
 
-  return {points,byId,version,busy,retry,pending,warning,onlyInMemory:ref(false),refresh,submit}
+  return {points,byId,version,busy,retry,pending,warning,refresh,submit}
 }

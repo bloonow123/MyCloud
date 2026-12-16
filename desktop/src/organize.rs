@@ -270,15 +270,23 @@ fn extract(
 
     let mapping = references::extraction(&ws.db, id, &original, &updated, start, end)?;
     let targets = check_links(ws, id, &original, &updated, &child, child_id, start..end)?;
-    // A definition outside the section can make its image disappear in the
-    // child even if the very same file remains referenced in the parent.
-    let moved = references::image_dependencies(&original, first, last);
-    if moved.is_none() || moved != references::image_dependencies(&child, 0, child.len()) {
+    // Reference definitions may sit on either side of the cut. Compare
+    // occurrences on each output, shifting the suffix past the new link.
+    let mut moved = Vec::new();
+    let mut retained = Vec::new();
+    for (at, name) in references::image_uses(&original) {
+        if (first..last).contains(&at) {
+            moved.push((at - first, name));
+        } else if at >= last {
+            retained.push((updated.len() - (original.len() - at), name));
+        } else {
+            retained.push((at, name));
+        }
+    }
+    if moved.iter().any(|(_, name)| name.is_none()) || moved != references::image_uses(&child) {
         return Err("章节含无法独立读取的图片，请检查图片路径和引用定义".into());
     }
-    let mut names = images(&updated)?;
-    names.extend(images(&child)?);
-    if names != images(&original)? {
+    if retained != references::image_uses(&updated) {
         return Err("章节边界会改变图片引用，请先检查原文".into());
     }
     check_assets(ws, &updated)?;

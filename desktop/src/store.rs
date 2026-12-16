@@ -276,6 +276,7 @@ pub fn verify_documents(ws: &Workspace) -> Checked<()> {
         sizes.insert(name, data.len());
     }
     // Verification also runs before older workspaces have tree columns.
+    let mut rebuild_links = ws.version >= 4 && references::stale(&ws.db)?;
     let mut notes = ws.db.prepare("SELECT id,title FROM notes")?;
     for row in notes.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (id, title) = row?;
@@ -283,6 +284,9 @@ pub fn verify_documents(ws: &Workspace) -> Checked<()> {
             return Err("页面标题无效".into());
         }
         let (_, text) = document(ws, &id)?;
+        if ws.version >= 4 && !rebuild_links {
+            rebuild_links = !references::projection_matches(&ws.db, &id, &text)?;
+        }
         let mut size = text.len();
         for name in images(&text)? {
             count_image(
@@ -291,7 +295,7 @@ pub fn verify_documents(ws: &Workspace) -> Checked<()> {
             )?;
         }
     }
-    if ws.version >= 4 && references::stale(&ws.db)? {
+    if rebuild_links {
         let tx = ws.db.unchecked_transaction()?;
         references::rebuild(&tx, &ws.root)?;
         tx.commit()?;

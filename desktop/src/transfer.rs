@@ -272,7 +272,7 @@ fn versions(db: &Connection) -> Checked<(i64, i64)> {
 
 // A remote merge can legitimately move historical visits, never erase them.
 // Compare against the shared baseline, not the as-yet unpushed local deltas.
-fn check_totals(next: &Connection, base: &Checkpoint) -> Checked<()> {
+pub(crate) fn check_totals(next: &Connection, base: &Checkpoint) -> Checked<()> {
     let destinations = next
         .prepare("SELECT id,merged_into FROM points WHERE merged_into IS NOT NULL")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?

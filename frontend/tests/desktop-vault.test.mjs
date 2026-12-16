@@ -115,6 +115,28 @@ test('desktop vault: automatic backup and queued commits are independent of a la
   assert.deepEqual(actions(),['status','autoBackup','sync','sync','autoBackup'])
 })
 
+test('desktop vault: a failed backup survives successful sync and skipped checks until publication',async t=>{
+  const status={...linked,automatic:true}
+  let fail=true
+  const {vault,actions,advance}=setup(t,({action})=>{
+    if (action==='autoBackup' && fail) throw Error('磁盘空间不足')
+    return {status,backedUp:action==='backup'}
+  })
+  await vault.attach()
+  assert.deepEqual(actions(),['status','autoBackup','sync'])
+  assert.equal(vault.badge.value,'已同步 · 备份失败')
+  assert.match(vault.error.value,/磁盘空间不足/)
+  assert.equal(vault.remoteIssue.value,'')
+  assert.equal(vault.locked.value,false)
+  fail=false
+  await advance(30*60_000)
+  await vault.run({action:'status'})
+  assert.match(vault.backupIssue.value,/磁盘空间不足/)
+  await vault.run({action:'backup'})
+  assert.equal(vault.error.value,'')
+  assert.equal(vault.badge.value,'已同步')
+})
+
 test('desktop vault: closed drafts and edits during draft lookup both prevent incoming replacement',async t=>{
   let reason='',draft='上次编辑'
   const {vault,actions,loaded}=setup(t,({action})=>action==='sync'

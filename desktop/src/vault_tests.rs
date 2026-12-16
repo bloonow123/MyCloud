@@ -56,6 +56,11 @@ impl Device {
         assert!(reply["incoming"].is_string(), "{reply}");
         self.command(json!({"action":"apply","commit":reply["incoming"]}), &[])
     }
+    fn capture(&self) -> Checked<Backup> {
+        current(&self.app, self.id().as_deref(), |ws| {
+            Backup::capture(ws, &Config::read(ws, &self.home)?, timestamp(ws)?)
+        })
+    }
 }
 
 fn pair(dir: &Path) -> Checked<(Device, Device)> {
@@ -155,7 +160,15 @@ fn enabling_sync_requires_local_approval_and_equivalent_urls_preserve_baseline()
     let untrusted = tempdir()?;
     let local = tempdir()?;
     let ws = Workspace::create(local.path(), false)?;
+    for ambiguous in [
+        "owner/notes.git.git",
+        "https://github.com/owner/notes.Git.git",
+        "OWNER/Notes.GIT.GIT",
+    ] {
+        assert!(station::repository(ambiguous).is_err());
+    }
     let repo = station::repository("https://github.com/SomeOwner/MyCloud.git")?;
+    assert_eq!(repo, station::repository("someowner/mycloud.GIT")?);
     configure(&ws, home.path(), &repo, "knowledge")?;
     let snapshot = tempdir()?;
     let info = archive::export(&ws, snapshot.path(), &ws.id)?;
@@ -171,6 +184,109 @@ fn enabling_sync_requires_local_approval_and_equivalent_urls_preserve_baseline()
         Config::read(&ws, home.path())?.head(),
         Some("a".repeat(40).as_str())
     );
+    Ok(())
+}
+
+#[test]
+fn switching_to_an_occupied_or_unreachable_branch_retains_the_original_baseline() -> Checked<()> {
+    let root = tempdir()?;
+    let (mut a, mut b) = pair(root.path())?;
+    let old = a.action("disable")?["status"].clone();
+    a.edit(2, "未发送的新稿")?;
+    let other = folder(root.path(), "other")?;
+    let _ = pair(&other)?;
+    for repo in [other.join("test.git"), root.path().join("missing.git")] {
+        assert!(
+            a.command(
+                json!({"action":"connect","repo":repo,"branch":"knowledge"}),
+                &[]
+            )
+            .is_err()
+        );
+        assert_eq!(a.action("status")?["status"], old);
+    }
+    a.command(
+        json!({"action":"connect","repo":old["repo"],"branch":old["branch"]}),
+        &[],
+    )?;
+    a.action("sync")?;
+    b.receive()?;
+    assert_eq!(b.text()?, "未发送的新稿");
+    Ok(())
+}
+
+#[test]
+fn switching_keeps_the_prepared_commit_until_a_competing_branch_is_proven() -> Checked<()> {
+    // Read the same record as an earlier v5 installation would.
+    fn pending_commit(device: &Device) -> Checked<String> {
+        current(&device.app, device.id().as_deref(), |ws| {
+            let raw: String = ws
+                .db
+                .query_row("SELECT outgoing FROM vault", [], |r| r.get(0))?;
+            Ok(serde_json::from_str::<Checkpoint>(&raw)?.head)
+        })
+    }
+    let root = tempdir()?;
+    let (mut a, mut b) = pair(root.path())?;
+    let repo = root.path().join("test.git");
+    let old = a.action("disable")?["status"].clone();
+    let original = json!({"action":"connect","repo":repo,"branch":"knowledge"});
+    let switch = json!({"action":"connect","repo":repo,"branch":"new"});
+    a.edit(2, "A 的新稿")?;
+    let prepared = a.command(switch.clone(), &[])?["status"].clone();
+    assert_eq!(prepared["pending"], true);
+    assert_eq!(prepared["base"], Value::Null);
+    let frozen = pending_commit(&a)?;
+    let path = a.app.active()?.take().unwrap().root.clone();
+    a.app.select(None, Action::Open, &path)?;
+    let missing = root.path().join("missing.git");
+    fs::rename(&repo, &missing)?;
+    assert!(a.action("sync").is_err());
+    assert_eq!(a.action("status")?["status"], prepared);
+    a.action("disable")?;
+    assert!(a.command(original.clone(), &[]).is_err());
+    fs::rename(&missing, &repo)?;
+    a.command(switch.clone(), &[])?;
+    assert_eq!(pending_commit(&a)?, frozen);
+    b.action("disable")?;
+    b.edit(3, "B 的新稿")?;
+    b.command(switch, &[])?;
+    let winner = pending_commit(&b)?;
+    let new = b.action("sync")?["status"].clone();
+    assert_eq!(new["base"], winner);
+    assert_eq!(new["pending"], false);
+    let conflict = a.action("sync")?;
+    assert_eq!(conflict["conflict"], true);
+    assert_eq!(conflict["status"], old);
+    assert_eq!(a.text()?, "A 的新稿");
+    a.command(original, &[])?;
+    a.action("sync")?;
+    assert_eq!(a.action("history")?["history"].as_array().unwrap().len(), 2);
+    assert_eq!(b.action("history")?["history"], json!([new["base"]]));
+    Ok(())
+}
+
+#[test]
+fn missing_visit_row_cannot_advance_the_visits_only_baseline() -> Checked<()> {
+    let root = tempdir()?;
+    let (mut a, mut b) = pair(root.path())?;
+    read_for(&a, 11, 2500)?;
+    a.action("sync")?;
+    let base = b.action("sync")?["status"]["base"].clone();
+    current(&a.app, a.id().as_deref(), |ws| {
+        ws.db.execute("DELETE FROM visits", [])?;
+        Ok(())
+    })?;
+    a.action("sync")?;
+    let history = a.action("history")?["history"].clone();
+    assert!(
+        b.action("sync")
+            .unwrap_err()
+            .to_string()
+            .contains("缺少原访问汇总")
+    );
+    assert_eq!(b.action("status")?["status"]["base"], base);
+    assert_eq!(b.action("history")?["history"], history);
     Ok(())
 }
 
@@ -235,6 +351,84 @@ fn lost_push_receipt_acknowledges_only_the_frozen_snapshot() -> Checked<()> {
 }
 
 #[test]
+fn saves_during_backup_remain_due_and_switching_prevents_publication() -> Checked<()> {
+    let root = tempdir()?;
+    let mut device = Device::new(&root.path().join("settings"))?;
+    let original = folder(root.path(), "原库")?;
+    device.app.select(None, Action::Create, &original)?;
+    let id = device.id();
+    device.command(json!({"action":"automatic","enabled":true}), &[])?;
+    device.edit(1, "备份时的文字")?;
+    let pending = device.capture()?;
+    // The command has released Desktop's lock before syncing these files.
+    device.edit(2, "后续输入")?;
+    pending.sync_and_verify()?;
+    current(&device.app, id.as_deref(), |ws| pending.publish(ws))?;
+    let parent = root.path().join("原库.backups");
+    let snapshot = parent.read_dir()?.next().unwrap()?.path();
+    assert_eq!(
+        fs::read_to_string(snapshot.join("notes/scratch.md"))?,
+        "备份时的文字"
+    );
+    assert_eq!(device.text()?, "后续输入");
+    assert_eq!(device.action("autoBackup")?["backedUp"], true);
+    assert_eq!(device.action("autoBackup")?["backedUp"], Value::Null);
+    let recorded = device.action("status")?["status"]["lastBackup"].clone();
+
+    let pending = device.capture()?;
+    device.app.select(
+        id.as_deref(),
+        Action::Create,
+        &folder(root.path(), "另一个库")?,
+    )?;
+    pending.sync_and_verify()?;
+    assert!(current(&device.app, id.as_deref(), |ws| pending.publish(ws)).is_err());
+    assert_eq!(
+        device.action("status")?["status"]["lastBackup"],
+        Value::Null
+    );
+    assert!(!root.path().join("另一个库.backups").exists());
+    assert_eq!(parent.read_dir()?.count(), 2);
+    device
+        .app
+        .select(device.id().as_deref(), Action::Open, &original)?;
+    assert_eq!(device.action("status")?["status"]["lastBackup"], recorded);
+    Ok(())
+}
+
+#[test]
+fn damaged_or_aliased_staged_files_do_not_advance_backup_state() -> Checked<()> {
+    let root = tempdir()?;
+    let mut device = Device::new(&root.path().join("settings"))?;
+    device
+        .app
+        .select(None, Action::Create, &folder(root.path(), "原库")?)?;
+    device.command(json!({"action":"automatic","enabled":true}), &[])?;
+    device.edit(1, "第一版")?;
+    let first = device.action("backup")?["status"]["lastBackup"].clone();
+    device.edit(2, "新版")?;
+    let other = root.path().join("库外文件");
+    fs::write(&other, "新版")?;
+    for aliased in [false, true] {
+        let pending = device.capture()?;
+        let staged = pending.temp.path().join("notes/scratch.md");
+        if aliased {
+            fs::remove_file(&staged)?;
+            fs::hard_link(&other, staged)?;
+        } else {
+            fs::write(staged, "第三份内容")?;
+        }
+        assert!(pending.sync_and_verify().is_err());
+        drop(pending);
+        assert_eq!(fs::read_to_string(&other)?, "新版");
+        assert_eq!(device.action("status")?["status"]["lastBackup"], first);
+        assert_eq!(root.path().join("原库.backups").read_dir()?.count(), 1);
+    }
+    assert_eq!(device.action("autoBackup")?["backedUp"], true);
+    Ok(())
+}
+
+#[test]
 fn snapshots_are_isolated_and_never_reenable_a_restored_device() -> Checked<()> {
     let root = tempdir()?;
     let mut app = Device::new(&root.path().join("local"))?;
@@ -247,8 +441,8 @@ fn snapshots_are_isolated_and_never_reenable_a_restored_device() -> Checked<()> 
         Value::Null
     );
     app.command(json!({"action":"automatic","enabled":true}), &[])?;
-    app.action("autoBackup")?;
-    app.action("autoBackup")?;
+    assert_eq!(app.action("autoBackup")?["backedUp"], true);
+    assert!(app.action("autoBackup")?["backedUp"].is_null());
     let parent = root.path().join("本机.backups");
     assert_eq!(parent.read_dir()?.count(), 1);
     let snapshot = parent.read_dir()?.next().unwrap()?.path();

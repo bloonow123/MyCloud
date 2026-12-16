@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, ref, shallowRef, watch } from 'vue'
-import { ArrowLeft, ArrowUpRight, Clock3, FileText, GitMerge, Link2, LogOut, Network, Pencil, Plus, RefreshCw, Search, X } from '@lucide/vue'
+import { ArrowLeft, ArrowUpRight, Clock3, FileText, GitMerge, Link2, Network, Pencil, Plus, RefreshCw, Search, X } from '@lucide/vue'
 import { desktopCall, desktopLibrary } from './desktop/api'
 import PointDialog from './PointDialog.vue'
 import PointMap from './PointMap.vue'
 import ReferenceDialog from './ReferenceDialog.vue'
-import { bindingLabel, knowledgeLibrary, readKnowledge, sameSource, type Binding, type PointState } from './points'
+import { bindingLabel, sameSource, type Binding, type PointState } from './points'
 import type { Citation, Layer } from './citations'
 import type { Destination } from './searchNavigation'
 import TraceDialog from './TraceDialog.vue'
@@ -15,8 +15,8 @@ import { useVisits } from './visits'
 
 type MapTree=Pick<PageTreeState,'notes'|'byId'|'path'|'refresh'>
 const props = defineProps<{model:PointState; tree:MapTree; visible:boolean; selected?:string}>()
-const emit = defineEmits<{active:[active:boolean];back:[]; logout:[]; select:[id?:string]; read:[binding:Binding]; document:[hit:Destination]; repaired:[]}>()
-const {points,byId,version,busy,pending,retry,onlyInMemory,warning} = props.model
+const emit = defineEmits<{active:[active:boolean];back:[]; select:[id?:string]; read:[binding:Binding]; document:[hit:Destination]; repaired:[]}>()
+const {points,byId,version,busy,pending,retry,warning} = props.model
 const current = computed(()=>byId.value.get(props.selected ?? ''))
 const showList = ref(false)
 const {query,limit,hits,status,matches,local,shown} = useMapSearch(props.model,()=>props.visible)
@@ -44,18 +44,15 @@ watch(()=>props.selected,()=>{
   preview.value=undefined
   showList.value=false
 })
-watch([current,snippet,knowledgeLibrary,()=>props.visible],async ([point,binding,library,visible],_,cleanup)=>{
+watch([current,snippet,desktopLibrary,()=>props.visible],async ([point,binding,library,visible],_,cleanup)=>{
   excerpt.value=excerptIssue.value=''
   if (!point || !binding || !library || !visible) return
   const controller=new AbortController()
   cleanup(()=>controller.abort())
   const {note,anchor,revision,start,end}=binding
-  const params=new URLSearchParams({note,revision:String(revision)})
-  if (anchor) params.set('anchor',anchor)
   try {
-    const result=await readKnowledge<Pick<Binding,'note'|'anchor'|'revision'|'start'|'end'> &
-      {id:string;text:string;truncated:boolean}>('points.excerpt',{id:point.id,note,anchor,revision},
-      '/api/points/'+point.id+'/excerpt?'+params,AbortSignal.any([controller.signal,AbortSignal.timeout(10000)]))
+    const result=await desktopCall<Pick<Binding,'note'|'anchor'|'revision'|'start'|'end'> &
+      {id:string;text:string;truncated:boolean}>(library,'points.excerpt',{id:point.id,note,anchor,revision})
     if (controller.signal.aborted) return
     if (result.id!==point.id || result.note!==note ||
         result.anchor!==anchor || result.start!==start || result.end!==end || result.revision!==revision ||
@@ -84,7 +81,7 @@ const incoming = computed(()=>points.value.flatMap(point=>point.id===props.selec
 
 const modalActive=computed(()=>editing.value || picking.value || tracing.value)
 watch(modalActive,active=>emit('active',active))
-useVisits(()=>props.visible && knowledgeLibrary.value && !modalActive.value && !loading.value ? current.value?.id : undefined,'point')
+useVisits(()=>props.visible && desktopLibrary.value && !modalActive.value && !loading.value ? current.value?.id : undefined,'point')
 
 let request = 0
 async function reload() {
@@ -99,7 +96,7 @@ async function reload() {
       emit('select')
     }
   } catch {
-    if (ticket===request) error.value=desktopLibrary.value?'无法更新云图，请核对知识库。':'无法更新云图。请检查连接后刷新。'
+    if (ticket===request) error.value='无法更新云图，请核对知识库。'
   } finally {
     if (ticket===request) loading.value=false
   }
@@ -156,40 +153,25 @@ async function read(binding:Binding, citation?:Citation) {
   const source=citation?.source ?? props.selected
   const selection=props.selected
   if (!source) return
-  if (desktopLibrary.value) {
-    // Revalidate this exact source and optional citation, not the entire graph.
-    const ticket=++request
-    error.value=''
-    loading.value=true
-    const {note,anchor,revision,kind,start,end}=binding
-    try {
-      const checked=await desktopCall<Binding>(desktopLibrary.value,'points.read',{
-        id:source,note,anchor,revision,kind,start,end,
-        citation:citation && {target:citation.link.target,context:citation.link.context},
-      })
-      if (request!==ticket || !props.visible || props.selected!==selection || modalActive.value) return
-      if (!sameSource(checked,binding) || checked.state!=='ok' || checked.revision!==revision ||
-          checked.kind!==kind || checked.start!==start || checked.end!==end) throw new Error('依据已变化，请刷新云图。')
-      emit('read',checked)
-    } catch(e) {
-      if (request===ticket) error.value=e instanceof Error ? e.message : '无法核实来源。'
-    } finally {
-      if (request===ticket) loading.value=false
-    }
-    return
+  // Revalidate this exact source and optional citation, not the entire graph.
+  const ticket=++request
+  error.value=''
+  loading.value=true
+  const {note,anchor,revision,kind,start,end}=binding
+  try {
+    const checked=await desktopCall<Binding>(desktopLibrary.value,'points.read',{
+      id:source,note,anchor,revision,kind,start,end,
+      citation:citation && {target:citation.link.target,context:citation.link.context},
+    })
+    if (request!==ticket || !props.visible || props.selected!==selection || modalActive.value) return
+    if (!sameSource(checked,binding) || checked.state!=='ok' || checked.revision!==revision ||
+        checked.kind!==kind || checked.start!==start || checked.end!==end) throw new Error('依据已变化，请刷新云图。')
+    emit('read',checked)
+  } catch(e) {
+    if (request===ticket) error.value=e instanceof Error ? e.message : '无法核实来源。'
+  } finally {
+    if (request===ticket) loading.value=false
   }
-  const ticket=request+1
-  await reload()
-  if (request!==ticket || error.value || !props.visible || selection!==props.selected ||
-      editing.value || tracing.value) return
-  const point=byId.value.get(source)
-  const latest=point?.bindings.find(b=>sameSource(b,binding))
-  if (!latest || latest.state!=='ok' || (citation && !point?.references.some(link=>
-      link.target===citation.link.target && link.context===citation.link.context && sameSource(binding,link.evidence)))) {
-    error.value='引用或依据已变化，请重新核实原文。'
-    return
-  }
-  emit('read',latest)
 }
 function follow(citation:Citation) {
   const item=byId.value.get(citation.source)?.bindings.find(b=>sameSource(b,citation.link.evidence))
@@ -213,11 +195,9 @@ function repaired() {
       <button v-else-if="current" class="panel-toggle" @click="focus"><Search/>知识点列表</button>
       <button class="icon" aria-label="刷新云图" title="刷新云图" :disabled="loading || busy" @click="reload"><RefreshCw/></button>
       <button class="primary" :disabled="locked" @click="edit?.open()"><Plus/>新建知识点</button>
-      <button v-if="!desktopLibrary" class="icon" :disabled="busy" aria-label="退出登录" title="退出登录" @click="emit('logout')"><LogOut/></button>
     </div>
     <div v-if="pending || warning || error || message" class="banner" role="status">
       <span>{{ error || warning || (pending ? retry ? '未查到凭据，只能重试原操作。' : '知识点变更待核对。' : message) }}</span>
-      <span v-if="onlyInMemory">核对记录仅在当前窗口，暂勿刷新。</span>
       <button v-if="pending" :disabled="busy" @click="reconcile">{{ retry?'重试原操作':'核对知识点变更' }}</button>
       <button v-else-if="error" :disabled="loading" @click="reload">重新读取</button>
       <button v-else aria-label="关闭提示" class="icon" @click="message=warning=''"><X/></button>

@@ -6,9 +6,10 @@ import { markdown } from '@codemirror/lang-markdown'
 import { GFM } from '@lezer/markdown'
 import { tags } from '@lezer/highlight'
 import { openSearchPanel, search, searchKeymap } from '@codemirror/search'
-import { liveCursor, liveMarkdown, mathSyntax } from './live'
+import { imageTypes, liveCursor, liveMarkdown, mathSyntax } from './live'
 import { searchHighlight } from './searchNavigation'
-import type { Session } from './session'
+import type { DocumentState } from './desktop/document'
+import type { Asset } from './session'
 
 export type Tool = 'undo'|'redo'|'find'|'h1'|'h2'|'bold'|'italic'|'code'|'quote'|'list'|'math'|'link'|'table'|'block'
 export type Heading = { text: string, level: number, line: number }
@@ -52,15 +53,7 @@ const translated = EditorState.phrases.of({
   replace: '替换', 'replace all': '全部替换', close: '关闭', 'Go to line': '跳到行',
 })
 
-type Asset = Session['assets'][number]
-type EditorDocument = Pick<Session, 'text' | 'assets' | 'edit'>
-const types: Record<string, string> = {png:'image/png', jpg:'image/jpeg', webp:'image/webp', gif:'image/gif'}
-function assetUrl(session: EditorDocument, path: string, inserted?: Asset): string | null {
-  const match = /^assets\/([a-f0-9]{64}\.(png|jpg|webp|gif))$/.exec(path)
-  if (!match) return null
-  const item = inserted?.name === match[1] ? inserted : session.assets.find(a => a.name === match[1])
-  return item ? 'data:' + types[match[2]] + ';base64,' + item.data : '/' + path
-}
+type EditorDocument = Pick<DocumentState, 'text' | 'assets' | 'edit'>
 
 function format(view: EditorView, action: Tool) {
   const state = view.state
@@ -115,18 +108,19 @@ function format(view: EditorView, action: Tool) {
   return true
 }
 
-export function createEditor(parent: HTMLElement, s: EditorDocument, source: boolean,
+export function createEditor(parent: HTMLElement, s: EditorDocument,
     changed: (view: EditorView, textChanged: boolean) => void, warn: (msg: string) => void,
-    openPage: (id:string, anchor?:string) => void, repair: ((id:string, anchor:string) => void) | null,
-    pickReference: () => void, confirm:(message:string)=>boolean|Promise<boolean> = message=>window.confirm(message)) {
+    openPage: (id:string, anchor?:string) => void, repair: (id:string, anchor:string) => void,
+    pickReference: () => void, confirm:(message:string)=>Promise<boolean>) {
   const mode = new Compartment()
-  const live = liveMarkdown(path => assetUrl(s, path, inserted), openPage, repair, warn, confirm)
-  const display = (raw: boolean) => raw ? [lineNumbers(), EditorView.editorAttributes.of({class:'raw'})] : live
   let inserted: Asset | undefined
+  const live = liveMarkdown(name => inserted?.name === name ? inserted.data : s.assets.find(a => a.name === name)?.data,
+    openPage, repair, warn, confirm)
+  const display = (raw: boolean) => raw ? [lineNumbers(), EditorView.editorAttributes.of({class:'raw'})] : live
   let destroyed = false
 
   async function insertImage(file: File) {
-    const extension = Object.keys(types).find(key => types[key] === file.type)
+    const extension = Object.keys(imageTypes).find(key => imageTypes[key] === file.type)
     if (!extension || file.size === 0 || file.size > 8 * 1024 * 1024) {
       warn('请选择不超过 8 MB 的 PNG、JPEG、WebP 或 GIF 图片。')
       return
@@ -157,7 +151,7 @@ export function createEditor(parent: HTMLElement, s: EditorDocument, source: boo
   const view: EditorView = new EditorView({
     parent, doc:s.text,
     extensions:[
-      translated, history(), markdown({extensions:[GFM,mathSyntax]}), highlights, mode.of(display(source)),
+      translated, history(), markdown({extensions:[GFM,mathSyntax]}), highlights, mode.of(live),
       search({top:true}), searchHighlight, EditorView.lineWrapping, placeholder('在这里开始书写…'),
       EditorView.contentAttributes.of({'aria-label':'笔记正文', spellcheck:'false'}),
       Prec.highest(EditorView.domEventHandlers({

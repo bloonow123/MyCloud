@@ -168,6 +168,28 @@ pub(crate) fn stale(db: &Connection) -> Checked<bool> {
         .exists([digest(b"")])?)
 }
 
+// On open the caller already has the verified source. Checking row contents
+// here catches substitutions that the cheaper digest/count guard cannot see.
+pub(crate) fn projection_matches(db: &Connection, id: &str, text: &str) -> Checked<bool> {
+    let mut stmt = db.prepare_cached(
+        "SELECT target,line,anchor,embed FROM note_links WHERE source=? ORDER BY rowid",
+    )?;
+    let mut rows = stmt.query([id])?;
+    for link in occurrences(&lf(text)) {
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        if row.get::<_, String>(0)? != link.note
+            || row.get::<_, i64>(1)? != link.line as i64
+            || row.get::<_, Option<String>>(2)? != link.anchor
+            || row.get::<_, i64>(3)? != i64::from(link.embed)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(rows.next()?.is_none())
+}
+
 fn incoming(db: &Connection, id: &str) -> Checked<Vec<Value>> {
     active(db, id)?;
     if stale(db)? {
@@ -190,28 +212,35 @@ pub(crate) fn backlinks(db: &Connection, id: &str) -> Checked<Vec<Value>> {
     Ok(items)
 }
 
-fn check_new_links(db: &Connection, old: &str, new: &str) -> Checked<()> {
+fn check_new_links(db: &Connection, old: &str, new: &str, damaged: &BTreeSet<&str>) -> Checked<()> {
     if !new.contains(".md") || old == new {
         return Ok(());
     }
-    let mut stmt = db.prepare("SELECT id FROM notes WHERE deleted_at IS NOT NULL")?;
-    let deleted = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    if deleted.is_empty() {
-        return Ok(());
-    }
+    // Moving an existing broken link is allowed, adding another copy isn't.
     let mut counts = BTreeMap::<_, i64>::new();
     for (text, step) in [(old, -1), (new, 1)] {
         for mut link in occurrences(&lf(text)) {
-            if deleted.contains(&link.note) {
-                link.line = 0;
-                *counts.entry(link).or_default() += step;
-            }
+            link.line = 0;
+            *counts.entry(link).or_default() += step;
         }
     }
-    if counts.values().any(|&count| count > 0) {
-        return Err("新增引用指向回收站，请先恢复来源或移除该入口".into());
+    let mut deleted = db.prepare("SELECT 1 FROM notes WHERE id=? AND deleted_at IS NOT NULL")?;
+    let mut valid = db.prepare(
+        "SELECT 1 FROM anchors a JOIN notes n ON n.id=a.note
+         WHERE a.note=? AND a.id=? AND a.state='ok' AND a.revision=n.revision",
+    )?;
+    for (link, count) in counts {
+        if count <= 0 {
+            continue;
+        }
+        if deleted.exists([&link.note])? {
+            return Err("新增引用指向回收站，请先恢复来源或移除该入口".into());
+        }
+        if let Some(key) = link.anchor
+            && (damaged.contains(key.as_str()) || !valid.exists([&link.note, &key])?)
+        {
+            return Err("新增局部引用已失效，请先重新定位来源或移除该入口".into());
+        }
     }
     Ok(())
 }
@@ -224,13 +253,13 @@ pub(crate) fn save_plan(
     edits: Option<&[Edit]>,
     confirmation: Option<&str>,
 ) -> Checked<Value> {
-    check_new_links(db, old, new)?;
     let changes = anchors::plan(db, id, old, new, edits)?;
     let damaged: BTreeSet<_> = changes
         .iter()
         .filter(|item| item[1] != "ok")
         .filter_map(|item| item[0].as_str())
         .collect();
+    check_new_links(db, old, new, &damaged)?;
     let cleared = !old.trim().is_empty() && new.trim().is_empty();
     if cleared || !damaged.is_empty() {
         let items: Vec<_> = backlinks(db, id)?
@@ -288,36 +317,36 @@ struct Expansion<'a> {
     path: Vec<(String, Option<String>)>,
     nodes: usize,
     remaining: usize,
-    images: BTreeSet<String>,
+    checked: BTreeSet<String>,
+    text: String,
+    expected: Vec<ImageUse>,
 }
 
-// A detach must not turn an example hidden inside a comment or code fence
-// into an external dependency. Check both the source and the assembled copy.
-pub(crate) fn image_dependencies(text: &str, start: usize, end: usize) -> Option<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
+// Keep each byte offset, not just the set of files: losing one of two
+// references to the same image must invalidate a transformation. None marks
+// an unmanaged image, allowed to stay in place but not to move or detach.
+type ImageUse = (usize, Option<String>);
+
+pub(crate) fn image_uses(text: &str) -> Vec<ImageUse> {
+    let mut uses = Vec::new();
     if text.contains("![") || text.contains('<') {
         for (event, range) in markdown(text) {
-            if range.start < start || range.start >= end {
-                continue;
-            }
-            match event {
-                Event::Start(Tag::Image { dest_url, .. }) => {
-                    let name = dest_url.strip_prefix("assets/")?;
-                    if !valid_image_name(name) {
-                        return None;
-                    }
-                    names.insert(name.to_owned());
-                }
+            let name = match event {
+                Event::Start(Tag::Image { dest_url, .. }) => dest_url
+                    .strip_prefix("assets/")
+                    .filter(|name| valid_image_name(name))
+                    .map(str::to_owned),
                 Event::Html(html) | Event::InlineHtml(html)
                     if html.to_ascii_lowercase().contains("<img") =>
                 {
-                    return None;
+                    None
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            uses.push((range.start, name));
         }
     }
-    Some(names)
+    uses
 }
 
 impl Expansion<'_> {
@@ -385,60 +414,79 @@ impl Expansion<'_> {
             source["state"] = json!("incomplete");
             return Ok(());
         }
-        if image_dependencies(&text, low, high).is_none_or(|names| {
-            names
-                .into_iter()
-                .any(|name| self.images.insert(name.clone()) && image(self.ws, &name).is_err())
+        let mut images = image_uses(&text);
+        if body.len() != text.len() {
+            images.retain_mut(|(at, _)| {
+                if !(low..high).contains(at) {
+                    return false;
+                }
+                *at -= low;
+                true
+            });
+            // Definitions outside the excerpt are not part of the copy.
+            if images != image_uses(body) {
+                source["state"] = json!("incomplete");
+            }
+        }
+        if images.iter().any(|(_, name)| {
+            name.as_ref().is_none_or(|name| {
+                self.checked.insert(name.clone()) && image(self.ws, name).is_err()
+            })
         }) {
             source["state"] = json!("incomplete")
         }
+        let mut images = images.into_iter().peekable();
         let mut parts = vec![];
-        let mut cursor = start;
-        let mut prefix = "";
+        let mut cursor = 0;
         // Parse the entire revision; an excerpt may start inside a comment.
-        let lines: Vec<_> = body.split('\n').collect();
+        let starts: Vec<_> = std::iter::once(0)
+            .chain(body.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
         for link in occurrences(&text)
             .into_iter()
             .filter(|l| l.embed && start <= l.line && l.line < end)
         {
-            let mut chunk = prefix.to_owned();
-            if cursor < link.line {
-                chunk.push_str(&lines[cursor - start..link.line - start].join("\n"));
-                chunk.push('\n');
-            }
-            if !chunk.is_empty() {
-                parts.push(json!({"text":chunk}))
+            let line = link.line - start;
+            let at = starts[line];
+            self.append(&mut parts, &body[cursor..at], cursor, &mut images);
+            // Only replace the link line itself, preserving both separators.
+            cursor = starts.get(line + 1).map_or(body.len(), |next| next - 1);
+            if images.peek().is_some_and(|(pos, _)| *pos < cursor) {
+                source["state"] = json!("incomplete");
+                return Ok(());
             }
             let child = self.expand(&link.note, link.anchor.as_deref())?;
             if child["state"] != "ok" {
                 source["state"] = json!("incomplete")
             }
             parts.push(json!({"embed":child}));
-            cursor = link.line + 1;
-            prefix = "\n";
-            if self.nodes > 64 || (self.remaining == 0 && cursor < end) {
+            if self.nodes > 64 || (self.remaining == 0 && cursor < body.len()) {
                 source["state"] = json!("incomplete");
                 source["parts"] = Value::Array(parts);
                 return Ok(());
             }
         }
-        if cursor < end {
-            parts.push(json!({"text":format!("{prefix}{}",lines[cursor-start..].join("\n"))}))
-        }
+        self.append(&mut parts, &body[cursor..], cursor, &mut images);
         source["parts"] = Value::Array(parts);
         Ok(())
     }
-}
 
-fn flatten(node: &Value, result: &mut String) {
-    if let Some(parts) = node["parts"].as_array() {
-        for part in parts {
-            if let Some(text) = part["text"].as_str() {
-                result.push_str(text)
-            } else {
-                flatten(&part["embed"], result)
-            }
+    // Translate source offsets as chunks and nested expansions are assembled.
+    fn append(
+        &mut self,
+        parts: &mut Vec<Value>,
+        chunk: &str,
+        start: usize,
+        images: &mut std::iter::Peekable<impl Iterator<Item = ImageUse>>,
+    ) {
+        if chunk.is_empty() {
+            return;
         }
+        while let Some((at, name)) = images.next_if(|(at, _)| *at < start + chunk.len()) {
+            self.expected.push((self.text.len() + (at - start), name));
+        }
+        self.text.push_str(chunk);
+        parts.push(json!({"text":chunk}));
     }
 }
 
@@ -453,15 +501,15 @@ fn preview(ws: &Workspace, id: &str, args: &Value, detach: bool) -> Checked<Valu
         path: vec![],
         nodes: 0,
         remaining: 512_000,
-        images: BTreeSet::new(),
+        checked: BTreeSet::new(),
+        text: String::new(),
+        expected: Vec::new(),
     };
     let mut node = expansion.expand(id, anchor)?;
-    let mut text = String::new();
+    let text = expansion.text;
     if node["state"] == "ok" {
-        flatten(&node, &mut text);
         if occurrences(&text).iter().any(|link| link.embed)
-            || image_dependencies(&text, 0, text.len())
-                .is_none_or(|names| !names.is_subset(&expansion.images))
+            || image_uses(&text) != expansion.expected
         {
             node["state"] = json!("incomplete")
         } else {

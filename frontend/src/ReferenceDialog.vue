@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onDeactivated, ref, shallowRef, useId, watch } from 'vue'
 import { ArrowLeft, FileText, Link2, PanelsTopLeft, Search, X } from '@lucide/vue'
-import { account, authorized } from './access'
 import { desktopCall, desktopLibrary } from './desktop/api'
 import { pageLink } from './editor'
 import { usePickerKeys } from './pickerKeys'
@@ -10,11 +9,12 @@ import type { Binding } from './points'
 
 type Choice = { kind:'section'|'element'; label:string; start:number; end:number }
 type Source = { id:string; revision:number; choices:Choice[]; text:string }
+type Anchor = { id:string; anchor:string; revision:number; start:number; end:number; state:string }
 type Intent = { mode:'insert'; accept:(markdown:string,embed:boolean)=>void } | { mode:'copy'; id:string; start:number; end:number; revision:number }
   | { mode:'repair'; id:string; anchor:string }
   | { mode:'evidence'; accept:(binding:Binding)=>void }
 const props = defineProps<{tree:Pick<PageTreeState,'notes'|'byId'|'path'>}>()
-const emit = defineEmits<{active:[value:boolean]; repaired:[]; copied:[]}>()
+const emit = defineEmits<{active:[value:boolean]; registered:[]; repaired:[]; copied:[]}>()
 const modal = ref<HTMLDialogElement>()
 const input = ref<HTMLInputElement>()
 const listId = useId()
@@ -106,10 +106,9 @@ async function choose(id:string) {
   loading.value = true
   error.value = ''
   try {
-    const res = desktopLibrary.value ? null : await authorized('/api/notes/'+encodeURIComponent(id)+'/targets')
-    const data = res ? await res.json() : await desktopCall(desktopLibrary.value,'targets',{id})
+    const data = await desktopCall<Source>(desktopLibrary.value,'targets',{id})
     if (ticket!==request || !intent.value) return
-    if (res && !res.ok || data.id!==id || data.library!==(desktopLibrary.value || account.value?.library)) throw new Error(data.error || '无法读取来源')
+    if (data.id!==id) throw new Error('无法核实引用来源。')
     const mode = intent.value
     if (mode.mode==='copy' && data.revision!==mode.revision) throw new Error('来源已更新，请重新打开后再选择。')
     page.value = data
@@ -119,7 +118,7 @@ async function choose(id:string) {
     choice.value = 0
     anchorId = crypto.randomUUID().replaceAll('-','')
   } catch(e) {
-    if (ticket===request) error.value=e instanceof Error && e.name==='Error' ? e.message : '无法读取来源，请检查网络。'
+    if (ticket===request) error.value=e instanceof Error && e.name==='Error' ? e.message : '无法读取来源，请重试。'
   } finally { if (ticket===request) loading.value=false }
   await nextTick()
   if (ticket===request) {
@@ -148,18 +147,15 @@ async function confirm() {
     let anchor: string | undefined
     if (kind.value!=='page') {
       anchor = repair ? operation.anchor : anchorId
-      const payload = {library:desktopLibrary.value || account.value!.library, base:source.revision, kind:kind.value,
-        start:span.start, end:span.end, anchor, repair}
-      const res = desktopLibrary.value ? null : await authorized('/api/notes/'+source.id+'/anchors',{
-        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload),
+      const data = await desktopCall<Anchor>(desktopLibrary.value,'anchors',{
+        id:source.id, base:source.revision, kind:kind.value, start:span.start, end:span.end, anchor, repair,
       })
-      const data = res ? await res.json() : await desktopCall(desktopLibrary.value,'anchors',{id:source.id,...payload})
       if (request!==ticket) return
-      if (res && !res.ok) throw new Error(data.error || '无法定位来源。')
-      if (data.library!==(desktopLibrary.value || account.value?.library) || data.id!==source.id || data.anchor!==anchor ||
+      if (data.id!==source.id || data.anchor!==anchor ||
           data.revision!==source.revision || data.start!==span.start || data.end!==span.end || data.state!=='ok') {
         throw new Error('来源或范围已变化，请重新选择。')
       }
+      if (!repair) emit('registered')
     }
     if (repair) {
       dismiss()

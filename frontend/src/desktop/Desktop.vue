@@ -130,7 +130,7 @@ async function openNote(id:PageId,explicit=true) {
     let page=pages.get(id)
     if (!page) {
       page=await openDocument(library.value.id,id)
-      const entry=createEditor(host.value!,page,false,(view,changed)=>{
+      const entry=createEditor(host.value!,page,(view,changed)=>{
         if (view!==editor.value?.view) return
         line.value=view.state.doc.lineAt(view.state.selection.main.head).number
         lines.value=view.state.doc.lines
@@ -219,7 +219,6 @@ function pickLink(trigger=false) {
       return warn('编辑位置已变，请重新插入。')
     }
     original.insertLink(markdown,embed,trigger)
-    if (markdown.includes('#mc-')) vault.committed()
   }})
 }
 
@@ -403,7 +402,7 @@ async function reconcileTree() {
 
 function insertImage() {
   const input=imageInput.value!
-  if (input.files?.length) void editor.value?.insertImage(input.files[0])
+  if (input.files?.length) void editor.value?.insertImage(input.files[0]).catch(()=>warn('读取图片失败，请重新选择。'))
   input.value=''
 }
 
@@ -804,7 +803,8 @@ onUnmounted(vault.stop)
     <PageDialog ref="pageDialog" :tree="tree" @active="managing=$event" @created="created"/>
     <SearchDialog v-if="library" :key="'search-'+library.id" ref="searchDialog" :tree="tree" @active="managing=$event"
       @pick="navigate" @point="showKnowledge"/>
-    <ReferenceDialog ref="reference" :tree="tree" @active="managing=$event" @repaired="repaired" @copied="vault.committed(); warn('已复制引用')"/>
+    <ReferenceDialog ref="reference" :tree="tree" @active="managing=$event"
+      @registered="vault.committed()" @repaired="repaired" @copied="warn('已复制引用')"/>
     <VaultDialog ref="vaultDialog" :vault="vault" :name="library?.name"/>
     <div v-if="unverified" class="restore">
       <div class="card" role="alert">

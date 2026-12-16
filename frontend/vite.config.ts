@@ -1,12 +1,12 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
-export default defineConfig(({mode})=>({
-  root: mode==='desktop' ? 'desktop' : '.',
-  publicDir: mode==='desktop' ? '../public' : 'public',
+export default defineConfig({
+  root: 'desktop',
+  publicDir: '../public',
   plugins: [vue()],
   build: {
-    outDir: mode==='desktop' ? '../dist-desktop' : 'dist',
+    outDir: '../dist-desktop',
     emptyOutDir: true,
     assetsDir: 'static',
     rolldownOptions: {
@@ -21,4 +21,4 @@ export default defineConfig(({mode})=>({
       },
     },
   },
-}))
+})

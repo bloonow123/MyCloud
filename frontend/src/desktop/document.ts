@@ -81,6 +81,11 @@ function reason(error:unknown) {
 const retryHint='未找到凭据。重试只会提交上次保存的内容，后续输入仍需另存。'
 const storageWarning='无法更新本机草稿，未保存的输入可能只在内存中，请勿直接退出。'
 
+// Unreadable edits may still represent a move, even if the text matches.
+function unchangedTrace(raw:unknown, trace:ChangeSet|undefined) {
+  return raw===undefined || (trace!==undefined && !shifted(trace))
+}
+
 export async function openDocument(library:string, id:PageId, drafts=draft) {
   let warning=''
   let readable=true
@@ -95,7 +100,8 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     try {
       const receipt=await lookup(library,id,pending.value)
       if (receipt) {
-        recovery=recovery.text===pending.value.request.text && !shifted(loadChanges(recovery.tail,recovery.text.length)) ? undefined
+        const after=loadChanges(recovery.tail,recovery.text.length)
+        recovery=recovery.text===pending.value.request.text && unchangedTrace(recovery.tail,after) ? undefined
           : {...recovery,revision:receipt.revision,pending:undefined,changes:recovery.tail,tail:undefined}
         pending.value=undefined
         await drafts(library,id,recovery ?? null).catch(()=>{warning=storageWarning})
@@ -113,11 +119,11 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
   let tail:ChangeSet|undefined
   const trace=recovery && loadChanges(recovery.changes,recovery.text.length)
   const restored=recovery?.revision===saved.revision ? trace : undefined
+  if (recovery?.changes!==undefined && !trace && !warning) warning='草稿编辑轨迹损坏，恢复后请核对引用位置。'
   // A byte-identical copy is not a draft unless it still carries a request
   // or a moved (or unreadable) edit trace. Don't hide a slot until its
   // removal succeeds: it also guards remote reception and page organization.
-  if (readable && recovery && !pending.value && recovery.text===saved.text &&
-      (recovery.changes===undefined || (trace && !shifted(trace)))) {
+  if (readable && recovery && !pending.value && recovery.text===saved.text && unchangedTrace(recovery.changes,trace)) {
     try {
       await drafts(library,id,null)
       recovery=undefined

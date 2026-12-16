@@ -120,6 +120,9 @@ fn impact_is_invalidated_by_new_backlinks_and_repair_keeps_page_bytes() -> Check
     ws.save(serde_json::from_value::<Save>(req)?).unwrap();
     let preview = json!({"id":"scratch","anchor":KEY});
     assert_eq!(query(&ws, "preview", &preview)?["state"], "missing");
+    // Existing broken links can move, but copying another one is a new use.
+    save(&mut ws, "welcome", &format!("[说明](README.md)\n{link}"), 6);
+    assert!(check_new_links(&ws.db, &link, &format!("{link} {link}"), &BTreeSet::new()).is_err());
     query(
         &ws,
         "anchors",
@@ -130,6 +133,108 @@ fn impact_is_invalidated_by_new_backlinks_and_repair_keeps_page_bytes() -> Check
         fs::read_to_string(dir.path().join("notes/scratch.md"))?,
         "前\n后"
     );
+    Ok(())
+}
+
+#[test]
+fn a_draft_cannot_publish_a_new_link_after_its_source_was_removed() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), true)?;
+    save(&mut ws, "scratch", "前\n正文\n后", 1);
+    bind_line(&ws, 1)?;
+    let link = format!("[引用](scratch.md#mc-{KEY})");
+    let draft = json!({"library":ws.id,"id":"long","assets":[],"text":link,"base":1,
+        "requestId":uuid::Uuid::from_u128(2).to_string()});
+    let remove = json!({"library":ws.id,"id":"scratch","assets":[],"text":"前\n后","base":2,
+        "requestId":uuid::Uuid::from_u128(3).to_string(),"edits":[{"from":2,"to":5,"insert":""}]});
+    ws.save(serde_json::from_value(remove)?).unwrap();
+    assert_eq!(
+        query(&ws, "preview", &json!({"id":"scratch","anchor":KEY}))?["state"],
+        "missing"
+    );
+    let failure = ws.save(serde_json::from_value(draft.clone())?).unwrap_err();
+    assert!(
+        serde_json::to_value(failure)?["message"]
+            .as_str()
+            .unwrap()
+            .contains("局部引用")
+    );
+    assert_eq!(active(&ws.db, "long")?, 1);
+    assert!(backlinks(&ws.db, "scratch")?.is_empty());
+    query(
+        &ws,
+        "anchors",
+        &json!({"id":"scratch","base":3,"anchor":KEY,
+        "repair":true,"kind":"range","start":0,"end":1}),
+    )?;
+    ws.save(serde_json::from_value(draft)?).unwrap();
+    assert_eq!(backlinks(&ws.db, "scratch")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn reopening_repairs_a_substituted_backlink_before_impact_checks() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), true)?;
+    save(&mut ws, "scratch", "前\n正文\n后", 1);
+    bind_line(&ws, 1)?;
+    let link = format!("[引用](scratch.md#mc-{KEY})");
+    save(&mut ws, "long", &link, 2);
+    ws.db.execute(
+        "UPDATE note_links SET anchor=? WHERE source='long'",
+        ["b".repeat(32)],
+    )?;
+    assert!(!stale(&ws.db)?);
+    drop(ws);
+
+    let mut ws = Workspace::open(dir.path(), None)?;
+    assert_eq!(backlinks(&ws.db, "scratch")?[0]["anchor"], KEY);
+    let request = serde_json::from_value(json!({"library":ws.id,"id":"scratch","assets":[],
+        "text":"前\n后","base":2,"requestId":uuid::Uuid::from_u128(3).to_string(),
+        "edits":[{"from":2,"to":5,"insert":""}]}))?;
+    let failure = ws.save(request).unwrap_err();
+    assert_eq!(
+        serde_json::to_value(failure)?["impact"]["items"][0]["id"],
+        "long"
+    );
+    assert_eq!(store::document(&ws, "long")?, (2, link));
+    Ok(())
+}
+
+#[test]
+fn detach_preserves_each_image_across_excerpt_and_nested_boundaries() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), true)?;
+    let bytes = b"GIF89a-test";
+    let name = format!("{}.gif", digest(bytes));
+    let image = format!("![图](assets/{name})");
+    let text = format!("{image} ![图][ref]\n\n[ref]: assets/{name}");
+    ws.save(serde_json::from_value(
+        json!({"library":ws.id,"id":"scratch","base":1,
+        "requestId":uuid::Uuid::from_u128(1).to_string(),"text":text,
+        "assets":[{"name":name,"data":STANDARD.encode(bytes)}]}),
+    )?)
+    .unwrap();
+    bind_line(&ws, 0)?;
+    let excerpt = json!({"id":"scratch","anchor":KEY});
+    assert!(query(&ws, "preview", &excerpt)?["token"].is_null());
+    assert!(query(&ws, "detach", &excerpt).is_err());
+    assert!(query(&ws, "preview", &json!({"id":"scratch"}))?["token"].is_string());
+
+    let embed = "[见](welcome.md \"mc:embed\")";
+    save(&mut ws, "long", &format!("{image}\n{embed}\n{image}"), 2);
+    save(&mut ws, "welcome", &format!("内文\n{image}"), 3);
+    let args = json!({"id":"long"});
+    let preview = query(&ws, "preview", &args)?;
+    let detached = query(
+        &ws,
+        "detach",
+        &json!({"id":"long","token":preview["token"]}),
+    )?;
+    assert_eq!(detached["text"], format!("{image}\n内文\n{image}\n{image}"));
+    // An unclosed fence in the child would swallow only the trailing copy.
+    save(&mut ws, "welcome", "~~~\n代码", 4);
+    assert!(query(&ws, "preview", &args)?["token"].is_null());
     Ok(())
 }
 

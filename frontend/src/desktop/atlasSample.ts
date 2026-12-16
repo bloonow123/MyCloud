@@ -22,8 +22,7 @@ const groups = [
   ] },
 ]
 
-// Match the size and link density of backend/tests/map_sample.py. Every path
-// ends in a synthetic excerpt, never in an editable document from the library.
+// Every path ends in a synthetic excerpt, never in an editable library document.
 export function atlasSample() {
   const pages = new Map<string,Page>()
   const excerpts = new Map<string,string>()

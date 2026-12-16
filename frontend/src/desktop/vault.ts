@@ -30,7 +30,7 @@ type Command=
   | ({action:'recover';commit:string} & Partial<Remote>)
 type Reply={
   status?:Status;message?:string;incoming?:string;library?:Library
-  history?:string[];cancelled?:boolean;conflict?:boolean;changed?:boolean
+  history?:string[];cancelled?:boolean;conflict?:boolean;changed?:boolean;backedUp?:boolean
 }
 type Host={
   current:()=>string|null
@@ -55,7 +55,9 @@ export function useVault(host:Host) {
   const action=ref<Command['action']>()
   const status=shallowRef<Status>()
   const message=ref('')
-  const error=ref('')
+  const commandError=ref('')
+  const backupIssue=ref('')
+  const error=computed(()=>commandError.value || backupIssue.value)
   const remoteIssue=ref('')
   const incoming=ref('')
   const conflict=ref(false)
@@ -73,7 +75,8 @@ export function useVault(host:Host) {
     if (unverified.value || status.value?.pending) return '待核对'
     if (conflict.value) return '有分歧'
     if (incoming.value) return '待接收'
-    if (remoteIssue.value || error.value) return '请检查'
+    if (remoteIssue.value || commandError.value) return '请检查'
+    if (backupIssue.value) return confirmed.value && !changed.value ? '已同步 · 备份失败' : '备份失败'
     if (!status.value?.enabled) return ''
     if (changed.value || !status.value.base) return '待同步'
     return confirmed.value?'已同步':'尚未核对'
@@ -111,7 +114,7 @@ export function useVault(host:Host) {
     status.value=undefined
     uncertain.value=undefined
     conflict.value=changed.value=confirmed.value=false
-    incoming.value=remoteIssue.value=message.value=error.value=''
+    incoming.value=remoteIssue.value=message.value=commandError.value=backupIssue.value=''
     history.value=[]
   }
 
@@ -178,7 +181,7 @@ export function useVault(host:Host) {
         status.value=reply.status
         if (reply.status.base===incoming.value) {
           message.value='已核实并接收远端变更。'
-          incoming.value=remoteIssue.value=error.value=''
+          incoming.value=remoteIssue.value=commandError.value=backupIssue.value=''
           confirmed.value=true
           // Read the merged visit totals on the next pass, never repeat apply.
           changed.value=true
@@ -190,7 +193,7 @@ export function useVault(host:Host) {
       }
       uncertain.value=undefined
     } catch (cause) {
-      error.value='知识库状态待核，已暂停编辑。'+explain(cause)
+      commandError.value='知识库状态待核，已暂停编辑。'+explain(cause)
     } finally {action.value=undefined}
     if (joined) await attach()
   }
@@ -201,7 +204,7 @@ export function useVault(host:Host) {
     const library=host.current()
     const op=command.action
     action.value=op
-    error.value=message.value=''
+    commandError.value=message.value=''
     if (op==='history' || op==='disable' || op==='connect') history.value=[]
     if (op==='sync') window.clearTimeout(idle)
     let success=false
@@ -215,6 +218,9 @@ export function useVault(host:Host) {
       const reply=await task
       if (host.current()!==library || closing || reply.cancelled) return
       if (reply.status) status.value=reply.status
+      // A successful check can skip publication. Only a new local snapshot
+      // (including one made before applying a remote update) clears the warning.
+      if (reply.backedUp) backupIssue.value=''
       if (op==='disable') window.clearTimeout(idle)
       if (op==='status' && !reply.status) throw new Error('无法核实备份与同步设置。')
       if (reply.history) history.value=reply.history
@@ -235,9 +241,10 @@ export function useVault(host:Host) {
       success=true
     } catch (cause) {
       if (library!==host.current() || closing) return
-      error.value=explain(cause)
+      if (op==='backup' || op==='autoBackup') backupIssue.value='本机备份失败：'+explain(cause)
+      else commandError.value=explain(cause)
       if (op==='sync') {
-        remoteIssue.value=error.value
+        remoteIssue.value=commandError.value
         confirmed.value=false
         incoming.value=''
       }
@@ -273,7 +280,7 @@ export function useVault(host:Host) {
     } finally {window.clearTimeout(timeout)}
   }
 
-  return {status,message,error,remoteIssue,incoming,conflict,history,running,action,locked,unverified,badge,
+  return {status,message,error,commandError,backupIssue,remoteIssue,incoming,conflict,history,running,action,locked,unverified,badge,
     attach,committed,run,receive,recheck,finish,stop}
 }
 

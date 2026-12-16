@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onDeactivated, ref, shallowRef } from 'vue'
 import { ArrowRight, FilePlus2, Plus, X } from '@lucide/vue'
-import { bindingLabel, knowledgeLibrary, readKnowledge, sameSource, type Binding, type KnowledgePoint, type MergePreview, type PointChange, type PointState } from './points'
+import { bindingLabel, sameSource, type Binding, type KnowledgePoint, type MergePreview, type PointChange, type PointState } from './points'
+import { desktopCall, desktopLibrary } from './desktop/api'
 import type { PageTreeState } from './tree'
 
 const props = defineProps<{model:PointState; tree:Pick<PageTreeState,'notes'|'byId'|'path'>}>()
@@ -48,7 +49,7 @@ async function open(point?:KnowledgePoint,merge=false) {
   editing.value = true
   emit('active',true)
   await nextTick()
-  if (knowledgeLibrary.value) modal.value?.showModal()
+  if (desktopLibrary.value) modal.value?.showModal()
 }
 defineExpose({open})
 
@@ -109,8 +110,7 @@ async function review() {
   loading.value = !!target.value
   if (!target.value) return
   try {
-    const data=await readKnowledge<MergePreview>('points.preview',{id,target:target.value},
-      '/api/points/'+id+'/merge?target='+encodeURIComponent(target.value))
+    const data=await desktopCall<MergePreview>(desktopLibrary.value,'points.preview',{id,target:target.value})
     if (ticket!==generation) return
     if (data.version!==base.value || data.id!==id || data.target!==target.value) {
       throw new Error('知识点已变化，请刷新后重试。')

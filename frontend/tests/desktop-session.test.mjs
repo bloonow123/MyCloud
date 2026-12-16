@@ -314,6 +314,31 @@ test('desktop: matching bytes cannot resolve an unconfirmed save or erase an int
   assert.deepEqual(restored.recovery.changes,move.toJSON())
 })
 
+test('desktop: confirming a lost receipt preserves an unreadable same-text edit trace for review',async t=>{
+  const lib=setup(t,(cmd,request)=>{
+    if (cmd==='lookup_save') return receipt(request)
+    Object.assign(lib.note,{text:request.text,revision:2})
+    throw {kind:'unknown',message:'回执中断'}
+  })
+  const page=await lib.open()
+  edit(page,'甲\n甲')
+  await page.save()
+  const move=ChangeSet.of([{from:0,to:2},{from:3,insert:'\n甲'}],3)
+  page.edit(move.apply(Text.of(['甲','甲'])),move)
+  await page.flush()
+  assert.deepEqual(lib.draft().tail,move.toJSON())
+  lib.draft().tail=['损坏']
+  const reopened=await lib.open()
+  assert.equal(reopened.pending,false)
+  assert.equal(reopened.recovery.text,lib.note.text)
+  assert.equal(reopened.recovery.revision,2)
+  assert.match(reopened.error,/轨迹/)
+  assert.deepEqual(lib.draft().changes,['损坏'])
+  assert.equal(lib.writes.length,1)
+  await reopened.discard()
+  assert.equal(lib.draft(),undefined)
+})
+
 test('desktop: a failed draft removal keeps the recovery choice and permits another attempt',async t=>{
   let fail=true
   const lib=setup(t,assert.fail,draft=>{

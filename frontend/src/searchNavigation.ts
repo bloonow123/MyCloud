@@ -1,6 +1,5 @@
 import { StateEffect, StateField } from '@codemirror/state'
 import { Decoration, EditorView } from '@codemirror/view'
-import type { Session } from './session'
 
 export type Destination = { id: string; line?: number; revision?: number; query?: string }
 
@@ -23,7 +22,7 @@ export const searchHighlight = StateField.define({
   provide: field => EditorView.decorations.from(field),
 })
 
-export function locate(view: EditorView, session: Pick<Session,'status'|'revision'>, hit: Destination) {
+export function locate(view: EditorView, session: {status:'clean'|'dirty'; revision:number}, hit: Destination) {
   const { line, query } = hit
   if (!line || !query) return ''
   if (session.status !== 'clean') return '此页有本机修改，已保留原位置。可用 Ctrl+F 查找当前输入。'

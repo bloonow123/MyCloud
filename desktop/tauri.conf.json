@@ -3,7 +3,7 @@
   "productName": "MyCloud",
   "identifier": "com.my-cloud.desktop",
   "build": {
-    "beforeBuildCommand": { "cwd": "../frontend", "script": "npm run build:desktop" },
+    "beforeBuildCommand": { "cwd": "../frontend", "script": "npm run build" },
     "frontendDist": "../frontend/dist-desktop"
   },
   "app": {

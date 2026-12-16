@@ -438,11 +438,18 @@ fn extraction_reuses_registered_images_but_not_out_of_section_definitions() -> C
         "assets":[{"name":name,"data":STANDARD.encode(bytes)}]}))?;
     ws.save(request).unwrap();
     assert!(extraction(&mut ws).is_err());
+    // Reverse the dependency: the child still uses the same asset, but
+    // taking its definition would break one of two copies in the parent.
+    let original = format!("{inline} ![图][ref]\n# 章节\n{inline}\n\n[ref]: assets/{name}");
+    change_text(&mut ws, 2, "scratch", &original)?;
+    assert!(extraction(&mut ws).is_err());
+    assert_eq!(crate::store::document(&ws, "scratch")?.1, original);
+    assert_eq!(ws.pages()?.len(), 1);
     change_text(
         &mut ws,
-        2,
+        3,
         "scratch",
-        &format!("{inline}\n# 章节\n{inline}"),
+        &format!("{inline}\r\n# 章节\n{inline}\r\n# 下一章\n{inline}"),
     )?;
     let command = extraction(&mut ws)?;
     let child = ws.change_tree(command).unwrap().id;

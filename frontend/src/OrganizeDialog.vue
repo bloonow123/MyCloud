@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onDeactivated, onUnmounted, ref, shallowRef } from 'vue'
 import { ArrowLeft, RotateCcw, X } from '@lucide/vue'
-import { account, authorized } from './access'
 import { desktopCall, desktopLibrary } from './desktop/api'
 import type { Backlink } from './session'
 import type { Change, PageTreeState } from './tree'
@@ -64,19 +63,8 @@ onDeactivated(dismiss)
 onUnmounted(()=>request?.abort())
 
 async function read<T>(op:'trash'|'targets'|'deletion'|'extraction',signal:AbortSignal,id?:string,start?:number):Promise<T> {
-  const library=desktopLibrary.value
-  if (library) {
-    const data=await desktopCall<T>(library,'organize.'+op,{id,start})
-    signal.throwIfAborted()
-    return data
-  }
-  const path=op==='trash' ? '/api/trash'
-    : '/api/notes/'+encodeURIComponent(id!)+'/'+op+(start===undefined?'':'?start='+start)
-  const response = await authorized(path,{signal:AbortSignal.any([signal,AbortSignal.timeout(15000)])})
-  const data = await response.json()
+  const data=await desktopCall<T>(desktopLibrary.value,'organize.'+op,{id,start})
   signal.throwIfAborted()
-  if (!response.ok) throw new Error(data.error || '无法读取页面信息。')
-  if (data.library!==account.value?.library) throw new Error('工作区已切换。')
   return data
 }
 
@@ -121,14 +109,14 @@ async function load(recheck=false) {
     title.value = info.label
   } catch (e) {
     if (!signal.aborted) error.value = e instanceof Error && e.name==='Error' ? e.message :
-      desktopLibrary.value ? '无法核对，请检查知识库。' : '无法核对，请检查网络。'
+      '无法核对，请检查知识库。'
   } finally {
     if (!signal.aborted) loading.value = false
   }
 }
 
 function open(task:Intent) {
-  if (modal.value?.open || !(account.value || desktopLibrary.value)) return
+  if (modal.value?.open || !desktopLibrary.value) return
   intent.value = task
   start.value = undefined
   loading.value = false
@@ -168,7 +156,7 @@ async function confirm() {
   if (!change || base.value===undefined) return
   try {
     const result = await submit(change,base.value)
-    if (task!==intent.value || !(account.value || desktopLibrary.value)) return
+    if (task!==intent.value || !desktopLibrary.value) return
     dismiss()
     if (result) emit('completed',change,result.id)
   } catch (e) {

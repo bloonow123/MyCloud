@@ -1,6 +1,5 @@
 import { isolateHistory } from '@codemirror/commands'
 import { EditorView, WidgetType } from '@codemirror/view'
-import { account, authorized } from './access'
 import { desktopCall, desktopLibrary } from './desktop/api'
 
 export type OpenPage = (id: string, anchor?: string) => void
@@ -62,7 +61,6 @@ export class Embed extends WidgetType {
     root.contentEditable = 'false'
     root.dataset.id = id
     if (anchor) root.dataset.anchor = anchor
-    const endpoint = '/api/references/' + id
     let active: AbortController
     const observer = new ResizeObserver(()=>view.requestMeasure())
     observer.observe(root)
@@ -82,22 +80,16 @@ export class Embed extends WidgetType {
     async function detach(source:Source, btn:HTMLButtonElement) {
       const row = entry()
       const before = view.state.doc
-      const csrf = account.value?.csrf
       const request = active
-      if (!row || !source.token || (!csrf && !desktopLibrary.value)) return
+      if (!row || !source.token || !desktopLibrary.value) return
       if (!await actions.confirm('将当前引用和其中的嵌入转为独立正文？只修改本机草稿，之后不再跟随来源。') ||
           request.signal.aborted || view.state.doc!==before || entry()?.from!==row.from) return
       btn.disabled = true
       try {
-        const result = desktopLibrary.value ? null : await authorized(endpoint + '/detach', {
-          method:'POST', headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({library:source.library,anchor,token:source.token}),
-          signal:AbortSignal.any([request.signal,AbortSignal.timeout(15000)]),
-        })
-        const data = result ? await result.json() : await desktopCall(source.library,'detach',{id,anchor,token:source.token})
-        if (request.signal.aborted || csrf !== account.value?.csrf) return
-        if (result && !result.ok || data.library !== source.library || typeof data.text !== 'string' || !data.text.trim()) {
-          actions.warn(data.error || '未能核实完整内容，已保留引用入口。')
+        const data = await desktopCall<{text:string}>(source.library,'detach',{id,anchor,token:source.token})
+        if (request.signal.aborted) return
+        if (typeof data.text !== 'string' || !data.text.trim()) {
+          actions.warn('未能核实完整内容，已保留引用入口。')
           void load()
           return
         }
@@ -160,8 +152,7 @@ export class Embed extends WidgetType {
     async function load() {
       active?.abort()
       const request = active = new AbortController()
-      const session = account.value
-      const library=desktopLibrary.value || session?.library
+      const library=desktopLibrary.value
       if (!library) return
       const previous = root.querySelector('details')
       if (previous) {
@@ -170,13 +161,9 @@ export class Embed extends WidgetType {
         if (convert) convert.disabled = true
       } else root.textContent = '正在读取引用…'
       try {
-        const result = desktopLibrary.value ? null : await authorized(endpoint + (anchor ? '?anchor='+anchor : ''), {
-          signal:AbortSignal.any([request.signal,AbortSignal.timeout(15000)]),
-        })
-        if (result && !result.ok) throw new Error()
-        const data:Source = result ? await result.json() : await desktopCall(library,'preview',{id,anchor})
-        if (request.signal.aborted || account.value?.csrf !== session?.csrf) return
-        if (data.library !== library || data.id !== id || data.anchor !== anchor) throw new Error()
+        const data = await desktopCall<Source>(library,'preview',{id,anchor})
+        if (request.signal.aborted) return
+        if (data.id !== id || data.anchor !== anchor) throw new Error()
         const tree = node(data,true)
         if (previous?.open === false) tree.removeAttribute('open')
         root.replaceChildren(tree)
