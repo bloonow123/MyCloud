@@ -6,7 +6,7 @@ import { markdown } from '@codemirror/lang-markdown'
 import { GFM } from '@lezer/markdown'
 import { tags } from '@lezer/highlight'
 import { openSearchPanel, search, searchKeymap } from '@codemirror/search'
-import { imageTypes, liveCursor, liveMarkdown, mathSyntax } from './live'
+import { imageTypes, liveCursor, liveMarkdown, mathSyntax, paragraphSpacing } from './live'
 import { searchHighlight } from './searchNavigation'
 import type { DocumentState } from './desktop/document'
 import type { Asset } from './session'
@@ -108,11 +108,12 @@ function format(view: EditorView, action: Tool) {
   return true
 }
 
-export function createEditor(parent: HTMLElement, s: EditorDocument,
+export function createEditor(parent: HTMLElement, s: EditorDocument, paragraphGap:number,
     changed: (view: EditorView, textChanged: boolean) => void, warn: (msg: string) => void,
     openPage: (id:string, anchor?:string) => void, repair: (id:string, anchor:string) => void,
     pickReference: () => void, confirm:(message:string)=>Promise<boolean>) {
   const mode = new Compartment()
+  const spacing = new Compartment()
   let inserted: Asset | undefined
   const live = liveMarkdown(name => inserted?.name === name ? inserted.data : s.assets.find(a => a.name === name)?.data,
     openPage, repair, warn, confirm)
@@ -151,7 +152,8 @@ export function createEditor(parent: HTMLElement, s: EditorDocument,
   const view: EditorView = new EditorView({
     parent, doc:s.text,
     extensions:[
-      translated, history(), markdown({extensions:[GFM,mathSyntax]}), highlights, mode.of(live),
+      translated, history(), markdown({extensions:[GFM,mathSyntax]}), highlights,
+      spacing.of(paragraphSpacing.of(paragraphGap)), mode.of(live),
       search({top:true}), searchHighlight, EditorView.lineWrapping, placeholder('在这里开始书写…'),
       EditorView.contentAttributes.of({'aria-label':'笔记正文', spellcheck:'false'}),
       Prec.highest(EditorView.domEventHandlers({
@@ -203,6 +205,13 @@ export function createEditor(parent: HTMLElement, s: EditorDocument,
   }
   return {
     view, insertImage,
+    measure(gap:number) {
+      if (gap!==paragraphGap) {
+        paragraphGap=gap
+        view.dispatch({effects:spacing.reconfigure(paragraphSpacing.of(gap))})
+      }
+      view.requestMeasure()
+    },
     insertLink(markdown:string, embed=false, trigger=false) {
       const { head } = view.state.selection.main
       // A preceding "!" or backslash could turn the link into an image or literal text.

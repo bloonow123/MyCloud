@@ -1,6 +1,5 @@
 .cm-live {
   color: var(--ink);
-  --mc-mono: ui-monospace, 'Cascadia Code', Consolas, monospace;
 }
 
 .cm-live .cm-line.mc-heading {
@@ -38,12 +37,11 @@
 .cm-live .cm-line.mc-rule { background: linear-gradient(var(--line), var(--line)) left center / 100% 1px no-repeat; }
 
 .cm-live .cm-line.mc-code, .cm-live .mc-inline-code {
-  font-family: var(--mc-mono);
-  font-size: 0.89em;
+  font-family: var(--code-font);
   background: #f4f6f9;
 }
-.cm-live .mc-inline-code { padding: 0.12em 0.35em; border-radius: 4px; color: #325988; }
-.cm-live .cm-line.mc-code { padding-inline: 18px; line-height: 1.65; }
+.cm-live .mc-inline-code { font-size: 0.89em; padding: 0.12em 0.35em; border-radius: 4px; color: #325988; }
+.cm-live .cm-line.mc-code { padding-inline: 18px; font-size: var(--code-size); line-height: var(--block-height); }
 .cm-live .cm-line.mc-top { padding-top: 6px; border-radius: 8px 8px 0 0; color: var(--muted); }
 .cm-live .cm-line.mc-bottom { padding-bottom: 2px; border-radius: 0 0 8px 8px; }
 
@@ -54,7 +52,7 @@
 }
 .cm-live .mc-preview.mc-invalid {
   color: #a34a33;
-  font: 0.95em var(--mc-mono);
+  font: 0.95em var(--code-font);
   white-space: pre-wrap;
 }
 .cm-live .mc-image img {
@@ -134,13 +132,13 @@
   font-size: 14px;
   font-weight: 550;
 }
-.mc-embed-body { padding: 11px 16px; font-size: 16px; line-height: 1.8; color: var(--ink) }
+.mc-embed-body { padding: 11px 16px; font-size: calc(var(--text-size) - 1px); line-height: var(--text-height); color: var(--ink) }
 .mc-embed-body .mc-embed-node { margin-block: 5px }
 .mc-embed-body .mc-link { display: inline; height: auto; padding: 0; white-space: normal }
 .mc-embed-text { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
 .mc-embed-text img { display: block; max-width: 100%; height: auto; margin: auto }
 .mc-embed-heading { font-size: 1.15em; font-weight: 650 }
-.mc-embed-code { display: block; padding: 10px 16px; font: 14px/1.65 var(--mono); background: #f6f8fc }
+.mc-embed-code { display: block; padding: 10px 16px; font: var(--code-size)/var(--block-height) var(--code-font); background: #f6f8fc }
 .mc-embed-issue { color: #8c5010; font-size: 13px }
 @media(max-width:680px) {
   .mc-embed-body { padding: 7px }

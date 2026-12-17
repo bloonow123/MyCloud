@@ -3,6 +3,8 @@
 mod archive;
 mod discovery;
 mod files;
+#[cfg(windows)]
+mod fonts;
 mod organize;
 mod points;
 mod references;
@@ -83,6 +85,16 @@ impl Desktop {
         *active = Some(candidate);
         Ok(info)
     }
+}
+
+#[tauri::command(async)]
+fn list_fonts() -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    {
+        fonts::families()
+    }
+    #[cfg(not(windows))]
+    Err("当前系统不支持读取字体列表".into())
 }
 
 #[tauri::command(async)]
@@ -237,6 +249,7 @@ fn main() {
         .manage(Desktop::default())
         .manage(vault::Service::default())
         .invoke_handler(tauri::generate_handler![
+            list_fonts,
             current_library,
             vault::vault,
             knowledge,

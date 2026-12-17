@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
   ArrowLeft, ArrowUpRight, BookOpen, Cloud, Trash2, Check, ChevronDown, ChevronRight, CodeXml, FileText,
-  HardDrive, PanelLeft, PanelLeftClose, Plus, Save, Search, X,
+  HardDrive, PanelLeft, PanelLeftClose, Plus, Save, Search, Settings, X,
 } from '@lucide/vue'
 import { createEditor, outline, pageLink, type Heading } from '../editor'
 import EditorTools from './EditorTools.vue'
@@ -25,6 +25,8 @@ import { firstDraft, openDocument, type DocumentState, type PageId } from './doc
 import LibraryPicker from './LibraryPicker.vue'
 import { sameRevision, useVault, type Library } from './vault'
 import VaultDialog from './VaultDialog.vue'
+import TypographyDialog from './TypographyDialog.vue'
+import { loadTypography, typographyStyle } from './typography'
 
 const Knowledge=defineAsyncComponent(()=>import('../Knowledge.vue'))
 const knowledgeView=ref<InstanceType<typeof Knowledge>>()
@@ -60,6 +62,9 @@ const editors=new Map<PageId,ReturnType<typeof createEditor>>()
 const active=shallowRef<DocumentState>()
 const editor=computed(()=>active.value && editors.get(active.value.id))
 const sidebar=ref(true)
+const settingsOpen=ref(false)
+const typography=shallowRef(loadTypography())
+const editorStyle=computed(()=>typographyStyle(typography.value))
 const source=ref(false)
 const replacing=ref(false)
 const host=ref<HTMLElement>()
@@ -130,7 +135,7 @@ async function openNote(id:PageId,explicit=true) {
     let page=pages.get(id)
     if (!page) {
       page=await openDocument(library.value.id,id)
-      const entry=createEditor(host.value!,page,(view,changed)=>{
+      const entry=createEditor(host.value!,page,typography.value.paragraphGap,(view,changed)=>{
         if (view!==editor.value?.view) return
         line.value=view.state.doc.lineAt(view.state.selection.main.head).number
         lines.value=view.state.doc.lines
@@ -151,7 +156,7 @@ async function openNote(id:PageId,explicit=true) {
     await nextTick()
     const entry=editors.get(id)!
     source.value=entry.view.dom.classList.contains('raw')
-    entry.view.requestMeasure()
+    entry.measure(typography.value.paragraphGap)
     refreshVisible()
     const state=entry.view.state
     line.value=state.doc.lineAt(state.selection.main.head).number
@@ -163,6 +168,17 @@ async function openNote(id:PageId,explicit=true) {
   } finally {
     opening.value=false
   }
+}
+
+// Hidden tabs remeasure on activation, without rebuilding their edit sessions.
+watch([typography,settingsOpen],()=>{
+  editor.value?.measure(typography.value.paragraphGap)
+}, {flush:'post'})
+
+async function closeSettings() {
+  settingsOpen.value=false
+  await nextTick()
+  if (!inAtlas.value && !active.value?.recovery) editor.value?.view.focus()
 }
 
 function toggleSource() {
@@ -410,6 +426,11 @@ function keydown(event:KeyboardEvent) {
   if (locked.value || picking.value || leaving.value || event.isComposing || document.querySelector('dialog[open]')) return
   const key=event.key.toLowerCase()
   const modifier=event.ctrlKey || event.metaKey
+  if (modifier && key===',' && !knowledge.value && !opening.value) {
+    event.preventDefault()
+    settingsOpen.value=true
+    return
+  }
   if (knowledge.value) {
     if (modifier && (key==='p' || key==='k')) {
       event.preventDefault()
@@ -451,7 +472,7 @@ const leaving=ref(false)
 const unresolved=computed(()=>dirty.value.some(page=>page.pending))
 
 const unsafe=computed(()=>new Set([...pages.values()].filter(p=>p.dirty || p.pending || p.recovery || p.writing).map(p=>p.id)))
-useVisits(()=>reading.value && !picking.value && !switching.value && !managing.value && !knowledge.value && !inAtlas.value &&
+useVisits(()=>reading.value && !picking.value && !switching.value && !managing.value && !settingsOpen.value && !knowledge.value && !inAtlas.value &&
   !closingPage.value && !active.value?.recovery ? active.value?.id : undefined)
 const vault=useVault({
   current:()=>library.value?.id ?? null,
@@ -658,7 +679,7 @@ onUnmounted(vault.stop)
 </script>
 
 <template>
-  <div class="workspace desktop">
+  <div class="workspace desktop" :class="{configuring:settingsOpen}">
     <LibraryPicker v-if="picking" :current="library?.name" :busy="switching || !!running || locked" :error="selectionError"
       @recover="vaultDialog?.open($event)"
       @choose="choose" @back="picking=false; selectionError=''; editor?.view.focus()"/>
@@ -667,7 +688,7 @@ onUnmounted(vault.stop)
       :inert="locked || leaving" @select="selectedPoint=$event" @active="managing=$event" @repaired="repaired"
       @read="item=>navigate({id:item.note,revision:item.revision},item.start)" @document="navigate"
       @back="knowledge=false; active && openNote(active.id)"/>
-    <aside v-if="library" v-show="sidebar && !picking && !knowledge" :key="library.id" :inert="locked || leaving">
+    <aside v-if="library" v-show="sidebar && !picking && !knowledge && !settingsOpen" :key="library.id" :inert="locked || leaving">
       <div class="brand">
         <img src="./cloud.svg" alt="">MyCloud
         <button class="icon" title="收起侧栏" aria-label="收起侧栏" @click="sidebar=false"><PanelLeftClose/></button>
@@ -697,6 +718,8 @@ onUnmounted(vault.stop)
         <button class="entry" :disabled="treeBlocked" @click="organize?.open({mode:'trash'})"><Trash2/>回收站</button>
         <button v-if="byId.has('welcome')" class="entry" :aria-pressed="inAtlas" :disabled="opening"
           @click="flushActiveDraft(); mountedAtlas=true; inAtlas=true"><BookOpen/>示例云图</button>
+        <button class="entry settings" title="排版设置 (Ctrl+,)" aria-label="排版设置" :disabled="opening"
+          @click="settingsOpen=true"><Settings/><span v-if="!byId.has('welcome')">排版设置</span></button>
       </div>
       <button class="device backup" aria-label="备份与同步" :title="vault.remoteIssue.value || vault.error.value || '备份与同步'"
         @click="vaultDialog?.open()">
@@ -753,7 +776,7 @@ onUnmounted(vault.stop)
         <input ref="imageInput" type="file" hidden accept="image/png,image/jpeg,image/gif,image/webp" @change="insertImage">
         <div v-if="failure || active?.error" role="alert" class="notice">{{ failure || active?.error }}</div>
         <div class="paper">
-          <div ref="host" class="editors" :class="{replacing}" :inert="!!active?.recovery"></div>
+          <div ref="host" class="editors" :style="editorStyle" :class="{replacing}" :inert="!!active?.recovery"></div>
           <button class="replace-toggle" :aria-expanded="replacing" :disabled="!!active?.recovery"
             :aria-label="replacing?'收起替换':'展开替换'" :title="replacing?'收起替换':'展开替换'" @click="toggleReplace">
             <ChevronDown v-if="replacing"/><ChevronRight v-else/>
@@ -806,6 +829,8 @@ onUnmounted(vault.stop)
     <ReferenceDialog ref="reference" :tree="tree" @active="managing=$event"
       @registered="vault.committed()" @repaired="repaired" @copied="warn('已复制引用')"/>
     <VaultDialog ref="vaultDialog" :vault="vault" :name="library?.name"/>
+    <TypographyDialog v-if="settingsOpen" v-model="typography" :source="source"
+      :paper="!inAtlas && !active?.recovery ? editor?.view.contentDOM : undefined" @close="closeSettings"/>
     <div v-if="unverified" class="restore">
       <div class="card" role="alert">
         <h2>需要核实当前知识库</h2>
@@ -872,7 +897,8 @@ onUnmounted(vault.stop)
 </template>
 
 <style scoped>
-.desktop { background:var(--mc-paper); color:var(--ink) }
+.desktop { background:var(--mc-paper); color:var(--ink); --settings-width:clamp(300px,26vw,348px) }
+.desktop.configuring { padding-left:var(--settings-width) }
 .desktop aside {
   position:static; width:clamp(220px,19.2vw,264px);
   padding-bottom:7px; font-size:13px;
@@ -914,6 +940,7 @@ button.islands:not(:disabled):hover { background-color:#cbe7dc; color:#0d584f; b
 }
 .shelf { display:flex; flex:none }
 .shelf button { padding:0 8px; gap:5px; font-size:13px }
+.shelf .settings { margin-left:auto }
 .device { justify-content:flex-start; gap:8px; color:var(--muted); flex:none; padding-inline:8px; height:32px }
 .device span { text-align:left; overflow:hidden; text-overflow:ellipsis; flex:1 }
 .device small { color:var(--accent); font-size:12px }

@@ -113,12 +113,12 @@ header>.icon { flex:none }
 .editors .cm-editor[hidden] { display:none !important }
 .editors .cm-editor.cm-focused { outline:0 }
 .editors .cm-scroller {
-  font-family:"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
-  font-size:17px; line-height:1.9; color:#2e384b; overflow:auto;
+  font-family:var(--text-font);
+  font-size:var(--text-size); line-height:var(--text-height); color:#2e384b; overflow:auto;
   scroll-padding-block:28px; scrollbar-gutter:stable;
 }
 .editors .cm-content {
-  padding:clamp(28px,4.5vh,60px) 0 34vh; width:min(790px,calc(100% - 76px)); max-width:790px;
+  padding:clamp(28px,4.5vh,60px) 0 34vh; width:calc(100% - 76px); max-width:var(--page-width);
   margin-inline:auto; flex:0 0 auto; caret-color:var(--accent);
 }
 .editors .cm-activeLine { background:none }
@@ -126,7 +126,7 @@ header>.icon { flex:none }
 .editors .cm-placeholder { color:#949fb1 }
 .editors .cm-cursor { border-left:2px solid var(--accent) }
 .editors .raw .cm-content { padding-top:26px; max-width:none; margin:0; padding-inline:20px; flex:1; min-width:0 }
-.editors .raw .cm-scroller { font:15px/1.8 var(--mono); scrollbar-gutter:auto }
+.editors .raw .cm-scroller { font:var(--code-size)/var(--source-height) var(--code-font); scrollbar-gutter:auto }
 .editors .raw .cm-gutters { color:#8793a6; background:var(--sidebar); border:0; min-width:48px }
 .editors .cm-lineNumbers .cm-gutterElement { padding:0 12px }
 .editors .cm-panels { background:#f8faff; border-bottom:1px solid var(--line); color:#46516b }
@@ -198,7 +198,6 @@ dialog.compare { width:min(1030px,93vw) }
   .tools { justify-content:flex-start }
   .modes button { padding:0 7px }
   .editors .cm-content { width:calc(100% - 32px) }
-  .editors .cm-scroller { font-size:16px }
   .actions {gap:4px}
   .notice {padding:6px}
   footer { gap:10px; padding:0 8px }

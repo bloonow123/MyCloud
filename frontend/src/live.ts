@@ -1,4 +1,4 @@
-import { EditorState, StateEffect, StateField, type Extension, type Range } from '@codemirror/state'
+import { EditorState, Facet, StateEffect, StateField, type Extension, type Range } from '@codemirror/state'
 import { Decoration, EditorView, keymap, ViewPlugin, WidgetType, type ViewUpdate } from '@codemirror/view'
 import { isolateHistory } from '@codemirror/commands'
 import { syntaxTree } from '@codemirror/language'
@@ -350,6 +350,7 @@ function decorate(state: EditorState, span: Span, imageData: LookupImage, action
   // from the editable DOM after multiline input. The next line, even if
   // empty, must remain outside the widget. Delete both LFs as a unit.
   const boundaries: Range<Decoration>[] = []
+  const spacing = state.facet(paragraphSpacing)
   for (const gap of paragraphGaps(state, doc.lineAt(span.from).number, doc.lineAt(span.to).number)) {
     ranges.push(spacing.range(gap.from, gap.to+1))
     boundaries.push(boundary.range(gap.from - 1, gap.to + 1))
@@ -358,9 +359,12 @@ function decorate(state: EditorState, span: Span, imageData: LookupImage, action
 }
 
 class ParagraphSpace extends WidgetType {
-  get estimatedHeight() { return 12 }
+  constructor(readonly height:number) { super() }
+  eq(other:ParagraphSpace) { return this.height===other.height }
+  get estimatedHeight() { return this.height }
   toDOM() {
     const space = document.createElement('div')
+    space.className = 'mc-paragraph-gap'
     space.style.height = this.estimatedHeight + 'px'
     space.setAttribute('aria-hidden','true')
     return space
@@ -368,7 +372,10 @@ class ParagraphSpace extends WidgetType {
   ignoreEvent() { return false }
 }
 
-const spacing = Decoration.replace({block:true, inclusiveEnd:false, widget:new ParagraphSpace()})
+// The height estimate for off-screen paragraphs must match the visible widget.
+export const paragraphSpacing = Facet.define<number,Decoration>({
+  combine: ([height])=>Decoration.replace({block:true, inclusiveEnd:false, widget:new ParagraphSpace(height)}),
+})
 const boundary = Decoration.mark({})
 
 // "A\n\n\nB" may mean either "A↵|¶B" or "A¶|↵B". Remember the empty
@@ -481,7 +488,8 @@ export function liveMarkdown(imageData: LookupImage, openPage:OpenPage, repair:E
     update(value, tr) {
       const newWindow = tr.effects.find(e => e.is(windowChange))
       if (newWindow) return build(tr.state, buffered(tr.state, newWindow.value))
-      if (!tr.docChanged && !tr.selection && syntaxTree(tr.state) === syntaxTree(tr.startState)) return value
+      if (!tr.docChanged && !tr.selection && syntaxTree(tr.state) === syntaxTree(tr.startState) &&
+          tr.state.facet(paragraphSpacing)===tr.startState.facet(paragraphSpacing)) return value
       const from = tr.changes.mapPos(value.span.from), to = tr.changes.mapPos(value.span.to, 1)
       // A full-document paste must not expand the cached window to the entire note.
       if (tr.docChanged && tr.state.doc.lineAt(to).number - tr.state.doc.lineAt(from).number > 300) {
