@@ -3,7 +3,7 @@ import vue from '@vitejs/plugin-vue'
 
 export default defineConfig({
   root: 'desktop',
-  publicDir: '../public',
+  publicDir: false,
   plugins: [vue()],
   build: {
     outDir: '../dist-desktop',

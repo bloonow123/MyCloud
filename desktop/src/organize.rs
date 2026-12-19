@@ -1,12 +1,15 @@
 //! Trash is metadata only. Extraction is the only tree operation that updates
 //! two documents; both files are checked before publishing either one.
-use crate::files::{Checked, TEXT_LIMIT, checked, create, digest, images, read_file, sync_dir};
+use crate::files::{
+    Checked, TEXT_LIMIT, checked, create, digest, images, read_file, sync_dir, valid_image_name,
+};
 use crate::workspace::Workspace;
-use crate::{references, store};
+use crate::{points, references, store};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -18,6 +21,22 @@ pub(crate) const SCHEMA: &str = "
         action TEXT NOT NULL CHECK(action IN ('create','rename','move','delete','restore','extract')),
         note TEXT NOT NULL, tree_version INTEGER NOT NULL UNIQUE, pending TEXT
         CHECK(pending IS NULL OR action IN ('create','extract'))
+    );
+    INSERT INTO tree_operations SELECT * FROM old_tree_operations;
+    DROP TABLE old_tree_operations;
+    CREATE UNIQUE INDEX one_tree_pending ON tree_operations((1)) WHERE pending IS NOT NULL;";
+
+pub(crate) const SCHEMA_V6: &str = "
+    CREATE TABLE purged_notes(
+        id TEXT PRIMARY KEY NOT NULL,
+        purged_at TEXT NOT NULL
+    );
+    ALTER TABLE tree_operations RENAME TO old_tree_operations;
+    CREATE TABLE tree_operations(
+        request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
+        action TEXT NOT NULL CHECK(action IN ('create','rename','move','delete','restore','extract','purge')),
+        note TEXT NOT NULL, tree_version INTEGER NOT NULL UNIQUE, pending TEXT
+        CHECK(pending IS NULL OR action IN ('create','extract','purge'))
     );
     INSERT INTO tree_operations SELECT * FROM old_tree_operations;
     DROP TABLE old_tree_operations;
@@ -43,6 +62,7 @@ pub fn query(ws: &mut Workspace, op: &str, args: &Value) -> Checked<Value> {
     let id = args["id"].as_str().ok_or("请选择原页面")?;
     match op {
         "organize.deletion" => deletion(ws, id),
+        "organize.purge" => Ok(purge_info(ws, id)?.0),
         "organize.targets" => references::query(ws, "targets", args),
         "organize.extraction" => {
             let start = serde_json::from_value(args["start"].clone())?;
@@ -184,6 +204,240 @@ pub(crate) fn restore(
         |r| r.get(0),
     )?;
     references::restore(db, id, revision)
+}
+
+const PURGE_BLOCKED: &str = "仍有知识点依赖此页，请先在知识云图中调整其依据或归属后再彻底删除";
+
+fn other_note_images(ws: &Workspace, exclude: &str) -> Checked<BTreeSet<String>> {
+    let mut used = BTreeSet::new();
+    let mut stmt = ws
+        .db
+        .prepare("SELECT id FROM notes WHERE id<>? ORDER BY id")?;
+    for row in stmt.query_map([exclude], |r| r.get::<_, String>(0))? {
+        let other = row?;
+        let (_, text) = store::document(ws, &other)?;
+        used.extend(images(&text)?);
+    }
+    Ok(used)
+}
+
+fn purge_info(ws: &Workspace, id: &str) -> Checked<(Value, String, Vec<String>)> {
+    let (title, revision, file_digest, deleted_at): (String, i64, String, String) = ws
+        .db
+        .query_row(
+            "SELECT title,revision,digest,deleted_at FROM notes WHERE id=? AND deleted_at IS NOT NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or("该页面不在回收站中")?;
+    let (doc_rev, text) = store::document(ws, id)?;
+    if doc_rev != revision {
+        return Err("页面修订不一致，请刷新后核对".into());
+    }
+    let blocking_points = points::backlinks(&ws.db, id)?;
+    let backlinks = references::incoming_any(&ws.db, id)?;
+    let mut candidates = BTreeSet::new();
+    for name in images(&text)? {
+        if store::registered(ws, &name)? {
+            candidates.insert(name);
+        }
+    }
+    let mut orphan_assets = Vec::new();
+    if !candidates.is_empty() {
+        let used_elsewhere = other_note_images(ws, id)?;
+        let assets_dir = ws.root.join("notes/assets");
+        for name in candidates {
+            if !used_elsewhere.contains(&name) {
+                store::read_image(&assets_dir.join(&name), &name)?;
+                orphan_assets.push(name);
+            }
+        }
+    }
+    let blocked = if blocking_points.is_empty() {
+        Value::Null
+    } else {
+        json!(PURGE_BLOCKED)
+    };
+    let mut info = json!({
+        "id": id,
+        "title": title,
+        "revision": revision,
+        "deletedAt": deleted_at,
+        "treeVersion": ws.tree_version()?,
+        "blocked": blocked,
+        "blockingPoints": blocking_points,
+        "backlinks": backlinks,
+        "orphanAssets": orphan_assets.len(),
+    });
+    info["token"] = Value::String(checksum((
+        &info,
+        &file_digest,
+        &orphan_assets,
+        anchors(&ws.db, id)?,
+    ))?);
+    Ok((info, file_digest, orphan_assets))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PurgePlan {
+    digest: String,
+    assets: Vec<String>,
+    seal: String,
+}
+
+impl PurgePlan {
+    fn seal(&self, hash: &str, id: &str, revision: i64) -> Checked<String> {
+        checksum((hash, id, revision, &self.digest, &self.assets))
+    }
+}
+
+pub(crate) fn purge_prepare(
+    ws: &Workspace,
+    id: &str,
+    revision: i64,
+    token: &str,
+    hash: &str,
+) -> Checked<PurgePlan> {
+    let (info, file_digest, assets) = purge_info(ws, id)?;
+    if info["revision"] != revision || info["token"] != token {
+        return Err("页面或关联状态已变化，请重新核对后再彻底删除".into());
+    }
+    if let Some(reason) = info["blocked"].as_str() {
+        return Err(reason.into());
+    }
+    if ws
+        .db
+        .prepare("SELECT 1 FROM operations WHERE pending IS NOT NULL")?
+        .exists([])?
+    {
+        return Err("请先完成未决正文保存再彻底删除".into());
+    }
+    let mut plan = PurgePlan {
+        digest: file_digest,
+        assets,
+        seal: String::new(),
+    };
+    plan.seal = plan.seal(hash, id, revision)?;
+    Ok(plan)
+}
+
+pub(crate) fn purge_execute(
+    ws: &mut Workspace,
+    id: &str,
+    revision: i64,
+    hash: &str,
+    plan: PurgePlan,
+    request_id: &str,
+    base: i64,
+) -> Checked<()> {
+    if plan.seal != plan.seal(hash, id, revision)? {
+        return Err("未完成的彻底删除记录校验失败，已保留现场".into());
+    }
+    let matches_row = ws
+        .db
+        .prepare(
+            "SELECT 1 FROM notes WHERE id=? AND revision=? AND digest=? AND deleted_at IS NOT NULL",
+        )?
+        .exists(params![id, revision, plan.digest])?;
+    if !matches_row {
+        return Err("未完成的彻底删除与页面不符，已保留现场".into());
+    }
+    let still_referenced = ws
+        .db
+        .prepare(
+            "SELECT 1 FROM points WHERE home=?1 AND merged_into IS NULL
+             UNION ALL SELECT 1 FROM point_bindings b JOIN points p ON p.id=b.point
+               WHERE b.note=?1 AND p.merged_into IS NULL
+             UNION ALL SELECT 1 FROM point_references r JOIN points p ON p.id=r.source
+               WHERE r.note=?1 AND p.merged_into IS NULL",
+        )?
+        .exists([id])?;
+    if still_referenced {
+        return Err("仍有知识点依赖此页，已停止彻底删除并保留现场".into());
+    }
+    let notes_dir = ws.root.join("notes");
+    let md_path = notes_dir.join(format!("{id}.md"));
+    if checked(&md_path, false)? {
+        let bytes = read_file(&md_path, TEXT_LIMIT)?;
+        if digest(&bytes) != plan.digest {
+            return Err("页面原文出现外部改动，已停止彻底删除并保留现场".into());
+        }
+        fs::remove_file(&md_path)?;
+        sync_dir(&notes_dir)?;
+    }
+    if !plan.assets.is_empty() {
+        let used_elsewhere = other_note_images(ws, id)?;
+        let assets_dir = ws.root.join("notes/assets");
+        for name in &plan.assets {
+            if !valid_image_name(name)
+                || !store::registered(ws, name)?
+                || used_elsewhere.contains(name)
+            {
+                return Err("待清理附件状态不符，已停止彻底删除并保留现场".into());
+            }
+            let img_path = assets_dir.join(name);
+            if checked(&img_path, false)? {
+                store::read_image(&img_path, name)?;
+                fs::remove_file(&img_path)?;
+            }
+        }
+        sync_dir(&assets_dir)?;
+    }
+    let tx = ws.db.transaction()?;
+    if tx
+        .prepare("SELECT 1 FROM notes WHERE parent=? AND deleted_at IS NULL")?
+        .exists([id])?
+    {
+        return Err("页面仍存在活动子页，已停止彻底删除".into());
+    }
+    tx.execute(
+        "UPDATE notes SET parent=NULL WHERE parent=? AND deleted_at IS NOT NULL",
+        [id],
+    )?;
+    tx.execute(
+        "UPDATE points SET home=NULL WHERE home=? AND merged_into IS NOT NULL",
+        [id],
+    )?;
+    tx.execute("DELETE FROM note_links WHERE source=?", [id])?;
+    tx.execute("DELETE FROM link_index WHERE source=?", [id])?;
+    tx.execute("DELETE FROM anchors WHERE note=?", [id])?;
+    tx.execute(
+        "DELETE FROM operations WHERE note=? AND pending IS NULL",
+        [id],
+    )?;
+    tx.execute("DELETE FROM visits WHERE kind='page' AND subject=?", [id])?;
+    for name in &plan.assets {
+        tx.execute("DELETE FROM assets WHERE name=?", [name])?;
+    }
+    if tx.execute(
+        "DELETE FROM notes WHERE id=? AND deleted_at IS NOT NULL AND revision=? AND digest=?",
+        params![id, revision, plan.digest],
+    )? != 1
+    {
+        return Err("未能核对彻底删除的页面".into());
+    }
+    tx.execute(
+        "INSERT INTO purged_notes(id,purged_at) VALUES(?,strftime('%Y-%m-%d %H:%M:%f','now','+8 hours'))",
+        [id],
+    )?;
+    if tx.execute(
+        "UPDATE library SET tree_version=tree_version+1 WHERE singleton=1 AND tree_version=?",
+        [base],
+    )? != 1
+    {
+        return Err("页面树已更新，无法提交本次变更".into());
+    }
+    if tx.execute(
+        "UPDATE tree_operations SET pending=NULL WHERE request=? AND pending IS NOT NULL",
+        [request_id],
+    )? != 1
+    {
+        return Err("未能确认彻底删除凭据".into());
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]

@@ -1,7 +1,7 @@
 //! Tree commands share one version and receipt stream. Only section extraction
 //! publishes a new version of an existing Markdown file.
 use crate::files::{Checked, checked, create, digest, read_file, sync_dir, valid_id};
-use crate::organize::{self, Extraction, Plan};
+use crate::organize::{self, Extraction, Plan, PurgePlan};
 use crate::store::{Failure, request_valid};
 use crate::workspace::Workspace;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -59,6 +59,11 @@ enum Action {
         parent: Option<String>,
     },
     Extract(Extraction),
+    Purge {
+        id: String,
+        revision: i64,
+        token: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -115,6 +120,7 @@ impl Change {
             Action::Delete { id, .. } => ("delete", id.clone()),
             Action::Restore { id, .. } => ("restore", id.clone()),
             Action::Extract(_) => ("extract", format!("n{}", &hash[..32])),
+            Action::Purge { id, .. } => ("purge", id.clone()),
         };
         if !valid_id(&id) {
             return Err("页面标识无效".into());
@@ -168,9 +174,18 @@ impl Change {
                 (parent.as_deref(), Some(name.as_str()))
             }
             (Action::Delete { parent, .. }, Some((_, _, false))) => (parent.as_deref(), None),
+            (Action::Purge { .. }, Some((_, _, true))) => (None, None),
             (_, None) => return Err("原页面不存在".into()),
             _ => return Err("页面回收状态已变化".into()),
         };
+        if matches!(self.action, Action::Create { .. } | Action::Extract(_))
+            && ws.version >= 6
+            && db
+                .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
+                .exists([id])?
+        {
+            return Err("新页面标识已被占用".into());
+        }
         if let Some(p) = parent
             && (!valid_id(p)
                 || !db
@@ -233,6 +248,9 @@ impl Change {
             Action::Create { .. } | Action::Extract(_) => {
                 return Err("建页必须先登记并发布原文".into());
             }
+            Action::Purge { .. } => {
+                return Err("彻底删除必须先登记并清理文件".into());
+            }
             Action::Delete { parent, .. } => {
                 close_gap(tx, id)?;
                 let pos = append_position(tx, parent.as_deref(), id)?;
@@ -292,6 +310,15 @@ impl Change {
         receipt: &TreeReceipt,
         hash: &str,
     ) -> Checked<Option<String>> {
+        if let Action::Purge {
+            id,
+            revision,
+            token,
+        } = &self.action
+        {
+            let plan = organize::purge_prepare(ws, id, *revision, token, hash)?;
+            return Ok(Some(serde_json::to_string(&(self, plan))?));
+        }
         if !matches!(self.action, Action::Create { .. } | Action::Extract(_)) {
             return Ok(None);
         }
@@ -389,6 +416,26 @@ pub(crate) fn recover(ws: &mut Workspace) -> Checked<()> {
     let Some((action, json)) = row else {
         return Ok(());
     };
+    if ws.version >= 6 && action == "purge" {
+        let (request, plan): (Change, PurgePlan) = serde_json::from_str(&json)?;
+        let (receipt, hash) = request.identify(ws)?;
+        if !receipt.recorded(ws, &hash, true)? {
+            return Err("待彻底删除页面的记录无效，已保留现场".into());
+        }
+        request.check_target(ws, &receipt.id)?;
+        let Action::Purge { id, revision, .. } = &request.action else {
+            return Err("彻底删除待办类型不匹配".into());
+        };
+        return organize::purge_execute(
+            ws,
+            id,
+            *revision,
+            &hash,
+            plan,
+            &request.request_id,
+            request.base,
+        );
+    }
     let (request, plan): (Change, Option<Plan>) = if ws.version >= 4 && action == "extract" {
         let (request, plan) = serde_json::from_str(&json)?;
         (request, Some(plan))

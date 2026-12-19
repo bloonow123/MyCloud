@@ -395,7 +395,7 @@ async function organized(change:Change,id:string) {
       if (change.action==='extract') await openNote(old.id)
     }
   }
-  if (change.action!=='delete' && byId.value.has(id)) await openNote(id)
+  if (change.action!=='delete' && change.action!=='purge' && byId.value.has(id)) await openNote(id)
   refreshVisible()
 }
 
@@ -500,7 +500,9 @@ const vault=useVault({
     if (page) return '「'+page.title+'」有本机草稿，请先打开该页，保存或丢弃草稿后再接收。'
     const trash=await desktopCall<{notes:{id:string;title:string}[]}>(id,'organize.trash')
     const title=trash.notes.find(item=>item.id===key)?.title
-    return (title?'「'+title+'」':'已移除的页面')+'有本机草稿，请先到回收站恢复原页并处理草稿。'
+    return title
+      ? '「'+title+'」有本机草稿，请先到回收站恢复原页并处理草稿。'
+      : '已移除的页面仍有本机草稿，请先核对回收站或清理遗留草稿。'
   },
 })
 const {locked,running,badge,unverified}=vault
@@ -699,7 +701,7 @@ onUnmounted(vault.stop)
       <button class="entry islands" :disabled="opening" @click="showKnowledge()">知识云图<ArrowUpRight/></button>
       <PageTree :notes="notes" :active="active?.id" :dirty="dirtyIds" :busy="treeBlocked"
         @organize="openOrganizer"
-        @select="openNote" @refresh="tree.refresh" @reorder="tree.reorder"
+        @select="openNote" @refresh="tree.refresh" @reorder="tree.reorder" @move-to="tree.move"
         @create="parent=>pageDialog?.open({kind:'create',parent})"
         @rename="id=>pageDialog?.open({kind:'rename',id})"
         @move="id=>pageDialog?.open({kind:'move',id})"/>

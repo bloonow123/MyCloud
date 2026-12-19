@@ -12,5 +12,6 @@ export type Change =
   | { action: 'delete'; id: string; revision: number; token: string; parent: string | null }
   | { action: 'restore'; id: string; title: string; parent: string | null }
   | { action: 'extract'; id: string; revision: number; start: number; title: string; token: string }
+  | { action: 'purge'; id: string; revision: number; token: string }
 
 export type PageTreeState = ReturnType<typeof import('./desktop/tree').useDesktopTree>

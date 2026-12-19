@@ -10,7 +10,7 @@ use std::{
 const DB: &str = "mycloud.sqlite3";
 const LOCK: &str = ".writer";
 const APPLICATION: i64 = 0x4d434c44; // MCLD, distinct from the Web and D1 libraries.
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 const V1: &str = "
     CREATE TABLE library(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL
@@ -67,6 +67,12 @@ fn upgrade_v5(tx: &rusqlite::Transaction<'_>) -> Checked<()> {
     tx.execute_batch("ALTER TABLE library ADD COLUMN tree_floor INTEGER NOT NULL DEFAULT 1 CHECK(tree_floor>0 AND tree_floor<=tree_version);
          ALTER TABLE library ADD COLUMN point_floor INTEGER NOT NULL DEFAULT 1 CHECK(point_floor>0 AND point_floor<=point_version);")?;
     tx.execute_batch(crate::vault::SCHEMA)?;
+    tx.pragma_update(None, "user_version", 5)?;
+    Ok(())
+}
+
+fn upgrade_v6(tx: &rusqlite::Transaction<'_>) -> Checked<()> {
+    tx.execute_batch(crate::organize::SCHEMA_V6)?;
     tx.pragma_update(None, "user_version", VERSION)?;
     Ok(())
 }
@@ -78,6 +84,7 @@ pub(crate) fn empty_schema(tx: &rusqlite::Transaction<'_>, root: &Path) -> Check
     tx.execute_batch(V3)?;
     upgrade_v4(tx, root)?;
     upgrade_v5(tx)?;
+    upgrade_v6(tx)?;
     Ok(())
 }
 
@@ -189,13 +196,21 @@ pub(crate) fn inspect(db: &Connection) -> Checked<(i64, String)> {
     let result = identity(db)?;
     if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
         || db.prepare("PRAGMA foreign_key_check")?.exists([])?
-        || !db
-            .prepare("SELECT id,title,revision,digest FROM notes LIMIT 1")?
-            .exists([])?
         || db
             .prepare("SELECT 1 FROM sqlite_schema WHERE type IN ('trigger','view')")?
             .exists([])?
     {
+        return Err("工作区完整性检查未通过".into());
+    }
+    db.prepare("SELECT id,title,revision,digest FROM notes LIMIT 0")?;
+    let populated = if result.0 >= 6 {
+        db.prepare("SELECT id,purged_at FROM purged_notes LIMIT 0")?;
+        db.prepare("SELECT 1 FROM notes UNION ALL SELECT 1 FROM purged_notes LIMIT 1")?
+            .exists([])?
+    } else {
+        db.prepare("SELECT 1 FROM notes LIMIT 1")?.exists([])?
+    };
+    if !populated {
         return Err("工作区完整性检查未通过".into());
     }
     db.prepare("SELECT name FROM assets LIMIT 0")?;
@@ -265,6 +280,13 @@ pub(crate) fn inspect(db: &Connection) -> Checked<(i64, String)> {
     {
         return Err("本机接收记录不完整或与未决操作冲突".into());
     }
+    if result.0 >= 6
+        && db
+            .prepare("SELECT 1 FROM notes JOIN purged_notes USING(id) LIMIT 1")?
+            .exists([])?
+    {
+        return Err("已彻底删除记录与现存页面冲突".into());
+    }
     Ok(result)
 }
 
@@ -295,6 +317,7 @@ fn initialize(root: &Path, examples: bool) -> Checked<()> {
     tx.execute_batch(V3)?;
     upgrade_v4(&tx, root)?;
     upgrade_v5(&tx)?;
+    upgrade_v6(&tx)?;
     sync_dir(&notes)?;
     tx.commit()?;
     drop(db);
@@ -358,7 +381,10 @@ impl Workspace {
             if version < 4 {
                 upgrade_v4(&tx, root)?;
             }
-            upgrade_v5(&tx)?;
+            if version < 5 {
+                upgrade_v5(&tx)?;
+            }
+            upgrade_v6(&tx)?;
             if inspect(&tx)? != (VERSION, workspace.id.clone()) {
                 return Err("升级后的工作区校验失败".into());
             }
@@ -456,7 +482,7 @@ mod tests {
         drop(db);
         let ws = Workspace::open(&root, None)?;
         assert_eq!(ws.id, id);
-        assert_eq!(ws.version, 5);
+        assert_eq!(ws.version, VERSION);
         assert!(ws.db.prepare("SELECT 1 FROM vault WHERE enabled=0 AND automatic=0 AND base IS NULL AND lineage=?")?.exists([&id])?);
         assert!(
             ws.db
@@ -742,6 +768,51 @@ mod tests {
         assert_eq!(inspect(&old)?, (1, id));
         assert!(old.prepare("SELECT * FROM operations").is_err());
         assert_eq!(dir.path().join("library.backups").read_dir()?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn v5_is_upgraded_to_v6_with_backup_and_preserves_vault_config() -> Checked<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("migrate5");
+        let id = legacy(&root)?;
+        let mut db = connect(&root.join(DB))?;
+        let tx = db.transaction()?;
+        tx.execute_batch(V2)?;
+        tx.execute_batch(V3)?;
+        upgrade_v4(&tx, &root)?;
+        upgrade_v5(&tx)?;
+        tx.execute(
+            "UPDATE vault SET repo='owner/notes',branch='knowledge',automatic=1 WHERE singleton=1",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO operations VALUES('old','hash','scratch',7,NULL)",
+            [],
+        )?;
+        tx.commit()?;
+        drop(db);
+        let ws = Workspace::open(&root, None)?;
+        assert_eq!(ws.id, id);
+        assert_eq!(ws.version, VERSION);
+        assert!(
+            ws.db
+                .prepare("SELECT 1 FROM vault WHERE repo='owner/notes' AND branch='knowledge' AND automatic=1 AND lineage=?")?
+                .exists([&id])?
+        );
+        assert!(
+            ws.db
+                .prepare("SELECT 1 FROM operations WHERE request='old' AND revision=7")?
+                .exists([])?
+        );
+        let snapshot = dir
+            .path()
+            .join("migrate5.backups")
+            .read_dir()?
+            .next()
+            .unwrap()?
+            .path();
+        assert_eq!(inspect(&connect(&snapshot)?)?, (5, id));
         Ok(())
     }
 }

@@ -156,3 +156,33 @@ test('desktop tree: sibling order only uses children under the selected parent',
   assert.equal(writes.length,1)
   assert.deepEqual(writes[0],{action:'move',id:'a',parent:'root',before:'c',base:1,library:'a',requestId:writes[0].requestId})
 })
+
+test('desktop tree: move helper and purge receipt reconcile cleanly',async t=>{
+  const notes=[page('a'),page('b')]
+  let current={...snapshot,treeVersion:1,notes}
+  let dropFirstPurge=true
+  const {tree,writes,storage}=await setup(t,(cmd,request)=>{
+    if (cmd==='read_tree') return current
+    if (cmd==='change_tree' && request.action==='move') {
+      current={...snapshot,treeVersion:2,notes:[page('b'),page('a')]}
+      return receipt(request)
+    }
+    if (cmd==='change_tree' && request.action==='purge') {
+      current={...snapshot,treeVersion:3,notes:[page('b'),page('a')]}
+      if (dropFirstPurge) { dropFirstPurge=false; throw {kind:'unknown',message:'回执丢失'} }
+      return receipt(request)
+    }
+    if (cmd==='lookup_tree') return receipt(request)
+    return current
+  },current)
+  await tree.move('b',null,'a')
+  assert.equal(writes.length,1)
+  assert.deepEqual(writes[0],{action:'move',id:'b',parent:null,before:'a',base:1,library:'a',requestId:writes[0].requestId})
+  assert.deepEqual(tree.notes.value.map(n=>n.id),['b','a'])
+  assert.equal(await tree.submit({action:'purge',id:'trashed',revision:2,token:'tok'}),undefined)
+  assert.ok(tree.pending.value)
+  const reconciled=await tree.submit()
+  assert.equal(reconciled.id,'trashed')
+  assert.equal(tree.pending.value,undefined)
+  assert.equal(storage.size,0)
+})

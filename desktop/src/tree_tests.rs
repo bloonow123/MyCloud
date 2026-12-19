@@ -462,3 +462,302 @@ fn extraction_reuses_registered_images_but_not_out_of_section_definitions() -> C
     assert!(ws.read("scratch").is_ok());
     Ok(())
 }
+
+fn purge_command(ws: &mut Workspace, key: u128, id: &str) -> Checked<Change> {
+    let info = organize::query(ws, "organize.purge", &json!({"id":id}))?;
+    Ok(command(
+        ws,
+        key,
+        json!({"action":"purge","id":id,"revision":info["revision"],"token":info["token"]}),
+    ))
+}
+
+#[test]
+fn purge_removes_files_orphan_assets_and_blocks_point_dependencies() -> Checked<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), false)?;
+    let victim = add(&mut ws, 1, None, "待清页");
+    let child = add(&mut ws, 2, Some(&victim), "已删子页");
+    let keeper = add(&mut ws, 3, None, "保留页");
+
+    let only_bytes = b"GIF89a-only";
+    let only_img = format!("{}.gif", digest(only_bytes));
+    let shared_bytes = b"GIF89a-shared";
+    let shared_img = format!("{}.gif", digest(shared_bytes));
+
+    ws.save(serde_json::from_value(json!({
+        "library":ws.id,"id":victim,"base":1,"requestId":Uuid::from_u128(4).to_string(),
+        "text":format!("正文\n![独](assets/{only_img})\n![共](assets/{shared_img})"),
+        "assets":[
+            {"name":only_img,"data":STANDARD.encode(only_bytes)},
+            {"name":shared_img,"data":STANDARD.encode(shared_bytes)}
+        ]
+    }))?)
+    .unwrap();
+    ws.save(serde_json::from_value(json!({
+        "library":ws.id,"id":keeper,"base":1,"requestId":Uuid::from_u128(5).to_string(),
+        "text":format!("引用 [旧页]({victim}.md) 和 ![共](assets/{shared_img})"),
+        "assets":[]
+    }))?)
+    .unwrap();
+    crate::discovery::visit(
+        &mut ws,
+        "visit",
+        &json!({"kind":"page","id":victim,"source":Uuid::from_u128(6).to_string(),"sequence":1,"elapsedMs":1500}),
+    )?;
+
+    // Active point bound to victim, plus a merged point whose tombstone home points to victim.
+    let p_active = Uuid::from_u128(70).to_string();
+    let p_merged = Uuid::from_u128(71).to_string();
+    let p_target = Uuid::from_u128(72).to_string();
+    let lib = ws.id.clone();
+    crate::points::query(
+        &mut ws,
+        "points.change",
+        &json!({
+            "library":lib,"action":"put","base":1,"id":p_active,"requestId":Uuid::from_u128(7).to_string(),
+            "name":"依赖点","question":"","lit":true,"home":victim,"aliases":[],
+            "bindings":[{"note":victim,"anchor":null,"revision":2}],"references":[]
+        }),
+    )?;
+    crate::points::query(
+        &mut ws,
+        "points.change",
+        &json!({
+            "library":lib,"action":"put","base":2,"id":p_merged,"requestId":Uuid::from_u128(8).to_string(),
+            "name":"将合并点","question":"","lit":false,"home":victim,"aliases":[],
+            "bindings":[],"references":[]
+        }),
+    )?;
+    crate::points::query(
+        &mut ws,
+        "points.change",
+        &json!({
+            "library":lib,"action":"put","base":3,"id":p_target,"requestId":Uuid::from_u128(9).to_string(),
+            "name":"目标点","question":"","lit":false,"home":keeper,"aliases":[],
+            "bindings":[],"references":[]
+        }),
+    )?;
+    let merge_info = crate::points::query(
+        &mut ws,
+        "points.preview",
+        &json!({"id":p_merged,"target":p_target}),
+    )?;
+    crate::points::query(
+        &mut ws,
+        "points.change",
+        &json!({
+            "library":lib,"action":"merge","base":4,"id":p_merged,"requestId":Uuid::from_u128(10).to_string(),
+            "target":p_target,"token":merge_info["token"]
+        }),
+    )?;
+
+    // Trash child first (so its trashed parent points to victim), then trash victim.
+    let del_child = removal(&mut ws, &child, None)?;
+    ws.change_tree(command(&ws, 11, del_child)).unwrap();
+    let del_victim = removal(&mut ws, &victim, None)?;
+    ws.change_tree(command(&ws, 12, del_victim)).unwrap();
+
+    // Blocked while active point depends on victim.
+    let preview = organize::query(&mut ws, "organize.purge", &json!({"id":victim}))?;
+    assert!(preview["blocked"].is_string());
+    assert_eq!(preview["blockingPoints"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["backlinks"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["orphanAssets"], 1);
+    let blocked_req = command(
+        &ws,
+        13,
+        json!({"action":"purge","id":victim,"revision":preview["revision"],"token":preview["token"]}),
+    );
+    assert!(ws.change_tree(blocked_req).is_err());
+
+    // Unbind active point from victim; merged tombstone still holds home=victim.
+    crate::points::query(
+        &mut ws,
+        "points.change",
+        &json!({
+            "library":lib,"action":"put","base":5,"id":p_active,"requestId":Uuid::from_u128(14).to_string(),
+            "name":"依赖点","question":"","lit":false,"home":keeper,"aliases":[],
+            "bindings":[],"references":[]
+        }),
+    )?;
+    let ready = organize::query(&mut ws, "organize.purge", &json!({"id":victim}))?;
+    assert!(ready["blocked"].is_null());
+    assert!(ready["blockingPoints"].as_array().unwrap().is_empty());
+    assert_eq!(ready["orphanAssets"], 1);
+    let req = purge_command(&mut ws, 15, &victim)?;
+    let replay = serde_json::to_value(&req)?;
+    let receipt = ws.change_tree(req).unwrap();
+    assert_eq!(
+        ws.change_tree(serde_json::from_value(replay)?).unwrap(),
+        receipt
+    );
+
+    // Files and metadata cleaned up; shared image and trashed child preserved.
+    assert!(
+        !dir.path()
+            .join("notes")
+            .join(format!("{victim}.md"))
+            .exists()
+    );
+    assert!(!dir.path().join("notes/assets").join(&only_img).exists());
+    assert!(dir.path().join("notes/assets").join(&shared_img).exists());
+    assert!(
+        ws.db
+            .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
+            .exists([&victim])?
+    );
+    assert!(
+        !ws.db
+            .prepare("SELECT 1 FROM visits WHERE kind='page' AND subject=?")?
+            .exists([&victim])?
+    );
+    assert!(
+        !ws.db
+            .prepare("SELECT 1 FROM operations WHERE note=?")?
+            .exists([&victim])?
+    );
+
+    // Reopening verifies full DB & disk integrity; trashed child can still be restored.
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    ws.change_tree(command(
+        &ws,
+        16,
+        json!({"action":"restore","id":child,"title":"已删子页","parent":null}),
+    ))
+    .unwrap();
+    assert!(ws.pages()?.iter().any(|p| p.id == child));
+
+    // Keeping existing dead link works, adding a new link to purged page is rejected.
+    change_text(
+        &mut ws,
+        17,
+        &keeper,
+        &format!("更新后仍含 [旧页]({victim}.md) 和 ![共](assets/{shared_img})"),
+    )?;
+    let (rev, _) = crate::store::document(&ws, &keeper)?;
+    let bad_link = serde_json::from_value(json!({
+        "library":ws.id,"id":keeper,"base":rev,"requestId":Uuid::from_u128(18).to_string(),
+        "text":format!("更新后仍含 [旧页]({victim}.md) 和 [再引]({victim}.md) ![共](assets/{shared_img})"),
+        "assets":[]
+    }))?;
+    assert!(ws.save(bad_link).is_err());
+
+    // Purging every remaining page leaves a valid reopenable v6 workspace.
+    for (k, id) in [(19, "scratch"), (20, keeper.as_str()), (21, child.as_str())] {
+        let del = removal(&mut ws, id, None)?;
+        ws.change_tree(command(&ws, k * 2, del)).unwrap();
+        let req = purge_command(&mut ws, k * 2 + 1, id)?;
+        // Unbind p_active & p_target home before purging keeper.
+        if id == keeper {
+            let lib = ws.id.clone();
+            crate::points::query(
+                &mut ws,
+                "points.change",
+                &json!({
+                    "library":lib,"action":"put","base":6,"id":p_active,"requestId":Uuid::from_u128(50).to_string(),
+                    "name":"依赖点","question":"","lit":false,"home":null,"aliases":[],
+                    "bindings":[],"references":[]
+                }),
+            )?;
+            crate::points::query(
+                &mut ws,
+                "points.change",
+                &json!({
+                    "library":lib,"action":"put","base":7,"id":p_target,"requestId":Uuid::from_u128(51).to_string(),
+                    "name":"目标点","question":"","lit":false,"home":null,"aliases":[],
+                    "bindings":[],"references":[]
+                }),
+            )?;
+            let req = purge_command(&mut ws, k * 2 + 1, id)?;
+            ws.change_tree(req).unwrap();
+        } else {
+            ws.change_tree(req).unwrap();
+        }
+    }
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    assert!(ws.pages()?.is_empty());
+    let fresh = add(&mut ws, 99, None, "全新开始");
+    assert_eq!(ws.pages()?.len(), 1);
+    assert_eq!(ws.pages()?[0].id, fresh);
+    Ok(())
+}
+
+#[test]
+fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Checked<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    for phase in [
+        "accepted",
+        "md_removed",
+        "asset_removed",
+        "external",
+        "corrupt",
+    ] {
+        let dir = tempdir()?;
+        let mut ws = Workspace::create(dir.path(), false)?;
+        let victim = add(&mut ws, 1, None, "待删");
+        let bytes = b"GIF89a-crash";
+        let image = format!("{}.gif", digest(bytes));
+        ws.save(serde_json::from_value(json!({
+            "library":ws.id,"id":victim,"base":1,"requestId":Uuid::from_u128(2).to_string(),
+            "text":format!("![图](assets/{image})"),
+            "assets":[{"name":image,"data":STANDARD.encode(bytes)}]
+        }))?)
+        .unwrap();
+        let del = removal(&mut ws, &victim, None)?;
+        ws.change_tree(command(&ws, 3, del)).unwrap();
+        let req = purge_command(&mut ws, 4, &victim)?;
+        let (receipt, hash) = req.identify(&ws)?;
+        let pending = req.prepare(&ws, &receipt, &hash)?.unwrap();
+        let mut data: Value = serde_json::from_str(&pending)?;
+        if phase == "corrupt" {
+            data[1]["seal"] = json!("bad");
+        }
+        ws.db.execute(
+            "INSERT INTO tree_operations(request,fingerprint,action,note,tree_version,pending)
+            VALUES(?,?,'purge',?,?,?)",
+            params![
+                receipt.request_id,
+                hash,
+                receipt.id,
+                receipt.tree_version,
+                data.to_string()
+            ],
+        )?;
+        let md = dir.path().join("notes").join(format!("{victim}.md"));
+        let img = dir.path().join("notes/assets").join(&image);
+        match phase {
+            "md_removed" => fs::remove_file(&md)?,
+            "asset_removed" => {
+                fs::remove_file(&md)?;
+                fs::remove_file(&img)?;
+            }
+            "external" => fs::write(&md, b"edited externally")?,
+            _ => {}
+        }
+        drop(ws);
+        if matches!(phase, "external" | "corrupt") {
+            assert!(Workspace::open(dir.path(), None).is_err(), "{phase}");
+            assert!(img.exists());
+            if phase == "external" {
+                assert_eq!(fs::read(&md)?, b"edited externally");
+            }
+            continue;
+        }
+        for _ in 0..2 {
+            let mut ws = Workspace::open(dir.path(), None)?;
+            assert!(!md.exists());
+            assert!(!img.exists());
+            assert!(
+                ws.db
+                    .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
+                    .exists([&victim])?
+            );
+            assert_eq!(ws.lookup_tree(&req)?.as_ref(), Some(&receipt));
+        }
+    }
+    Ok(())
+}

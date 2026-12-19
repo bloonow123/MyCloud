@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onDeactivated, onUnmounted, ref, shallowRef } from 'vue'
-import { ArrowLeft, RotateCcw, X } from '@lucide/vue'
+import { ArrowLeft, RotateCcw, Trash2, X } from '@lucide/vue'
 import { desktopCall, desktopLibrary } from './desktop/api'
+import { firstDraft } from './desktop/document'
 import type { Backlink } from './session'
 import type { Change, PageTreeState } from './tree'
 
@@ -13,6 +14,7 @@ type Deletion = Preview & { children:{ id:string; title:string }[] }
 type Section = { start:number; end:number; label:string }
 type Source = { id:string; revision:number; text:string; choices:(Section & {kind:string})[] }
 type Extraction = Preview & Section & { blocked:string|null }
+type Purge = Preview & { deletedAt:string; blocked:string|null; blockingPoints:Backlink[]; orphanAssets:number }
 type Removed = { id:string; title:string; parent:string|null; deletedAt:string; revision:number }
 type Trash = { treeVersion:number; notes:Removed[] }
 
@@ -27,6 +29,8 @@ const intent = shallowRef<Intent>()
 const deletion = shallowRef<Deletion>()
 const trash = shallowRef<Trash>()
 const restoring = shallowRef<Removed>()
+const purgeTarget = shallowRef<Removed>()
+const purging = shallowRef<Purge>()
 const source = shallowRef<Source>()
 const start = ref<number>()
 const extraction = shallowRef<Extraction>()
@@ -36,11 +40,11 @@ const loading = ref(false)
 const error = ref('')
 let request:AbortController|undefined
 
-const heading = computed(()=>restoring.value ? '恢复页面' : intent.value &&
+const heading = computed(()=>restoring.value ? '恢复页面' : purgeTarget.value ? '彻底删除' : intent.value &&
   ({delete:'删除页面',trash:'回收站',extract:'提取章节'}[intent.value.mode]))
 const unsafe = computed(()=>intent.value && intent.value.mode!=='trash' && props.unsafe.has(intent.value.id))
 const preview = computed(()=>deletion.value || extraction.value)
-const base = computed(()=>preview.value?.treeVersion ?? trash.value?.treeVersion)
+const base = computed(()=>preview.value?.treeVersion ?? purging.value?.treeVersion ?? trash.value?.treeVersion)
 const stale = computed(()=>base.value!==undefined && base.value!==version.value)
 const sections = computed(()=>source.value?.choices.filter(c=>c.kind==='section') ?? [])
 const excerpt = computed(()=>{
@@ -56,13 +60,13 @@ const fullTitle = (id:string) => props.tree.path(id).map(n=>n.title).join(' / ')
 function dismiss() {
   request?.abort()
   modal.value?.close()
-  intent.value = deletion.value = extraction.value = source.value = trash.value = restoring.value = undefined
+  intent.value = deletion.value = extraction.value = source.value = trash.value = restoring.value = purgeTarget.value = purging.value = undefined
   emit('active',false)
 }
 onDeactivated(dismiss)
 onUnmounted(()=>request?.abort())
 
-async function read<T>(op:'trash'|'targets'|'deletion'|'extraction',signal:AbortSignal,id?:string,start?:number):Promise<T> {
+async function read<T>(op:'trash'|'targets'|'deletion'|'extraction'|'purge',signal:AbortSignal,id?:string,start?:number):Promise<T> {
   const data=await desktopCall<T>(desktopLibrary.value,'organize.'+op,{id,start})
   signal.throwIfAborted()
   return data
@@ -84,6 +88,24 @@ async function load(recheck=false) {
     }
     if (task.mode==='trash') {
       restoring.value = undefined
+      if (purgeTarget.value) {
+        const target = purgeTarget.value
+        purging.value = undefined
+        let draftId: string | undefined
+        try {
+          draftId = await firstDraft(desktopLibrary.value, target.id)
+        } catch {
+          throw new Error('无法核实本机草稿，请先检查本地存储后再彻底删除。')
+        }
+        signal.throwIfAborted()
+        if (draftId) {
+          throw new Error('此页仍有本机草稿，请先恢复该页并处理草稿后再彻底删除。')
+        }
+        const info = await read<Purge>('purge',signal,target.id)
+        if (info.id!==target.id) throw new Error('页面已变化。')
+        purging.value = info
+        return
+      }
       trash.value = await read<Trash>('trash',signal)
       return
     }
@@ -128,9 +150,27 @@ function open(task:Intent) {
 defineExpose({open})
 
 function restore(page:Removed) {
+  purgeTarget.value = purging.value = undefined
   restoring.value = page
   title.value = page.title
   parent.value = page.parent && byId.value.has(page.parent) ? page.parent : null
+}
+
+function beginPurge(page:Removed) {
+  restoring.value = undefined
+  purgeTarget.value = page
+  purging.value = undefined
+  void load()
+}
+
+function backToTrash() {
+  request?.abort()
+  loading.value = false
+  restoring.value = undefined
+  purgeTarget.value = undefined
+  purging.value = undefined
+  error.value = ''
+  if (stale.value || !trash.value) void load()
 }
 
 const command = computed<Change|undefined>(()=>{
@@ -138,6 +178,10 @@ const command = computed<Change|undefined>(()=>{
   if (deletion.value && parent.value!==undefined) {
     const {id,revision,token} = deletion.value
     return {action:'delete',id,revision,token,parent:parent.value}
+  }
+  if (purging.value && !purging.value.blocked) {
+    const {id,revision,token} = purging.value
+    return {action:'purge',id,revision,token}
   }
   const name = title.value.trim()
   if (!name) return
@@ -157,6 +201,12 @@ async function confirm() {
   try {
     const result = await submit(change,base.value)
     if (task!==intent.value || !desktopLibrary.value) return
+    if (change.action==='purge' && result) {
+      emit('completed',change,result.id)
+      purgeTarget.value = purging.value = undefined
+      void load()
+      return
+    }
     dismiss()
     if (result) emit('completed',change,result.id)
   } catch (e) {
@@ -173,14 +223,44 @@ async function confirm() {
       <div class="body">
         <p v-if="unsafe" role="alert">当前页面有未保存的内容或待核操作，请先处理后再整理。</p>
         <template v-else>
-          <template v-if="trash && !restoring">
+          <template v-if="trash && !restoring && !purgeTarget">
             <p v-if="!trash.notes.length">回收站为空。</p>
             <div v-for="item in trash.notes" :key="item.id" class="removed">
               <div><strong>{{ item.title }}</strong><small>{{ item.deletedAt }}</small></div>
-              <button :aria-label="'恢复：'+item.title" :disabled="!!error || stale || loading" @click="restore(item)">
-                <RotateCcw/>恢复
-              </button>
+              <div class="removed-actions">
+                <button :aria-label="'恢复：'+item.title" :disabled="!!error || stale || loading" @click="restore(item)">
+                  <RotateCcw/>恢复
+                </button>
+                <button class="remove" :aria-label="'彻底删除：'+item.title" :disabled="!!error || stale || loading" @click="beginPurge(item)">
+                  <Trash2/>彻底删除
+                </button>
+              </div>
             </div>
+          </template>
+          <template v-if="purging">
+            <p>永久删除「{{ purging.title }}」（修订 {{ purging.revision }}）。正文文件与页面记录将被彻底清除且无法恢复，原有标识不会再被复用。</p>
+            <p v-if="purging.orphanAssets">同时清理仅由此页引用的 {{ purging.orphanAssets }} 张图片附件。</p>
+            <p v-if="purging.blocked" class="problem" role="alert">{{ purging.blocked }}</p>
+            <template v-if="purging.blockingPoints.length">
+              <strong>依赖此页的知识点 · {{ purging.blockingPoints.length }}</strong>
+              <ul class="impacts">
+                <li v-for="(link,i) in purging.blockingPoints" :key="i">
+                  <span>{{ link.title }}</span>
+                  <small v-if="link.home">学科归属</small>
+                  <small v-else>知识点 · {{ link.anchor ? '第 '+(link.line+1)+' 行' : '整页' }}<template v-if="link.evidenceCount"> · {{ link.evidenceCount }} 处引用</template></small>
+                </li>
+              </ul>
+            </template>
+            <template v-if="purging.backlinks.length">
+              <strong>仍指向此页的活动页面 · {{ purging.backlinks.length }}</strong>
+              <small>彻底删除后这些入口将永久失效，不会自动改写原页面。</small>
+              <ul class="impacts">
+                <li v-for="(link,i) in purging.backlinks" :key="i">
+                  <span>{{ link.title }}</span>
+                  <small>{{ link.embed?'嵌入':'链接' }} · 第 {{ link.line+1 }} 行</small>
+                </li>
+              </ul>
+            </template>
           </template>
           <template v-if="deletion">
             <p>将「{{ deletion.title }}」（修订 {{ deletion.revision }}）移入回收站。保留正文和附件，引用此页的入口将失效。</p>
@@ -234,11 +314,11 @@ async function confirm() {
         </template>
       </div>
       <div class="row">
-        <button v-if="restoring" :disabled="busy" @click="restoring=undefined"><ArrowLeft/>回收站</button>
+        <button v-if="restoring || purgeTarget" :disabled="busy" @click="backToTrash"><ArrowLeft/>回收站</button>
         <button :disabled="busy" @click="dismiss">取消</button>
         <button v-if="!unsafe && (error || stale)" class="primary" :disabled="busy || loading" @click="load(true)">重新核对</button>
-        <button v-else-if="!unsafe && (preview || restoring)" :class="deletion ? 'danger' : 'primary'" :disabled="!command" @click="confirm">
-          {{ busy ? '正在处理…' : deletion ? '移入回收站' : restoring ? '确认恢复' : '确认提取' }}
+        <button v-else-if="!unsafe && (preview || restoring || purging)" :class="deletion || purging ? 'danger' : 'primary'" :disabled="!command" @click="confirm">
+          {{ busy ? '正在处理…' : deletion ? '移入回收站' : purging ? '确认彻底删除' : restoring ? '确认恢复' : '确认提取' }}
         </button>
       </div>
     </section>
@@ -258,9 +338,12 @@ input,select { width:100%; min-width:0; background:white; font:inherit; color:in
 ul { margin:8px 0 14px; padding:8px 12px; background:var(--sidebar); border-radius:8px }
 .children { display:flex; flex-wrap:wrap; gap:5px 15px; list-style:none }
 .impacts li,.removed { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:5px 0 }
-.impacts small,.removed button { flex:none }
+.impacts small,.removed-actions,.removed button { flex:none }
+.removed-actions { display:flex; align-items:center; gap:6px }
 .removed + .removed { border-top:1px solid var(--line) }
 .removed button { color:var(--accent) }
+.removed button.remove { color:#b03636 }
+.removed button.remove:hover:not(:disabled) { background:#ffe0df; color:#992d2d }
 .removed small { margin-top:3px }
 .row button:first-child:has(svg) { margin-right:auto }
 .row button.danger:hover:not(:disabled) { background:#ffe0df; color:#992d2d }

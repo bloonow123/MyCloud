@@ -190,8 +190,7 @@ pub(crate) fn projection_matches(db: &Connection, id: &str, text: &str) -> Check
     Ok(rows.next()?.is_none())
 }
 
-fn incoming(db: &Connection, id: &str) -> Checked<Vec<Value>> {
-    active(db, id)?;
+pub(crate) fn incoming_any(db: &Connection, id: &str) -> Checked<Vec<Value>> {
     if stale(db)? {
         return Err("反链索引不完整，请先重建索引".into());
     }
@@ -204,6 +203,11 @@ fn incoming(db: &Connection, id: &str) -> Checked<Vec<Value>> {
         "id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"revision":r.get::<_,i64>(2)?,
         "line":r.get::<_,usize>(3)?,"anchor":r.get::<_,Option<String>>(4)?,"embed":r.get::<_,bool>(5)?
     })))?.collect::<rusqlite::Result<_>>()?)
+}
+
+fn incoming(db: &Connection, id: &str) -> Checked<Vec<Value>> {
+    active(db, id)?;
+    incoming_any(db, id)
 }
 
 pub(crate) fn backlinks(db: &Connection, id: &str) -> Checked<Vec<Value>> {
@@ -225,6 +229,12 @@ fn check_new_links(db: &Connection, old: &str, new: &str, damaged: &BTreeSet<&st
         }
     }
     let mut deleted = db.prepare("SELECT 1 FROM notes WHERE id=? AND deleted_at IS NOT NULL")?;
+    let has_purged = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 6;
+    let mut purged = if has_purged {
+        Some(db.prepare("SELECT 1 FROM purged_notes WHERE id=?")?)
+    } else {
+        None
+    };
     let mut valid = db.prepare(
         "SELECT 1 FROM anchors a JOIN notes n ON n.id=a.note
          WHERE a.note=? AND a.id=? AND a.state='ok' AND a.revision=n.revision",
@@ -235,6 +245,11 @@ fn check_new_links(db: &Connection, old: &str, new: &str, damaged: &BTreeSet<&st
         }
         if deleted.exists([&link.note])? {
             return Err("新增引用指向回收站，请先恢复来源或移除该入口".into());
+        }
+        if let Some(stmt) = purged.as_mut()
+            && stmt.exists([&link.note])?
+        {
+            return Err("新增引用指向已彻底删除的页面，请移除该入口".into());
         }
         if let Some(key) = link.anchor
             && (damaged.contains(key.as_str()) || !valid.exists([&link.note, &key])?)

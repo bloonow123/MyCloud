@@ -128,3 +128,290 @@ fn individually_valid_remote_must_also_preserve_local_point_and_anchor_identitie
     Workspace::open(dir.path(), None)?;
     Ok(())
 }
+
+#[test]
+fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits() -> Checked<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let root = tempdir()?;
+    let a_dir = root.path().join("A");
+    let b_dir = root.path().join("B");
+    fs::create_dir(&a_dir)?;
+    fs::create_dir(&b_dir)?;
+    let mut remote = Workspace::create(&a_dir, false)?;
+    remote
+        .change_tree(serde_json::from_value(json!({
+            "library":remote.id,"action":"create","requestId":Uuid::from_u128(1).to_string(),
+            "base":1,"parent":null,"title":"远端待清"
+        }))?)
+        .unwrap();
+    let victim = remote
+        .pages()?
+        .into_iter()
+        .find(|p| p.title == "远端待清")
+        .unwrap()
+        .id;
+    let only_bytes = b"GIF89a-sync-only";
+    let only_img = format!("{}.gif", digest(only_bytes));
+    let shared_bytes = b"GIF89a-sync-shared";
+    let shared_img = format!("{}.gif", digest(shared_bytes));
+    remote
+        .save(serde_json::from_value(json!({
+            "library":remote.id,"id":victim,"base":1,"requestId":Uuid::from_u128(2).to_string(),
+            "text":format!("![独](assets/{only_img})\n![共](assets/{shared_img})"),
+            "assets":[
+                {"name":only_img,"data":STANDARD.encode(only_bytes)},
+                {"name":shared_img,"data":STANDARD.encode(shared_bytes)}
+            ]
+        }))?)
+        .unwrap();
+    remote
+        .save(serde_json::from_value(json!({
+            "library":remote.id,"id":"scratch","base":1,"requestId":Uuid::from_u128(3).to_string(),
+            "text":format!("保留 ![共](assets/{shared_img})"),
+            "assets":[]
+        }))?)
+        .unwrap();
+    crate::references::query(
+        &remote,
+        "anchors",
+        &json!({"id":victim,"base":2,"kind":"range","start":0,"end":1,"anchor":"a".repeat(32)}),
+    )?;
+    crate::discovery::visit(
+        &mut remote,
+        "visit",
+        &json!({"kind":"page","id":victim,"source":Uuid::from_u128(4).to_string(),"sequence":1,"elapsedMs":1200}),
+    )?;
+
+    // Seed local B from A's snapshot and record a shared checkpoint + local operation + extra local visit.
+    let seed = tempdir()?;
+    let seed_info = archive::export(&remote, seed.path(), &remote.id)?;
+    let mut local = archive::materialize(seed.path(), &b_dir)?;
+    Checkpoint::read("a".repeat(40), &seed_info, seed.path())?.confirm(&local.db)?;
+    let lineage = remote.id.clone();
+    local
+        .db
+        .execute("UPDATE vault SET lineage=? WHERE singleton=1", [&lineage])?;
+    // Add an existing local completed operation on victim (testing FK cleanup on receive).
+    local.db.execute(
+        "INSERT INTO operations(request,fingerprint,note,revision,pending) VALUES(?,'fp',?,2,NULL)",
+        params![Uuid::from_u128(5).to_string(), &victim],
+    )?;
+    // Add extra local visit on victim after common base.
+    crate::discovery::visit(
+        &mut local,
+        "visit",
+        &json!({"kind":"page","id":victim,"source":Uuid::from_u128(6).to_string(),"sequence":1,"elapsedMs":900}),
+    )?;
+
+    // Now delete & purge victim on remote A.
+    let del = crate::organize::query(&mut remote, "organize.deletion", &json!({"id":victim}))?;
+    remote
+        .change_tree(serde_json::from_value(json!({
+            "library":remote.id,"action":"delete","requestId":Uuid::from_u128(7).to_string(),
+            "base":2,"id":victim,"parent":null,"revision":del["revision"],"token":del["token"]
+        }))?)
+        .unwrap();
+    let purge = crate::organize::query(&mut remote, "organize.purge", &json!({"id":victim}))?;
+    remote
+        .change_tree(serde_json::from_value(json!({
+            "library":remote.id,"action":"purge","requestId":Uuid::from_u128(8).to_string(),
+            "base":3,"id":victim,"revision":purge["revision"],"token":purge["token"]
+        }))?)
+        .unwrap();
+
+    // Tampered local file must block remote purge receive without deleting the file.
+    let local_victim_md = b_dir.join("notes").join(format!("{victim}.md"));
+    let original_md = fs::read(&local_victim_md)?;
+    fs::write(&local_victim_md, b"external edit")?;
+    let stage1 = Builder::new()
+        .prefix(".receive-")
+        .rand_bytes(16)
+        .tempdir_in(vault::backup_dir(&local)?)?;
+    let info1 = archive::export(&remote, stage1.path(), &lineage)?;
+    assert!(
+        Incoming {
+            library: local.id.clone(),
+            dir: stage1,
+            previous: "a".repeat(40),
+            head: "b".repeat(40),
+            info: info1,
+        }
+        .apply(&mut local)
+        .is_err()
+    );
+    assert_eq!(fs::read(&local_victim_md)?, b"external edit");
+    fs::write(&local_victim_md, &original_md)?;
+
+    // Clean receive succeeds and removes victim.md, only_img, visits, and operations while keeping shared_img.
+    let stage2 = Builder::new()
+        .prefix(".receive-")
+        .rand_bytes(16)
+        .tempdir_in(vault::backup_dir(&local)?)?;
+    let info2 = archive::export(&remote, stage2.path(), &lineage)?;
+    Incoming {
+        library: local.id.clone(),
+        dir: stage2,
+        previous: "a".repeat(40),
+        head: "b".repeat(40),
+        info: info2,
+    }
+    .apply(&mut local)?;
+    assert!(!local_victim_md.exists());
+    assert!(!b_dir.join("notes/assets").join(&only_img).exists());
+    assert!(b_dir.join("notes/assets").join(&shared_img).exists());
+    assert!(
+        local
+            .db
+            .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
+            .exists([&victim])?
+    );
+    assert!(
+        !local
+            .db
+            .prepare("SELECT 1 FROM operations WHERE note=?")?
+            .exists([&victim])?
+    );
+    assert!(
+        !local
+            .db
+            .prepare("SELECT 1 FROM visits WHERE kind='page' AND subject=?")?
+            .exists([&victim])?
+    );
+    drop(local);
+    let mut local = Workspace::open(&b_dir, None)?;
+
+    // Remote cannot un-purge a page that local already recorded in purged_notes.
+    let unpurged_dir = tempdir()?;
+    let unpurged = Workspace::create(unpurged_dir.path(), false)?;
+    unpurged
+        .db
+        .execute("UPDATE library SET tree_version=10,tree_floor=10", [])?;
+    let stage3 = Builder::new()
+        .prefix(".receive-")
+        .rand_bytes(16)
+        .tempdir_in(vault::backup_dir(&local)?)?;
+    let info3 = archive::export(&unpurged, stage3.path(), &lineage)?;
+    assert!(
+        Incoming {
+            library: local.id.clone(),
+            dir: stage3,
+            previous: "b".repeat(40),
+            head: "c".repeat(40),
+            info: info3,
+        }
+        .apply(&mut local)
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn interrupted_remote_purge_receive_resumes_across_file_deletions() -> Checked<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    for phase in ["accepted", "md_deleted", "all_deleted"] {
+        let root = tempdir()?;
+        let a_dir = root.path().join("A");
+        let b_dir = root.path().join("B");
+        fs::create_dir(&a_dir)?;
+        fs::create_dir(&b_dir)?;
+        let mut remote = Workspace::create(&a_dir, false)?;
+        remote
+            .change_tree(serde_json::from_value(json!({
+                "library":remote.id,"action":"create","requestId":Uuid::from_u128(101).to_string(),
+                "base":1,"parent":null,"title":"中断清页"
+            }))?)
+            .unwrap();
+        let victim = remote
+            .pages()?
+            .into_iter()
+            .find(|p| p.title == "中断清页")
+            .unwrap()
+            .id;
+        let only_bytes = b"GIF89a-resume-only";
+        let only_img = format!("{}.gif", digest(only_bytes));
+        remote
+            .save(serde_json::from_value(json!({
+                "library":remote.id,"id":victim,"base":1,"requestId":Uuid::from_u128(102).to_string(),
+                "text":format!("![独](assets/{only_img})"),
+                "assets":[{"name":only_img,"data":STANDARD.encode(only_bytes)}]
+            }))?)
+            .unwrap();
+
+        let seed = tempdir()?;
+        let seed_info = archive::export(&remote, seed.path(), &remote.id)?;
+        let local = archive::materialize(seed.path(), &b_dir)?;
+        Checkpoint::read("a".repeat(40), &seed_info, seed.path())?.confirm(&local.db)?;
+        let lineage = remote.id.clone();
+        local
+            .db
+            .execute("UPDATE vault SET lineage=? WHERE singleton=1", [&lineage])?;
+
+        let del = crate::organize::query(&mut remote, "organize.deletion", &json!({"id":victim}))?;
+        remote
+            .change_tree(serde_json::from_value(json!({
+                "library":remote.id,"action":"delete","requestId":Uuid::from_u128(103).to_string(),
+                "base":2,"id":victim,"parent":null,"revision":del["revision"],"token":del["token"]
+            }))?)
+            .unwrap();
+        let purge = crate::organize::query(&mut remote, "organize.purge", &json!({"id":victim}))?;
+        remote
+            .change_tree(serde_json::from_value(json!({
+                "library":remote.id,"action":"purge","requestId":Uuid::from_u128(104).to_string(),
+                "base":3,"id":victim,"revision":purge["revision"],"token":purge["token"]
+            }))?)
+            .unwrap();
+
+        let incoming = Builder::new()
+            .prefix(".receive-")
+            .rand_bytes(16)
+            .tempdir_in(vault::backup_dir(&local)?)?;
+        let info = archive::export(&remote, incoming.path(), &lineage)?;
+        let intent = Intent {
+            folder: incoming
+                .path()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .into(),
+            lineage: lineage.clone(),
+            previous: "a".repeat(40),
+            head: "b".repeat(40),
+            digest: info.digest,
+        };
+        local.db.execute(
+            "UPDATE vault SET receiving=?",
+            [serde_json::to_string(&intent)?],
+        )?;
+        let md = b_dir.join("notes").join(format!("{victim}.md"));
+        let img = b_dir.join("notes/assets").join(&only_img);
+        match phase {
+            "md_deleted" => fs::remove_file(&md)?,
+            "all_deleted" => {
+                fs::remove_file(&md)?;
+                fs::remove_file(&img)?;
+            }
+            _ => {}
+        }
+        drop(local);
+        for _ in 0..2 {
+            let ws = Workspace::open(&b_dir, None)?;
+            assert!(!md.exists(), "{phase}");
+            assert!(!img.exists(), "{phase}");
+            assert!(
+                ws.db
+                    .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
+                    .exists([&victim])?,
+                "{phase}"
+            );
+            assert!(
+                ws.db
+                    .prepare("SELECT 1 FROM vault WHERE receiving IS NULL")?
+                    .exists([])?,
+                "{phase}"
+            );
+            assert_eq!(read_base(&ws.db)?.head, intent.head);
+        }
+    }
+    Ok(())
+}

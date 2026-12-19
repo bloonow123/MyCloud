@@ -134,7 +134,7 @@ export function useDesktopTree() {
           || (request.action==='extract' && receipt.id===request.id)) throw new Error('页面树凭据与原操作不一致')
       await read(Math.max(receipt.treeVersion,version.value))
       // A late receipt can predate a later removal or restore.
-      if (version.value===receipt.treeVersion && byId.value.has(receipt.id)===(request.action==='delete')) {
+      if (version.value===receipt.treeVersion && byId.value.has(receipt.id)===(request.action==='delete' || request.action==='purge')) {
         throw new Error('页面树与已确认的操作不一致')
       }
       finish()
@@ -159,5 +159,11 @@ export function useDesktopTree() {
     catch (error) { warning.value=reason(error) }
   }
 
-  return { notes,byId,path,version,busy,pending,retry,warning,attach,refresh,submit,reorder }
+  async function move(id:string,parent:string|null,before:string|null) {
+    if (!byId.value.has(id) || busy.value || pending.value) return
+    try { await submit({action:'move',id,parent,before}) }
+    catch (error) { warning.value=reason(error) }
+  }
+
+  return { notes,byId,path,version,busy,pending,retry,warning,attach,refresh,submit,reorder,move }
 }

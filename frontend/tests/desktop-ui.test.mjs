@@ -227,3 +227,168 @@ test('desktop: stale search results cannot replace the latest hit or the origina
   await p.keyboard.insertText('！')
   assert.match(await editor.innerText(),/原文未保存！$/)
 })
+
+test('desktop: sidebar drag-and-drop reorders, reparents, returns to root, and cancels on Escape',async t=>{
+  const {p,click}=await workspace(t,{sample:true})
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    let version=1
+    let pages=[
+      {id:'a',title:'甲',parent:null,position:1,revision:1},
+      {id:'b',title:'乙',parent:'a',position:1,revision:1},
+      {id:'welcome',title:'示例',parent:null,position:2,revision:1},
+    ]
+    window.moves=[]
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='select_library') return {id:'test',name:'样例库',pages:structuredClone(pages),treeVersion:version}
+      if(cmd==='read_tree') return {library:'test',notes:structuredClone(pages),treeVersion:version}
+      if(cmd==='change_tree' && args.request.action==='move'){
+        const {id,parent,before,base,requestId,library}=args.request
+        window.moves.push({id,parent,before})
+        const moved=pages.find(item=>item.id===id)
+        const rest=pages.filter(item=>item.id!==id)
+        const siblings=rest.filter(item=>item.parent===parent)
+        const others=rest.filter(item=>item.parent!==parent)
+        const idx=before===null ? siblings.length : siblings.findIndex(item=>item.id===before)
+        siblings.splice(idx<0 ? siblings.length : idx,0,{...moved,parent})
+        pages=[...others,...siblings.map((item,i)=>({...item,position:i+1}))]
+        version=base+1
+        return {library,requestId,action:'move',id,treeVersion:version}
+      }
+      return invoke(cmd,args)
+    }
+  })
+  await click('新建知识库')
+  await click('展开：甲')
+
+  async function dragTo(sourceId,targetId,ratio){
+    const from=await p.locator(`.node[data-id="${sourceId}"] .page-link`).boundingBox()
+    const to=await p.locator(`.node[data-id="${targetId}"]`).boundingBox()
+    await p.mouse.move(from.x+from.width/2,from.y+from.height/2)
+    await p.mouse.down()
+    await p.mouse.move(to.x+to.width/2,to.y+to.height*ratio,{steps:8})
+    await p.mouse.up()
+  }
+
+  // 1. Move 'welcome' before 'a'
+  await dragTo('welcome','a',0.12)
+  await p.waitForFunction(()=>window.moves.length===1)
+  assert.deepEqual(await p.evaluate(()=>window.moves[0]),{id:'welcome',parent:null,before:'a'})
+
+  // 2. Move 'welcome' inside 'a'
+  await dragTo('welcome','a',0.5)
+  await p.waitForFunction(()=>window.moves.length===2)
+  assert.deepEqual(await p.evaluate(()=>window.moves[1]),{id:'welcome',parent:'a',before:null})
+
+  // 3. Move 'welcome' to bottom of expanded 'a' -> inserts before first child 'b'
+  await dragTo('welcome','a',0.88)
+  await p.waitForFunction(()=>window.moves.length===3)
+  assert.deepEqual(await p.evaluate(()=>window.moves[2]),{id:'welcome',parent:'a',before:'b'})
+
+  // 4. Drag nested child 'b' to bottom root drop zone
+  const fromB=await p.locator('.node[data-id="b"] .page-link').boundingBox()
+  await p.mouse.move(fromB.x+fromB.width/2,fromB.y+fromB.height/2)
+  await p.mouse.down()
+  await p.mouse.move(fromB.x+fromB.width/2,fromB.y+fromB.height/2+12,{steps:4})
+  const rootZone=await p.locator('.root-drop').boundingBox()
+  await p.mouse.move(rootZone.x+rootZone.width/2,rootZone.y+rootZone.height/2,{steps:6})
+  await p.mouse.up()
+  await p.waitForFunction(()=>window.moves.length===4)
+  assert.deepEqual(await p.evaluate(()=>window.moves[3]),{id:'b',parent:null,before:null})
+
+  // 5. Dropping parent 'a' onto its own child 'welcome' is ignored
+  await dragTo('a','welcome',0.5)
+  assert.equal(await p.evaluate(()=>window.moves.length),4)
+
+  // 6. Pressing Escape mid-drag cancels without emitting move
+  const fromEsc=await p.locator('.node[data-id="b"] .page-link').boundingBox()
+  const toA=await p.locator('.node[data-id="a"]').boundingBox()
+  await p.mouse.move(fromEsc.x+fromEsc.width/2,fromEsc.y+fromEsc.height/2)
+  await p.mouse.down()
+  await p.mouse.move(toA.x+toA.width/2,toA.y+toA.height*0.12,{steps:6})
+  await p.keyboard.press('Escape')
+  await p.mouse.up()
+  assert.equal(await p.evaluate(()=>window.moves.length),4)
+})
+
+test('desktop: trash permanent delete blocks on point dependency or local draft and purges clean item',async t=>{
+  const {p,click}=await workspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    let version=1
+    let trash=[
+      {id:'t1',title:'受阻页',parent:null,deletedAt:'2026-12-19 10:00:00.000',revision:2},
+      {id:'t2',title:'可清页',parent:null,deletedAt:'2026-12-19 10:01:00.000',revision:3},
+    ]
+    window.purges=[]
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='read_tree') return {library:'test',notes:[{id:'a',title:'甲',parent:null,position:1,revision:1},{id:'b',title:'乙',parent:'a',position:1,revision:1}],treeVersion:version}
+      if(cmd==='knowledge' && args.op==='organize.trash') return {library:'test',treeVersion:version,notes:structuredClone(trash)}
+      if(cmd==='knowledge' && args.op==='organize.purge'){
+        if(args.args.id==='t1') return {
+          library:'test',id:'t1',title:'受阻页',revision:2,deletedAt:'2026-12-19 10:00:00.000',
+          treeVersion:version,token:'tok1',
+          blocked:'仍有知识点依赖此页，请先在知识云图中调整其依据或归属后再彻底删除',
+          blockingPoints:[{point:true,home:true,id:'n',title:'精度',anchor:null}],
+          backlinks:[],orphanAssets:0,
+        }
+        return {
+          library:'test',id:'t2',title:'可清页',revision:3,deletedAt:'2026-12-19 10:01:00.000',
+          treeVersion:version,token:'tok2',blocked:null,blockingPoints:[],
+          backlinks:[{id:'a',title:'甲',revision:1,line:0,anchor:null,embed:false}],orphanAssets:2,
+        }
+      }
+      if(cmd==='change_tree' && args.request.action==='purge'){
+        window.purges.push(args.request)
+        trash=trash.filter(item=>item.id!==args.request.id)
+        version=args.request.base+1
+        return {library:'test',requestId:args.request.requestId,action:'purge',id:args.request.id,treeVersion:version}
+      }
+      return invoke(cmd,args)
+    }
+  })
+  await click('新建知识库')
+  await click('回收站')
+  await p.getByRole('button',{name:'彻底删除：受阻页'}).click()
+  await p.getByRole('alert').filter({hasText:'仍有知识点依赖此页'}).waitFor()
+  assert.equal(await p.getByRole('button',{name:'确认彻底删除'}).isDisabled(),true)
+  await p.locator('dialog[open]').getByRole('button',{name:'回收站'}).click()
+
+  // Seed a local IndexedDB draft for t2 to verify draft guard.
+  await p.evaluate(()=>new Promise((resolve,reject)=>{
+    const open=indexedDB.open('mycloud-desktop',1)
+    open.onupgradeneeded=()=>open.result.createObjectStore('drafts')
+    open.onsuccess=()=>{
+      const tx=open.result.transaction('drafts','readwrite')
+      tx.objectStore('drafts').put({id:'t2',revision:3,text:'未保存草稿',assets:[]},['test','t2'])
+      tx.oncomplete=()=>resolve()
+      tx.onerror=()=>reject(tx.error)
+    }
+    open.onerror=()=>reject(open.error)
+  }))
+  await p.getByRole('button',{name:'彻底删除：可清页'}).click()
+  await p.getByRole('alert').filter({hasText:'此页仍有本机草稿'}).waitFor()
+
+  // Clear local draft and recheck.
+  await p.evaluate(()=>new Promise((resolve,reject)=>{
+    const open=indexedDB.open('mycloud-desktop',1)
+    open.onsuccess=()=>{
+      const tx=open.result.transaction('drafts','readwrite')
+      tx.objectStore('drafts').delete(['test','t2'])
+      tx.oncomplete=()=>resolve()
+      tx.onerror=()=>reject(tx.error)
+    }
+    open.onerror=()=>reject(open.error)
+  }))
+  await click('重新核对')
+  await p.getByText(/2 张图片附件/).waitFor()
+  await p.getByText(/仍指向此页的活动页面 · 1/).waitFor()
+  await click('确认彻底删除')
+  await p.getByRole('button',{name:'彻底删除：受阻页'}).waitFor()
+  assert.equal(await p.getByRole('button',{name:'彻底删除：可清页'}).count(),0)
+  const purges=await p.evaluate(()=>window.purges)
+  assert.equal(purges.length,1)
+  assert.equal(purges[0].id,'t2')
+  assert.equal(purges[0].revision,3)
+  assert.equal(purges[0].token,'tok2')
+})

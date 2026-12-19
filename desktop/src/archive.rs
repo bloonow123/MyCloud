@@ -85,10 +85,17 @@ const TABLES: &[Table] = &[
     },
 ];
 
+const PURGED_TABLE: Table = Table {
+    file: "purged.json",
+    name: "purged_notes",
+    columns: "id,purged_at",
+    order: "id",
+};
+
 pub(crate) fn file_limit(relative: &str) -> Option<u64> {
     if relative == MANIFEST {
         Some(1024 * 1024)
-    } else if TABLES.iter().any(|t| t.file == relative) {
+    } else if TABLES.iter().any(|t| t.file == relative) || relative == PURGED_TABLE.file {
         Some(LIMIT)
     } else if let Some(id) = relative
         .strip_prefix("notes/")
@@ -166,7 +173,7 @@ fn field(table: &str, column: &str, raw: ValueRef<'_>) -> Checked<Value> {
         ValueRef::Text(bytes) => {
             let text = std::str::from_utf8(bytes)?;
             let legal = match (table, column) {
-                ("notes", "id") => valid_id(text),
+                ("notes", "id") | ("purged_notes", "id") => valid_id(text),
                 ("assets", "name") => valid_image_name(text),
                 ("points", "id") => store::request_valid(text),
                 ("anchors", "id") => hex_id(text),
@@ -282,7 +289,9 @@ fn check_metadata(db: &Connection) -> Checked<()> {
             OR (v.kind='page' AND NOT EXISTS(SELECT 1 FROM notes n WHERE n.id=v.subject))
             OR (v.kind='point' AND NOT EXISTS(SELECT 1 FROM points p WHERE p.id=v.subject AND p.merged_into IS NULL))
             OR v.first_ms>v.last_ms OR v.duration_ms<1 OR v.entries<0
-            OR v.day<>(v.first_ms+28800000)/86400000 OR v.day<>(v.last_ms-1+28800000)/86400000"
+            OR v.day<>(v.first_ms+28800000)/86400000 OR v.day<>(v.last_ms-1+28800000)/86400000
+        UNION ALL SELECT 1 FROM purged_notes WHERE
+            strftime('%Y-%m-%d %H:%M:%f',purged_at) IS NOT purged_at"
     )?.exists([])?{return Err("快照的页面、定位、知识点或访问记录不一致".into())}
     Ok(())
 }
@@ -296,9 +305,14 @@ fn project(ws: &Workspace, lineage: &str, dest: Option<&Path>) -> Checked<State>
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    let has_purged = ws.version >= 6
+        && ws
+            .db
+            .prepare("SELECT 1 FROM purged_notes LIMIT 1")?
+            .exists([])?;
     let mut state = State {
         format: 1,
-        schema: ws.version,
+        schema: if has_purged { ws.version } else { 5 },
         lineage: lineage.to_owned(),
         tree_version,
         point_version,
@@ -309,6 +323,15 @@ fn project(ws: &Workspace, lineage: &str, dest: Option<&Path>) -> Checked<State>
         state.tables.insert(table.file.into(), digest(&bytes));
         if let Some(dir) = dest {
             create(&dir.join(table.file), &bytes)?;
+        }
+    }
+    if has_purged {
+        let bytes = PURGED_TABLE.bytes(&ws.db)?;
+        state
+            .tables
+            .insert(PURGED_TABLE.file.into(), digest(&bytes));
+        if let Some(dir) = dest {
+            create(&dir.join(PURGED_TABLE.file), &bytes)?;
         }
     }
     Ok(state)
@@ -460,6 +483,7 @@ pub(crate) fn export_with(
 /// result against its original verified snapshot before accepting the change.
 pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
     check_dirs(src)?;
+    let mut has_purged_file = false;
     for entry in src.read_dir()? {
         let entry = entry?;
         let name = entry
@@ -467,7 +491,13 @@ pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
             .into_string()
             .map_err(|_| "快照含无效文件名")?;
         let directory = matches!(name.as_str(), "notes" | "assets");
-        if (!directory && !TABLES.iter().any(|t| t.file == name) && name != MANIFEST)
+        if name == PURGED_TABLE.file {
+            has_purged_file = true;
+        }
+        if (!directory
+            && !TABLES.iter().any(|t| t.file == name)
+            && name != PURGED_TABLE.file
+            && name != MANIFEST)
             || !checked(&entry.path(), directory)?
         {
             return Err("快照含未登记文件或目录".into());
@@ -476,12 +506,17 @@ pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
     let bytes = read_file(&src.join(MANIFEST), file_limit(MANIFEST).unwrap())?;
     let m: Manifest = serde_json::from_slice(&bytes)?;
     let state = m.state;
+    let db_version = tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
+    let expected_tables = match state.schema {
+        5 if db_version >= 5 && !has_purged_file => TABLES.len(),
+        6 if db_version >= 6 && has_purged_file => TABLES.len() + 1,
+        _ => return Err("快照格式、版本或清单摘要无效".into()),
+    };
     if state.format != 1
-        || state.schema != tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?
         || !hex_id(&state.lineage)
         || !(1..=MAX_VERSION).contains(&state.tree_version)
         || !(1..=MAX_VERSION).contains(&state.point_version)
-        || state.tables.len() != TABLES.len()
+        || state.tables.len() != expected_tables
         || !tx.query_row(
             "SELECT strftime('%Y-%m-%d %H:%M:%f',?1) IS ?1",
             [&m.created_at],
@@ -496,6 +531,19 @@ pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
     for table in TABLES {
         let hash = state.tables.get(table.file).ok_or("快照缺少元数据表")?;
         table.insert(tx, src, hash)?;
+    }
+    if state.schema == 6 {
+        let hash = state
+            .tables
+            .get(PURGED_TABLE.file)
+            .ok_or("快照缺少元数据表")?;
+        PURGED_TABLE.insert(tx, src, hash)?;
+        if !tx
+            .prepare("SELECT 1 FROM purged_notes LIMIT 1")?
+            .exists([])?
+        {
+            return Err("快照格式、版本或清单摘要无效".into());
+        }
     }
     tx.execute("UPDATE library SET tree_version=?1,tree_floor=?1,point_version=?2,point_floor=?2 WHERE singleton=1",
         params![state.tree_version,state.point_version])?;
