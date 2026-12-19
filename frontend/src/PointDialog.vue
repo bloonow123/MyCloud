@@ -5,6 +5,13 @@ import { bindingLabel, sameSource, type Binding, type KnowledgePoint, type Merge
 import { desktopCall, desktopLibrary } from './desktop/api'
 import type { PageTreeState } from './tree'
 
+export type PointSeed = {
+  name?: string
+  home?: string | null
+  bindings?: Binding[]
+  notice?: string
+}
+
 const props = defineProps<{model:PointState; tree:Pick<PageTreeState,'notes'|'byId'|'path'>}>()
 const emit = defineEmits<{
   active:[value:boolean]; saved:[id:string]; bind:[add:(binding:Binding)=>void]
@@ -17,6 +24,7 @@ const draft = ref<KnowledgePoint>()
 const aliases = ref('')
 const base = ref(0)
 const error = ref('')
+const notice = ref('')
 const merging = ref(false)
 const target = ref('')
 const preview = shallowRef<MergePreview>()
@@ -32,11 +40,12 @@ const heading = computed(()=>merging.value ? '合并知识点' : original.value 
 const hasSource = computed(()=>draft.value?.bindings.some(b=>b.state==='ok'))
 const stale = computed(()=>version.value!==base.value && editing.value)
 
-async function open(point?:KnowledgePoint,merge=false) {
+async function open(point?:KnowledgePoint,merge=false,seed?:PointSeed) {
   if (editing.value || pending.value || busy.value) return
   original.value = point
   draft.value = point ? structuredClone(point) : {
-    id:crypto.randomUUID(),name:'',aliases:[],question:'',lit:false,home:null,bindings:[],references:[],visits:null,
+    id:crypto.randomUUID(),name:seed?.name ?? '',aliases:[],question:'',lit:false,
+    home:seed?.home ?? null,bindings:seed?.bindings ? structuredClone(seed.bindings) : [],references:[],visits:null,
   }
   for (const link of draft.value.references) link.evidence ??= null
   aliases.value = point?.aliases.join('\n') ?? ''
@@ -46,6 +55,7 @@ async function open(point?:KnowledgePoint,merge=false) {
   merging.value = merge
   preview.value = undefined
   target.value = error.value = ''
+  notice.value = point ? '' : (seed?.notice ?? '')
   editing.value = true
   emit('active',true)
   await nextTick()
@@ -164,7 +174,7 @@ async function save() {
     <form v-if="draft" v-show="!confirming" class="card" @submit.prevent="save">
       <button class="icon close" type="button" aria-label="关闭知识点编辑" :disabled="busy" @click="requestClose"><X/></button>
       <h2>{{ heading }}</h2>
-      <fieldset :disabled="busy">
+      <div class="fields"><fieldset :disabled="busy">
         <template v-if="merging">
           <p>将「{{ draft.name }}」并入另一个知识点。保留目标的灰亮状态、原文依据和访问记录。合并后不能直接撤销。</p>
           <label>并入目标
@@ -185,6 +195,7 @@ async function save() {
           <button v-if="error && target && !stale" type="button" @click="review">重新核对</button>
         </template>
         <template v-else>
+          <p v-if="notice" class="seed-notice">{{ notice }}</p>
           <label>名称<input ref="nameInput" v-model="draft.name" aria-label="知识点名称" autofocus required maxlength="120" placeholder="例如：HTTPS 身份验证"></label>
           <label>问题或线索<input v-model="draft.question" maxlength="500" placeholder="还有哪一步没想通？"></label>
           <label>学科归属
@@ -228,7 +239,7 @@ async function save() {
             </select>
           </div>
         </template>
-      </fieldset>
+      </fieldset></div>
       <p v-if="error || stale" role="alert">{{ error }}{{ stale ? ' 知识点已更新，已保留填写内容。请核对后重新打开。' : '' }}</p>
       <div class="row">
         <button type="button" @click="close" :disabled="busy">取消</button>
@@ -242,9 +253,10 @@ async function save() {
 
 <style scoped>
 dialog { width:min(580px,94vw); background:var(--mc-paper,white) }
-.card { max-width:none; max-height:88dvh; background:inherit }
-form.card { display:flex; flex-direction:column }
-fieldset { border:0; padding:4px 7px; margin:0 -7px; min-width:0; min-height:0; overflow:auto }
+.card { max-width:none; max-height:88dvh; box-sizing:border-box; background:inherit }
+form.card { display:flex; flex-direction:column; overflow:hidden }
+.fields { flex:1 1 auto; min-height:0; overflow:auto; margin:0 -7px; padding:4px 7px }
+fieldset { border:0; padding:0; margin:0; min-width:0 }
 label, strong, summary { font-weight:550; font-size:13px; color:var(--ink) }
 label, strong { display:block }
 label + label, details { margin-top:12px }
@@ -266,5 +278,6 @@ small,.source { color:var(--muted); overflow-wrap:anywhere }
 .summary { border-radius:9px; padding:12px; background:var(--sidebar); margin:12px 0; overflow-wrap:anywhere }
 .summary p { margin:5px 0 0 }
 .summary svg { vertical-align:middle }
+.seed-notice { margin:0 0 10px; padding:7px 10px; border-radius:7px; background:var(--pale); color:var(--accent); font-size:13px; line-height:1.6 }
 [role=alert] { color:#ad4a24; margin-top:10px }
 </style>

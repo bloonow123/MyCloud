@@ -237,7 +237,7 @@ fn purged_notes_round_trip_in_v6_snapshot_and_reject_overlap_or_empty_v6() -> Ch
     assert!(!v5_dir.path().join("purged.json").exists());
     let v5_copy = tempdir()?;
     let restored_v5 = materialize(v5_dir.path(), v5_copy.path())?;
-    assert_eq!(restored_v5.version, 6);
+    assert_eq!(restored_v5.version, 7);
 
     // Purging a page switches snapshot canonically to schema 6 with purged.json.
     ws.change_tree(serde_json::from_value(json!({
@@ -294,6 +294,107 @@ fn purged_notes_round_trip_in_v6_snapshot_and_reject_overlap_or_empty_v6() -> Ch
         m.state
             .tables
             .insert("purged.json".into(), digest(bad.as_bytes()));
+        m.digest = m.state.hash()?;
+        fs::write(file, serde_json::to_vec(&m)?)?;
+        assert!(verify(tampered.path()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn map_islands_round_trip_in_v7_snapshot_and_reject_invalid_depth_or_empty_v7() -> Checked<()> {
+    let source = tempdir()?;
+    let mut ws = Workspace::create(source.path(), false)?;
+    ws.change_tree(serde_json::from_value(json!({
+        "library":ws.id,"action":"create","requestId":key(20),"base":1,"parent":null,"title":"数学"
+    }))?)
+    .unwrap();
+    let math = ws
+        .pages()?
+        .into_iter()
+        .find(|p| p.title == "数学")
+        .unwrap()
+        .id;
+    ws.change_tree(serde_json::from_value(json!({
+        "library":ws.id,"action":"create","requestId":key(21),"base":2,"parent":math,"title":"数值分析"
+    }))?)
+    .unwrap();
+    let num = ws
+        .pages()?
+        .into_iter()
+        .find(|p| p.title == "数值分析")
+        .unwrap()
+        .id;
+    ws.change_tree(serde_json::from_value(json!({
+        "library":ws.id,"action":"create","requestId":key(22),"base":3,"parent":num,"title":"浮点数"
+    }))?)
+    .unwrap();
+    let fp = ws
+        .pages()?
+        .into_iter()
+        .find(|p| p.title == "浮点数")
+        .unwrap()
+        .id;
+
+    // Pin depth-2 page -> auto-pins depth-1 parent -> canonical v7 snapshot with islands.json (no purged.json).
+    ws.change_tree(serde_json::from_value(json!({
+        "library":ws.id,"action":"island","requestId":key(23),"base":4,"id":num,"pinned":true
+    }))?)
+    .unwrap();
+
+    let v7_dir = tempdir()?;
+    let info = export(&ws, v7_dir.path(), &ws.id)?;
+    let v7_manifest: Manifest = serde_json::from_slice(&fs::read(v7_dir.path().join(MANIFEST))?)?;
+    assert_eq!(v7_manifest.state.schema, 7);
+    assert!(v7_dir.path().join("islands.json").exists());
+    assert!(!v7_dir.path().join("purged.json").exists());
+    assert_eq!(verify(v7_dir.path())?, info);
+
+    let copy = tempdir()?;
+    let restored = materialize(v7_dir.path(), copy.path())?;
+    let restored_pages = restored.pages()?;
+    assert!(restored_pages.iter().find(|p| p.id == math).unwrap().island);
+    assert!(restored_pages.iter().find(|p| p.id == num).unwrap().island);
+    assert!(!restored_pages.iter().find(|p| p.id == fp).unwrap().island);
+    let again = tempdir()?;
+    assert_eq!(export(&restored, again.path(), &ws.id)?, info);
+
+    // Also verify v7 with BOTH purged.json and islands.json present.
+    let del = organize::query(&mut ws, "organize.deletion", &json!({"id":"scratch"}))?;
+    ws.change_tree(serde_json::from_value(json!({
+        "library":ws.id,"action":"delete","requestId":key(24),"base":5,"id":"scratch",
+        "parent":null,"revision":del["revision"],"token":del["token"]
+    }))?)
+    .unwrap();
+    let purge = organize::query(&mut ws, "organize.purge", &json!({"id":"scratch"}))?;
+    ws.change_tree(serde_json::from_value(json!({
+        "library":ws.id,"action":"purge","requestId":key(25),"base":6,"id":"scratch",
+        "revision":purge["revision"],"token":purge["token"]
+    }))?)
+    .unwrap();
+    let both_dir = tempdir()?;
+    let both_info = export(&ws, both_dir.path(), &ws.id)?;
+    let both_manifest: Manifest =
+        serde_json::from_slice(&fs::read(both_dir.path().join(MANIFEST))?)?;
+    assert_eq!(both_manifest.state.schema, 7);
+    assert!(both_dir.path().join("islands.json").exists());
+    assert!(both_dir.path().join("purged.json").exists());
+    assert_eq!(verify(both_dir.path())?, both_info);
+
+    // Reject empty islands.json, depth-3 island, and orphan depth-2 island without parent.
+    for bad in [
+        "[\n\n]\n".to_owned(),
+        format!("[\n{{\"note\":\"{math}\"}},\n{{\"note\":\"{num}\"}},\n{{\"note\":\"{fp}\"}}\n]\n"),
+        format!("[\n{{\"note\":\"{num}\"}}\n]\n"),
+    ] {
+        let tampered = tempdir()?;
+        export(&ws, tampered.path(), &ws.id)?;
+        fs::write(tampered.path().join("islands.json"), &bad)?;
+        let file = tampered.path().join(MANIFEST);
+        let mut m: Manifest = serde_json::from_slice(&fs::read(&file)?)?;
+        m.state
+            .tables
+            .insert("islands.json".into(), digest(bad.as_bytes()));
         m.digest = m.state.hash()?;
         fs::write(file, serde_json::to_vec(&m)?)?;
         assert!(verify(tampered.path()).is_err());

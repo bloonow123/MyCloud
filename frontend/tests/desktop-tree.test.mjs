@@ -186,3 +186,30 @@ test('desktop tree: move helper and purge receipt reconcile cleanly',async t=>{
   assert.equal(tree.pending.value,undefined)
   assert.equal(storage.size,0)
 })
+
+test('desktop tree: setIsland submits island action and reconciles lost receipt cleanly',async t=>{
+  let notes=[{...page('root'),island:false},{...page('child','root'),island:false}]
+  let current={...snapshot,treeVersion:1,notes}
+  let dropOnce=true
+  const {tree,writes,storage}=await setup(t,(cmd,request)=>{
+    if (cmd==='read_tree') return current
+    if (cmd==='change_tree' && request.action==='island') {
+      notes=[{...page('root'),island:true},{...page('child','root'),island:request.pinned}]
+      current={...snapshot,treeVersion:request.base+1,notes}
+      if (dropOnce) { dropOnce=false; throw {kind:'unknown',message:'回执丢失'} }
+      return receipt(request)
+    }
+    if (cmd==='lookup_tree') return receipt(request)
+    return current
+  },current)
+  assert.equal(await tree.setIsland('child',true),undefined)
+  assert.equal(writes.length,1)
+  assert.deepEqual(writes[0],{action:'island',id:'child',pinned:true,base:1,library:'a',requestId:writes[0].requestId})
+  assert.ok(tree.pending.value)
+  const reconciled=await tree.submit()
+  assert.equal(reconciled.id,'child')
+  assert.equal(tree.pending.value,undefined)
+  assert.equal(storage.size,0)
+  assert.equal(tree.byId.value.get('root').island,true)
+  assert.equal(tree.byId.value.get('child').island,true)
+})

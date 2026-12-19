@@ -27,8 +27,10 @@ function verify(layout, count) {
   checkBoxes(groups)
   const slots=new Set()
   const byRoot=new Map(regions.map(r=>[r.id,r]))
+  const byGroup=new Map(groups.map(g=>[g.id,g]))
   for (const g of groups) {
     const parent=byRoot.get(g.region)
+    assert.ok(parent)
     assert.ok(parent.left<g.left && parent.right>g.right && parent.top<g.top && parent.bottom>g.bottom)
     for (const id of g.members) {
       const p=dots.get(id)
@@ -37,6 +39,21 @@ function verify(layout, count) {
       assert.ok(Math.min(p.x-g.left,g.right-p.x,p.y-g.top,g.bottom-p.y)>=40)
       slots.add(p.x+','+p.y)
     }
+  }
+  for (const [id,p] of dots) {
+    if (p.group!==null) {
+      assert.ok(byGroup.has(p.group))
+      continue
+    }
+    const parent=byRoot.get(p.region)
+    assert.ok(parent)
+    assert.ok(parent.left<p.x && p.x<parent.right && parent.top<p.y && p.y<parent.bottom)
+    for (const g of groups) {
+      if (g.region!==p.region) continue
+      assert.ok(p.x<g.left || p.x>g.right || p.y<g.top || p.y>g.bottom,
+                'root-direct point '+id+' overlaps group '+g.id)
+    }
+    slots.add(p.x+','+p.y)
   }
   assert.equal(slots.size,count)
   for (const r of regions) {
@@ -57,8 +74,10 @@ test('map layout: one home, fall back to the first valid binding or an unassigne
   assert.equal(graph.dots.get('automatic').region,'science')
   assert.equal(graph.dots.get('assigned').group,'design')
   assert.equal(graph.dots.get('root').region,'science')
-  assert.notEqual(graph.dots.get('root').group,'math')
+  assert.equal(graph.dots.get('root').group,null)
+  assert.deepEqual(graph.groups.map(g=>g.id).sort(),['design','math'])
   assert.equal(graph.dots.get('unknown').region,graph.dots.get('lost').region)
+  assert.equal(graph.dots.get('unknown').group,null)
   assert.equal(graph.regions.length,3)
   const single=layoutPoints([points[0]],tree)
   assert.deepEqual(position(single,'automatic'),[single.regions[0].x,single.regions[0].y])
@@ -155,4 +174,39 @@ test('map layout: repeated growth reuses vacated space instead of stretching the
   const footprint=graph=>Math.max(...graph.regions.map(r=>r.right))*Math.max(...graph.regions.map(r=>r.bottom))
   // A loose fragmentation bound, not a browser timing or exact-coordinate test.
   assert.ok(footprint(layout)<4*footprint(layoutPoints(points,tree)))
+})
+
+test('map layout: pinned empty level-1 and level-2 pages appear as zero-member islands',()=>{
+  const pages=[
+    {id:'physics',title:'物理',parent:null,position:1,revision:1,island:true},
+    {id:'optics',title:'光学',parent:'physics',position:1,revision:1,island:true},
+    {id:'lenses',title:'透镜',parent:'optics',position:1,revision:1,island:true},
+    {id:'history',title:'历史',parent:null,position:2,revision:1,island:true},
+    {id:'notes',title:'杂记',parent:null,position:3,revision:1,island:false},
+  ]
+  const byId=new Map(pages.map(p=>[p.id,p]))
+  const pinnedTree={
+    notes:{value:pages},
+    path(id) {
+      const chain=[]
+      let cur=byId.get(id)
+      while (cur) { chain.unshift(cur); cur=cur.parent ? byId.get(cur.parent) : undefined }
+      return chain
+    },
+  }
+  const empty=layoutPoints([],pinnedTree)
+  verify(empty,0)
+  assert.deepEqual(empty.regions.map(r=>r.id).sort(),['history','physics'])
+  assert.deepEqual(empty.groups.map(g=>g.id),['optics'])
+  assert.equal(empty.regions.every(r=>r.members.length===0 && r.pinned),true)
+  assert.equal(empty.groups[0].members.length,0)
+  assert.equal(empty.groups[0].pinned,true)
+
+  const populated=layoutPoints([point('p1','physics'),point('p2','optics')],pinnedTree,empty)
+  verify(populated,2)
+  assert.equal(populated.dots.get('p1').region,'physics')
+  assert.equal(populated.dots.get('p1').group,null)
+  assert.equal(populated.dots.get('p2').region,'physics')
+  assert.equal(populated.dots.get('p2').group,'optics')
+  assert.deepEqual(populated.groups.map(g=>g.id),['optics'])
 })

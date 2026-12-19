@@ -761,3 +761,129 @@ fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Check
     }
     Ok(())
 }
+
+#[test]
+fn islands_pin_unpin_follow_hierarchy_moves_trash_restore_and_purge() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), false)?;
+    let root_a = add(&mut ws, 1, None, "数学");
+    let root_b = add(&mut ws, 2, None, "计算机");
+    let child_a = add(&mut ws, 3, Some(&root_a), "数值分析");
+    let grand = add(&mut ws, 4, Some(&child_a), "浮点数");
+
+    let is_island = |ws: &Workspace, id: &str| -> bool {
+        ws.pages()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .island
+    };
+
+    // Depth-3 page cannot be pinned as an island.
+    assert!(
+        ws.change_tree(command(
+            &ws,
+            10,
+            json!({"action":"island","id":grand,"pinned":true})
+        ))
+        .is_err()
+    );
+
+    // Pinning depth-2 page auto-pins its depth-1 parent, and replay is idempotent.
+    let pin_req = command(
+        &ws,
+        11,
+        json!({"action":"island","id":child_a,"pinned":true}),
+    );
+    let pin_replay = serde_json::to_value(&pin_req)?;
+    let receipt = ws.change_tree(pin_req).unwrap();
+    assert_eq!(
+        ws.change_tree(serde_json::from_value(pin_replay)?).unwrap(),
+        receipt
+    );
+    assert!(is_island(&ws, &root_a));
+    assert!(is_island(&ws, &child_a));
+    assert!(!is_island(&ws, &root_b));
+
+    // Moving pinned root_a under root_b makes root_a depth-2 (auto-pins root_b) and clears now-depth-3 child_a.
+    ws.change_tree(command(
+        &ws,
+        12,
+        json!({"action":"move","id":root_a,"parent":root_b,"before":null}),
+    ))
+    .unwrap();
+    assert!(is_island(&ws, &root_b));
+    assert!(is_island(&ws, &root_a));
+    assert!(!is_island(&ws, &child_a));
+
+    // Moving pinned root_a back to root keeps it pinned as a mother island; unpinning root_b clears nothing else.
+    ws.change_tree(command(
+        &ws,
+        13,
+        json!({"action":"move","id":root_a,"parent":null,"before":null}),
+    ))
+    .unwrap();
+    assert!(is_island(&ws, &root_a));
+    assert!(is_island(&ws, &root_b));
+
+    // Pin child_a again, then unpin root_a -> clears root_a AND its active pinned child_a.
+    ws.change_tree(command(
+        &ws,
+        14,
+        json!({"action":"island","id":child_a,"pinned":true}),
+    ))
+    .unwrap();
+    assert!(is_island(&ws, &child_a));
+    ws.change_tree(command(
+        &ws,
+        15,
+        json!({"action":"island","id":root_a,"pinned":false}),
+    ))
+    .unwrap();
+    assert!(!is_island(&ws, &root_a));
+    assert!(!is_island(&ws, &child_a));
+
+    // Pin root_b, move to trash, restore to depth 2 under root_a -> restored as island and auto-pins root_a.
+    let del_b = removal(&mut ws, &root_b, None)?;
+    ws.change_tree(command(&ws, 16, del_b)).unwrap();
+    ws.change_tree(command(
+        &ws,
+        17,
+        json!({"action":"restore","id":root_b,"title":"计算机","parent":root_a}),
+    ))
+    .unwrap();
+    assert!(is_island(&ws, &root_b));
+    assert!(is_island(&ws, &root_a));
+
+    // Move pinned root_b to trash again and restore to depth 3 under child_a -> clears its island flag.
+    let del_b2 = removal(&mut ws, &root_b, None)?;
+    ws.change_tree(command(&ws, 18, del_b2)).unwrap();
+    ws.change_tree(command(
+        &ws,
+        19,
+        json!({"action":"restore","id":root_b,"title":"计算机","parent":child_a}),
+    ))
+    .unwrap();
+    assert!(!is_island(&ws, &root_b));
+
+    // Pinning and purging a page clears map_islands cleanly without FK errors.
+    ws.change_tree(command(
+        &ws,
+        20,
+        json!({"action":"island","id":"scratch","pinned":true}),
+    ))
+    .unwrap();
+    let del_s = removal(&mut ws, "scratch", None)?;
+    ws.change_tree(command(&ws, 21, del_s)).unwrap();
+    let purge_s = purge_command(&mut ws, 22, "scratch")?;
+    ws.change_tree(purge_s).unwrap();
+    assert!(
+        !ws.db
+            .prepare("SELECT 1 FROM map_islands WHERE note='scratch'")?
+            .exists([])?
+    );
+    drop(ws);
+    Workspace::open(dir.path(), None)?;
+    Ok(())
+}

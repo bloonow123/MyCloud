@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowUpRight, Clock3, FileText, GitMerge, Link2, Network, Pe
 import { desktopCall, desktopLibrary } from './desktop/api'
 import PointDialog from './PointDialog.vue'
 import PointMap from './PointMap.vue'
+import type { Area } from './mapLayout'
 import ReferenceDialog from './ReferenceDialog.vue'
 import { bindingLabel, sameSource, type Binding, type PointState } from './points'
 import type { Citation, Layer } from './citations'
@@ -18,6 +19,8 @@ const props = defineProps<{model:PointState; tree:MapTree; visible:boolean; sele
 const emit = defineEmits<{active:[active:boolean];back:[]; select:[id?:string]; read:[binding:Binding]; document:[hit:Destination]; repaired:[]}>()
 const {points,byId,version,busy,pending,retry,warning} = props.model
 const current = computed(()=>byId.value.get(props.selected ?? ''))
+const selectedArea = shallowRef<Area>()
+const hasPinnedIslands = computed(()=>props.tree.notes.value.some(n=>n.island))
 const showList = ref(false)
 const {query,limit,hits,status,matches,local,shown} = useMapSearch(props.model,()=>props.visible)
 const map = ref<InstanceType<typeof PointMap>>()
@@ -40,9 +43,17 @@ const snippet = computed(()=>{
   // An explicitly chosen source must never fall back to a different one.
   return current.value.bindings.find(b=>b.state==='ok' && (!preview.value || sameSource(b,preview.value)))
 })
-watch(()=>props.selected,()=>{
+watch(()=>props.selected,(id)=>{
   preview.value=undefined
   showList.value=false
+  if (id) selectedArea.value=undefined
+})
+watch(()=>props.tree.notes.value,(list)=>{
+  const area=selectedArea.value
+  if (!area) return
+  const page=list.find(p=>p.id===area.id)
+  if (!page) { selectedArea.value=undefined; return }
+  if (page.title!==area.name) selectedArea.value={...area,name:page.title}
 })
 watch([current,snippet,desktopLibrary,()=>props.visible],async ([point,binding,library,visible],_,cleanup)=>{
   excerpt.value=excerptIssue.value=''
@@ -119,8 +130,23 @@ defineExpose({focus})
 function choose(id?:string) {
   showList.value=false
   message.value=''
+  if (id) selectedArea.value=undefined
   if (id && id===props.selected) map.value?.reveal(id)
   emit('select',id)
+}
+function chooseArea(area:Area|undefined) {
+  showList.value=false
+  message.value=''
+  if (area && area.id!=='@unassigned' && props.tree.byId.value.has(area.id)) {
+    emit('select')
+    selectedArea.value=area
+  } else {
+    selectedArea.value=undefined
+  }
+}
+function openAreaPage(area:Area) {
+  const page=props.tree.byId.value.get(area.id)
+  if (page) emit('document',{id:page.id,revision:page.revision})
 }
 function saved(id:string) {
   query.value=''
@@ -191,8 +217,8 @@ function repaired() {
       <button @click="emit('back')"><ArrowLeft/>返回笔记</button>
       <div class="brandmark"><Network/>知识云图</div>
       <span class="counts">{{ points.length }} 个知识点 · {{ points.filter(p=>p.lit).length }} 个已点亮</span>
-      <button v-if="current && showList" class="panel-toggle" @click="showList=false"><FileText/>查看详情</button>
-      <button v-else-if="current" class="panel-toggle" @click="focus"><Search/>知识点列表</button>
+      <button v-if="(current || selectedArea) && showList" class="panel-toggle" @click="showList=false"><FileText/>查看详情</button>
+      <button v-else-if="current || selectedArea" class="panel-toggle" @click="focus"><Search/>知识点列表</button>
       <button class="icon" aria-label="刷新云图" title="刷新云图" :disabled="loading || busy" @click="reload"><RefreshCw/></button>
       <button class="primary" :disabled="locked" @click="edit?.open()"><Plus/>新建知识点</button>
     </div>
@@ -225,9 +251,9 @@ function repaired() {
         </div>
       </div>
       <div class="map">
-        <PointMap ref="map" :points="points" :selected="selected" :tree="tree" :matches="matches"
-          :local-count="local?.size || 0" @select="choose" @level="layer=$event" @trace="edges=>trace?.open(edges)"/>
-        <div v-if="!points.length" class="empty-map">
+        <PointMap ref="map" :points="points" :selected="selected" :selected-area="selectedArea?.id" :tree="tree" :matches="matches"
+          :local-count="local?.size || 0" @select="choose" @select-area="chooseArea" @level="layer=$event" @trace="edges=>trace?.open(edges)"/>
+        <div v-if="!points.length && !hasPinnedIslands" class="empty-map">
           <template v-if="loading || error">{{ loading?'正在读取知识点…':'暂时无法读取知识点' }}</template>
           <template v-else>
             <Network/>
@@ -282,6 +308,19 @@ function repaired() {
         <div v-if="current.visits" class="stats">
           <div><Clock3/>{{ current.visits.count }} 次访问 · 约 {{ current.visits.seconds }} 秒</div>
           <small>最近访问 {{ current.visits.lastAt.slice(0,16) }}</small>
+        </div>
+      </div>
+      <div v-else-if="selectedArea" class="details" :key="'area-'+selectedArea.id" aria-label="岛屿详情">
+        <div class="line">
+          <span>{{ selectedArea.id===selectedArea.region ? '领域母岛' : '方向子岛' }} · {{ selectedArea.members.length ? selectedArea.members.length+' 个知识点' : '空岛' }}</span>
+          <button class="icon" aria-label="关闭详情" @click="selectedArea=undefined"><X/></button>
+        </div>
+        <h2>{{ selectedArea.name }}</h2>
+        <p class="sub">{{ tree.path(selectedArea.id).map(n=>n.title).join(' / ') }}</p>
+        <p class="question">这个岛还没有知识点。你可以直接在此岛新建知识点，或在对应页面中写作后从正文收为知识点。</p>
+        <div class="actions">
+          <button :disabled="locked" @click="edit?.open(undefined,false,{home:selectedArea.id})"><Plus/>在此岛新建知识点</button>
+          <button @click="openAreaPage(selectedArea)"><ArrowUpRight/>打开对应页面</button>
         </div>
       </div>
     </div>

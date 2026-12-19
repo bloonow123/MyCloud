@@ -4,6 +4,7 @@ export type Page = {
   parent: string | null
   position: number
   revision: number
+  island?: boolean
 }
 export type Change =
   | { action: 'create'; parent: string | null; title: string }
@@ -13,5 +14,6 @@ export type Change =
   | { action: 'restore'; id: string; title: string; parent: string | null }
   | { action: 'extract'; id: string; revision: number; start: number; title: string; token: string }
   | { action: 'purge'; id: string; revision: number; token: string }
+  | { action: 'island'; id: string; pinned: boolean }
 
 export type PageTreeState = ReturnType<typeof import('./desktop/tree').useDesktopTree>

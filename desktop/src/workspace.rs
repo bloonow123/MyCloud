@@ -10,7 +10,7 @@ use std::{
 const DB: &str = "mycloud.sqlite3";
 const LOCK: &str = ".writer";
 const APPLICATION: i64 = 0x4d434c44; // MCLD, distinct from the Web and D1 libraries.
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 const V1: &str = "
     CREATE TABLE library(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL
@@ -73,6 +73,12 @@ fn upgrade_v5(tx: &rusqlite::Transaction<'_>) -> Checked<()> {
 
 fn upgrade_v6(tx: &rusqlite::Transaction<'_>) -> Checked<()> {
     tx.execute_batch(crate::organize::SCHEMA_V6)?;
+    tx.pragma_update(None, "user_version", 6)?;
+    Ok(())
+}
+
+fn upgrade_v7(tx: &rusqlite::Transaction<'_>) -> Checked<()> {
+    tx.execute_batch(crate::organize::SCHEMA_V7)?;
     tx.pragma_update(None, "user_version", VERSION)?;
     Ok(())
 }
@@ -85,6 +91,7 @@ pub(crate) fn empty_schema(tx: &rusqlite::Transaction<'_>, root: &Path) -> Check
     upgrade_v4(tx, root)?;
     upgrade_v5(tx)?;
     upgrade_v6(tx)?;
+    upgrade_v7(tx)?;
     Ok(())
 }
 
@@ -287,6 +294,23 @@ pub(crate) fn inspect(db: &Connection) -> Checked<(i64, String)> {
     {
         return Err("已彻底删除记录与现存页面冲突".into());
     }
+    if result.0 >= 7 {
+        db.prepare("SELECT note FROM map_islands LIMIT 0")?;
+        if db
+            .prepare(
+                "SELECT 1 FROM map_islands m
+                 JOIN notes n ON n.id=m.note
+                 LEFT JOIN notes p ON p.id=n.parent
+                 WHERE n.deleted_at IS NULL AND (
+                     (n.parent IS NOT NULL AND (p.id IS NULL OR p.deleted_at IS NOT NULL OR p.parent IS NOT NULL))
+                     OR (n.parent IS NOT NULL AND NOT EXISTS(SELECT 1 FROM map_islands mp WHERE mp.note=n.parent))
+                 ) LIMIT 1",
+            )?
+            .exists([])?
+        {
+            return Err("云图岛屿记录与页面层级不一致".into());
+        }
+    }
     Ok(result)
 }
 
@@ -318,6 +342,7 @@ fn initialize(root: &Path, examples: bool) -> Checked<()> {
     upgrade_v4(&tx, root)?;
     upgrade_v5(&tx)?;
     upgrade_v6(&tx)?;
+    upgrade_v7(&tx)?;
     sync_dir(&notes)?;
     tx.commit()?;
     drop(db);
@@ -384,7 +409,10 @@ impl Workspace {
             if version < 5 {
                 upgrade_v5(&tx)?;
             }
-            upgrade_v6(&tx)?;
+            if version < 6 {
+                upgrade_v6(&tx)?;
+            }
+            upgrade_v7(&tx)?;
             if inspect(&tx)? != (VERSION, workspace.id.clone()) {
                 return Err("升级后的工作区校验失败".into());
             }
@@ -813,6 +841,44 @@ mod tests {
             .unwrap()?
             .path();
         assert_eq!(inspect(&connect(&snapshot)?)?, (5, id));
+        Ok(())
+    }
+
+    #[test]
+    fn v6_is_upgraded_to_v7_with_backup_and_preserves_purged_notes() -> Checked<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("migrate6");
+        let id = legacy(&root)?;
+        let mut db = connect(&root.join(DB))?;
+        let tx = db.transaction()?;
+        tx.execute_batch(V2)?;
+        tx.execute_batch(V3)?;
+        upgrade_v4(&tx, &root)?;
+        upgrade_v5(&tx)?;
+        upgrade_v6(&tx)?;
+        tx.execute(
+            "INSERT INTO purged_notes(id,purged_at) VALUES('gone','2026-12-19 10:00:00.000')",
+            [],
+        )?;
+        tx.commit()?;
+        drop(db);
+        let ws = Workspace::open(&root, None)?;
+        assert_eq!(ws.id, id);
+        assert_eq!(ws.version, VERSION);
+        assert!(
+            ws.db
+                .prepare("SELECT 1 FROM purged_notes WHERE id='gone'")?
+                .exists([])?
+        );
+        assert!(ws.pages()?.iter().all(|p| !p.island));
+        let snapshot = dir
+            .path()
+            .join("migrate6.backups")
+            .read_dir()?
+            .next()
+            .unwrap()?
+            .path();
+        assert_eq!(inspect(&connect(&snapshot)?)?, (6, id));
         Ok(())
     }
 }

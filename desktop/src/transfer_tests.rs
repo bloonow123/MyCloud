@@ -415,3 +415,95 @@ fn interrupted_remote_purge_receive_resumes_across_file_deletions() -> Checked<(
     }
     Ok(())
 }
+
+#[test]
+fn receiving_remote_island_changes_updates_local_islands_cleanly() -> Checked<()> {
+    let root = tempdir()?;
+    let a_dir = root.path().join("A");
+    let b_dir = root.path().join("B");
+    fs::create_dir(&a_dir)?;
+    fs::create_dir(&b_dir)?;
+    let mut remote = Workspace::create(&a_dir, false)?;
+    remote
+        .change_tree(serde_json::from_value(json!({
+            "library":remote.id,"action":"create","requestId":Uuid::from_u128(201).to_string(),
+            "base":1,"parent":null,"title":"数学"
+        }))?)
+        .unwrap();
+    let math = remote
+        .pages()?
+        .into_iter()
+        .find(|p| p.title == "数学")
+        .unwrap()
+        .id;
+    remote
+        .change_tree(serde_json::from_value(json!({
+            "library":remote.id,"action":"create","requestId":Uuid::from_u128(202).to_string(),
+            "base":2,"parent":math,"title":"线性代数"
+        }))?)
+        .unwrap();
+    let la = remote
+        .pages()?
+        .into_iter()
+        .find(|p| p.title == "线性代数")
+        .unwrap()
+        .id;
+
+    let seed = tempdir()?;
+    let seed_info = archive::export(&remote, seed.path(), &remote.id)?;
+    let mut local = archive::materialize(seed.path(), &b_dir)?;
+    Checkpoint::read("a".repeat(40), &seed_info, seed.path())?.confirm(&local.db)?;
+    let lineage = remote.id.clone();
+    local
+        .db
+        .execute("UPDATE vault SET lineage=? WHERE singleton=1", [&lineage])?;
+
+    // Remote pins depth-2 island (auto-pins parent).
+    remote
+        .change_tree(serde_json::from_value(json!({
+            "library":remote.id,"action":"island","requestId":Uuid::from_u128(203).to_string(),
+            "base":3,"id":la,"pinned":true
+        }))?)
+        .unwrap();
+    let stage1 = Builder::new()
+        .prefix(".receive-")
+        .rand_bytes(16)
+        .tempdir_in(vault::backup_dir(&local)?)?;
+    let info1 = archive::export(&remote, stage1.path(), &lineage)?;
+    Incoming {
+        library: local.id.clone(),
+        dir: stage1,
+        previous: "a".repeat(40),
+        head: "b".repeat(40),
+        info: info1,
+    }
+    .apply(&mut local)?;
+    assert!(local.pages()?.iter().find(|p| p.id == math).unwrap().island);
+    assert!(local.pages()?.iter().find(|p| p.id == la).unwrap().island);
+
+    // Remote unpins mother island (clears child too) -> local mirrors cleanly back to v5 snapshot.
+    remote
+        .change_tree(serde_json::from_value(json!({
+            "library":remote.id,"action":"island","requestId":Uuid::from_u128(204).to_string(),
+            "base":4,"id":math,"pinned":false
+        }))?)
+        .unwrap();
+    let stage2 = Builder::new()
+        .prefix(".receive-")
+        .rand_bytes(16)
+        .tempdir_in(vault::backup_dir(&local)?)?;
+    let info2 = archive::export(&remote, stage2.path(), &lineage)?;
+    Incoming {
+        library: local.id.clone(),
+        dir: stage2,
+        previous: "b".repeat(40),
+        head: "c".repeat(40),
+        info: info2,
+    }
+    .apply(&mut local)?;
+    assert!(!local.pages()?.iter().find(|p| p.id == math).unwrap().island);
+    assert!(!local.pages()?.iter().find(|p| p.id == la).unwrap().island);
+    drop(local);
+    Workspace::open(&b_dir, None)?;
+    Ok(())
+}

@@ -530,6 +530,9 @@ pub fn resume(ws: &mut Workspace) -> Checked<()> {
         DELETE FROM anchors; DELETE FROM notes; DELETE FROM assets; DELETE FROM visits;
         DELETE FROM purged_notes;",
     )?;
+    if ws.version >= 7 {
+        tx.execute("DELETE FROM map_islands", [])?;
+    }
     for id in &incoming_purged {
         tx.execute(
             "DELETE FROM operations WHERE note=? AND pending IS NULL",

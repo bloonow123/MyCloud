@@ -2,12 +2,12 @@
 import { QMenu } from 'quasar'
 import {
   Bold, Braces, ChevronDown, Copy, FilePlus2, Heading1, Heading2, ImagePlus, Italic, Link2,
-  List, ListTree, Plus, Quote, Redo2, Search, Sigma, Table2, Undo2,
+  List, ListTree, Network, Plus, Quote, Redo2, Search, Sigma, Table2, Undo2,
 } from '@lucide/vue'
 import type { Tool } from '../editor'
 
-defineProps<{treeBlocked:boolean}>()
-defineEmits<{run:[tool:Tool]; image:[]; reference:[]; child:[]; copy:[]; backlinks:[]}>()
+defineProps<{treeBlocked:boolean; hasSelection?:boolean}>()
+defineEmits<{run:[tool:Tool]; image:[]; reference:[]; collect:[]; child:[]; copy:[]; backlinks:[]}>()
 
 type Command = [Tool, string, typeof Bold]
 const format:Command[] = [
@@ -43,6 +43,9 @@ const insert:Command[] = [['block','代码块',Braces], ['math','公式',Sigma],
     </button>
     <span class="split"></span>
     <button class="reference" aria-label="插入引用" title="插入引用（输入 [[）" @click="$emit('reference')"><Link2/>引用</button>
+    <button class="collect" aria-label="收为知识点" :title="hasSelection ? '将选中内容收为知识点' : '将整页收为知识点'" @click="$emit('collect')">
+      <Network/><span>收为知识点</span>
+    </button>
     <button class="icon" aria-label="新建子页面并插入链接" title="新建子页面并插入链接" :disabled="treeBlocked"
       @click="$emit('child')"><FilePlus2/></button>
     <button class="icon" aria-label="复制引用" title="复制引用" @click="$emit('copy')"><Copy/></button>
@@ -63,6 +66,8 @@ const insert:Command[] = [['block','代码块',Braces], ['math','公式',Sigma],
 .tools .split { background:var(--line); margin-inline:5px }
 .tools .reference { color:var(--mc-citation); background:#f7ebe4; padding-inline:9px; font-weight:600 }
 .tools .reference:hover { background:#f4dfd5; color:#932e20 }
+.tools .collect { color:var(--accent); background:var(--pale); padding-inline:9px; font-weight:600 }
+.tools .collect:hover { background:#cbe7dc; color:#0d584f }
 .tools .find { margin-left:auto }
 .blocks { display:flex; gap:inherit }
 .compact { display:none; padding-inline:7px; gap:4px }
@@ -71,6 +76,8 @@ const insert:Command[] = [['block','代码块',Braces], ['math','公式',Sigma],
 @container (max-width:740px) {
   .tools { padding-inline:10px; gap:1px }
   .tools .split { margin-inline:3px }
+  .tools .collect { padding-inline:6px }
+  .tools .collect span { display:none }
   .blocks { display:none }
   .compact { display:inline-flex }
 }

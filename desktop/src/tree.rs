@@ -64,6 +64,10 @@ enum Action {
         revision: i64,
         token: String,
     },
+    Island {
+        id: String,
+        pinned: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -104,6 +108,28 @@ fn close_gap(db: &Connection, id: &str) -> Checked<()> {
     Ok(())
 }
 
+fn normalize_islands(tx: &Connection) -> Checked<()> {
+    if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 7 {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM map_islands WHERE note IN (
+            SELECT n.id FROM notes n
+            JOIN notes p ON p.id=n.parent
+            WHERE n.deleted_at IS NULL AND p.parent IS NOT NULL
+        )",
+        [],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO map_islands(note)
+         SELECT n.parent FROM map_islands m
+         JOIN notes n ON n.id=m.note
+         WHERE n.deleted_at IS NULL AND n.parent IS NOT NULL",
+        [],
+    )?;
+    Ok(())
+}
+
 impl Change {
     fn identify(&self, ws: &Workspace) -> Checked<(TreeReceipt, String)> {
         if self.library != ws.id
@@ -121,6 +147,7 @@ impl Change {
             Action::Restore { id, .. } => ("restore", id.clone()),
             Action::Extract(_) => ("extract", format!("n{}", &hash[..32])),
             Action::Purge { id, .. } => ("purge", id.clone()),
+            Action::Island { id, .. } => ("island", id.clone()),
         };
         if !valid_id(&id) {
             return Err("页面标识无效".into());
@@ -175,6 +202,16 @@ impl Change {
             }
             (Action::Delete { parent, .. }, Some((_, _, false))) => (parent.as_deref(), None),
             (Action::Purge { .. }, Some((_, _, true))) => (None, None),
+            (Action::Island { .. }, Some((parent, _, false))) => {
+                if let Some(p) = parent
+                    && !db
+                        .prepare("SELECT 1 FROM notes WHERE id=? AND parent IS NULL AND deleted_at IS NULL")?
+                        .exists([p])?
+                {
+                    return Err("只有根页面和二级页面可以在云图中创建独立岛屿".into());
+                }
+                (None, None)
+            }
             (_, None) => return Err("原页面不存在".into()),
             _ => return Err("页面回收状态已变化".into()),
         };
@@ -255,16 +292,30 @@ impl Change {
                 close_gap(tx, id)?;
                 let pos = append_position(tx, parent.as_deref(), id)?;
                 organize::delete(tx, id, parent.as_deref(), pos)?;
+                normalize_islands(tx)?;
             }
             Action::Restore { parent, title, .. } => {
                 let pos = append_position(tx, parent.as_deref(), id)?;
                 organize::restore(tx, id, title.trim(), parent.as_deref(), pos)?;
+                normalize_islands(tx)?;
             }
             Action::Rename { title, .. } => {
                 tx.execute(
                     "UPDATE notes SET title=? WHERE id=?",
                     params![title.trim(), id],
                 )?;
+            }
+            Action::Island { pinned, .. } => {
+                if *pinned {
+                    tx.execute("INSERT OR IGNORE INTO map_islands(note) VALUES(?)", [id])?;
+                } else {
+                    tx.execute("DELETE FROM map_islands WHERE note=?", [id])?;
+                    tx.execute(
+                        "DELETE FROM map_islands WHERE note IN (SELECT id FROM notes WHERE parent=? AND deleted_at IS NULL)",
+                        [id],
+                    )?;
+                }
+                normalize_islands(tx)?;
             }
             Action::Move { parent, before, .. } => {
                 // Close the old gap first. For same-parent moves the destination
@@ -288,6 +339,7 @@ impl Change {
                     "UPDATE notes SET parent=?,position=? WHERE id=?",
                     params![parent, pos, id],
                 )?;
+                normalize_islands(tx)?;
             }
         }
         self.advance(tx)

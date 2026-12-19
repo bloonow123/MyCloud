@@ -18,8 +18,8 @@ export function connections(layout:Layout, layer:Layer) {
     for (const link of dot.point.references) {
       const target = layout.dots.get(link.target)
       if (!target || source===link.target) continue
-      const from = layer==='region' || layer==='group' ? dot[layer] : source
-      const to = layer==='region' || layer==='group' ? target[layer] : link.target
+      const from = layer==='region' ? dot.region : layer==='group' ? (dot.group ?? source) : source
+      const to = layer==='region' ? target.region : layer==='group' ? (target.group ?? link.target) : link.target
       const key = from+':'+to
       let edge = pairs.get(key)
       if (!edge) {

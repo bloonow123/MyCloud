@@ -41,6 +41,7 @@ pub struct Page {
     pub parent: Option<String>,
     pub position: i64,
     pub revision: i64,
+    pub island: bool,
 }
 
 #[derive(Deserialize)]
@@ -313,9 +314,13 @@ impl Workspace {
     }
 
     pub fn pages(&self) -> Checked<Vec<Page>> {
-        let mut stmt = self.db.prepare(
-            "SELECT id,title,parent,position,revision FROM notes WHERE deleted_at IS NULL ORDER BY parent,position,id",
-        )?;
+        let sql = if self.version >= 7 {
+            "SELECT n.id,n.title,n.parent,n.position,n.revision,EXISTS(SELECT 1 FROM map_islands m WHERE m.note=n.id)
+             FROM notes n WHERE n.deleted_at IS NULL ORDER BY n.parent,n.position,n.id"
+        } else {
+            "SELECT id,title,parent,position,revision,0 FROM notes WHERE deleted_at IS NULL ORDER BY parent,position,id"
+        };
+        let mut stmt = self.db.prepare(sql)?;
         let pages = stmt
             .query_map([], |r| {
                 Ok(Page {
@@ -324,6 +329,7 @@ impl Workspace {
                     parent: r.get(2)?,
                     position: r.get(3)?,
                     revision: r.get(4)?,
+                    island: r.get(5)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

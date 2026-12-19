@@ -3,7 +3,7 @@ import { computed, nextTick, onDeactivated, onUnmounted, reactive, ref, shallowR
 import { QMenu } from 'quasar'
 import {
   ArrowDown, ArrowUp, ChevronDown, ChevronRight, Ellipsis, FileText,
-  FolderInput, FolderOpen, Plus, RefreshCw, SquarePen, FileOutput, Trash2,
+  FolderInput, FolderOpen, MapPin, Network, Plus, RefreshCw, SquarePen, FileOutput, Trash2,
 } from '@lucide/vue'
 
 import type { Page } from './tree'
@@ -22,6 +22,8 @@ const emit = defineEmits<{
   move: [id: string]
   moveTo: [id: string, parent: string | null, before: string | null]
   reorder: [id: string, direction: -1 | 1]
+  island: [id: string, pinned: boolean]
+  collect: [id: string]
   organize: [mode:'extract'|'delete', id:string]
 }>()
 
@@ -345,6 +347,10 @@ onUnmounted(cancelDrag)
               <button :disabled="first" @click="emit('reorder', page.id, -1)"><ArrowUp/>上移</button>
               <button :disabled="last" @click="emit('reorder', page.id, 1)"><ArrowDown/>下移</button>
               <template v-if="allowOrganize">
+                <button v-if="depth <= 1" @click="emit('island', page.id, !page.island)">
+                  <MapPin/>{{ page.island ? '移出云图空岛' : depth === 0 ? '在云图创建母岛' : '在云图创建子岛' }}
+                </button>
+                <button @click="emit('collect', page.id)"><Network/>收为知识点</button>
                 <button @click="emit('organize','extract',page.id)"><FileOutput/>提取章节</button>
                 <button class="remove" @click="emit('organize','delete',page.id)"><Trash2/>删除页面</button>
               </template>

@@ -392,3 +392,189 @@ test('desktop: trash permanent delete blocks on point dependency or local draft 
   assert.equal(purges[0].revision,3)
   assert.equal(purges[0].token,'tok2')
 })
+
+test('desktop: sidebar pins level-1/2 islands, hides depth-3 toggle, and empty islands create points',async t=>{
+  const {p,click}=await workspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    let treeVersion=1, pointVersion=1
+    const pages=[
+      {id:'root',title:'物理',parent:null,position:1,revision:1,island:false},
+      {id:'child',title:'光学',parent:'root',position:1,revision:1,island:false},
+      {id:'leaf',title:'透镜',parent:'child',position:1,revision:1,island:false},
+    ]
+    const points=[]
+    window.islandChanges=[]
+    window.pointWrites=[]
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='select_library') return {id:'test',name:'样例库',pages:structuredClone(pages),treeVersion}
+      if(cmd==='read_tree') return {library:'test',notes:structuredClone(pages),treeVersion}
+      if(cmd==='change_tree' && args.request.action==='island'){
+        window.islandChanges.push(args.request)
+        const target=pages.find(n=>n.id===args.request.id)
+        target.island=args.request.pinned
+        if(args.request.pinned && target.parent){
+          pages.find(n=>n.id===target.parent).island=true
+        }
+        treeVersion=args.request.base+1
+        return {library:'test',requestId:args.request.requestId,action:'island',id:target.id,treeVersion}
+      }
+      if(cmd==='knowledge' && args.op==='points.list') return {library:'test',version:pointVersion,points:structuredClone(points)}
+      if(cmd==='knowledge' && args.op==='points.change'){
+        window.pointWrites.push(args.args)
+        pointVersion=args.args.base+1
+        points.push({
+          id:args.args.id,name:args.args.name,question:args.args.question,lit:args.args.lit,
+          home:args.args.home,aliases:args.args.aliases,bindings:[],references:[],visits:null,
+        })
+        return {library:'test',requestId:args.args.requestId,action:'put',id:args.args.id,version:pointVersion}
+      }
+      return invoke(cmd,args)
+    }
+  })
+  await click('新建知识库')
+  await click('展开：物理')
+  await click('展开：光学')
+
+  // Depth-3 page has no island action in the sidebar menu.
+  await p.locator('.node').filter({hasText:'透镜'}).hover()
+  await p.getByRole('button',{name:'更多操作：透镜'}).click()
+  await p.locator('.page-menu').getByRole('button',{name:'收为知识点'}).waitFor()
+  assert.equal(await p.locator('.page-menu').getByRole('button',{name:/云图/}).count(),0)
+  await p.keyboard.press('Escape')
+
+  // Pin depth-2 page -> auto-pins depth-1 mother island.
+  await p.locator('.node').filter({hasText:'光学'}).hover()
+  await p.getByRole('button',{name:'更多操作：光学'}).click()
+  await p.locator('.page-menu').getByRole('button',{name:'在云图创建子岛'}).click()
+  await p.getByRole('status').filter({hasText:'已在云图创建子岛「光学」'}).waitFor()
+
+  // Verify depth-1 menu now reflects pinned status.
+  await p.locator('.node').filter({hasText:'物理'}).hover()
+  await p.getByRole('button',{name:'更多操作：物理'}).click()
+  await p.locator('.page-menu').getByRole('button',{name:'移出云图空岛'}).waitFor()
+  await p.keyboard.press('Escape')
+
+  // Open 知识云图: 0 points, but pinned islands suppress .empty-map and render clickable islands.
+  await click('知识云图')
+  const canvas=p.locator('.map canvas')
+  await canvas.waitFor()
+  assert.equal(await p.locator('.empty-map').count(),0)
+  const box=await canvas.boundingBox()
+  await p.mouse.click(box.x+box.width/2,box.y+(box.height-44)/2)
+  await p.locator('.details').waitFor()
+  await p.locator('.details').getByText(/空岛/).waitFor()
+  await p.locator('.details').getByRole('button',{name:'在此岛新建知识点'}).click()
+  const dialog=p.locator('dialog[open]')
+  await dialog.waitFor()
+  const homeValue=await dialog.getByLabel('学科归属').inputValue()
+  assert.ok(homeValue==='child' || homeValue==='root')
+  await dialog.getByLabel('知识点名称').fill('折射定律')
+  await dialog.getByRole('button',{name:'保存知识点'}).click()
+  await dialog.waitFor({state:'hidden'})
+  const writes=await p.evaluate(()=>window.pointWrites)
+  assert.equal(writes.length,1)
+  assert.equal(writes[0].name,'折射定律')
+  assert.equal(writes[0].home,homeValue)
+})
+
+test('desktop: collect point from editor selection, selection menu, draft guard, and empty sidebar page',async t=>{
+  const {p,click}=await workspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    let pointVersion=1
+    const pages=[
+      {id:'a',title:'甲',parent:null,position:1,revision:1,island:false},
+      {id:'empty',title:'空白页',parent:null,position:2,revision:1,island:false},
+    ]
+    const texts={
+      a:'# 导言\n\n第一段正文\n第二段正文',
+      empty:'',
+    }
+    const points=[]
+    window.pointWrites=[]
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='select_library') return {id:'test',name:'样例库',pages:structuredClone(pages),treeVersion:1}
+      if(cmd==='read_tree') return {library:'test',notes:structuredClone(pages),treeVersion:1}
+      if(cmd==='read_note') return {id:args.id,text:texts[args.id],assets:[],revision:1}
+      if(cmd==='knowledge' && args.op==='targets'){
+        const id=args.args.id
+        return {
+          library:'test',id,text:texts[id],revision:1,
+          choices:id==='a'?[{kind:'section',label:'导言',start:0,end:4}]:[],
+        }
+      }
+      if(cmd==='knowledge' && args.op==='points.list') return {library:'test',version:pointVersion,points:structuredClone(points)}
+      if(cmd==='knowledge' && args.op==='points.change'){
+        window.pointWrites.push(args.args)
+        pointVersion=args.args.base+1
+        points.push({
+          id:args.args.id,name:args.args.name,question:args.args.question,lit:args.args.lit,
+          home:args.args.home,aliases:args.args.aliases,
+          bindings:args.args.bindings.map(b=>({...b,title:'甲',kind:b.kind??'page',start:b.start??0,end:b.end??4,state:'ok'})),
+          references:[],visits:null,
+        })
+        return {library:'test',requestId:args.args.requestId,action:'put',id:args.args.id,version:pointVersion}
+      }
+      return invoke(cmd,args)
+    }
+  })
+  await click('新建知识库')
+  const editor=p.locator('.cm-content:visible')
+  await editor.waitFor()
+
+  // Collapsed cursor right-click does NOT open custom selection menu.
+  await editor.click()
+  await editor.click({button:'right'})
+  assert.equal(await p.locator('.selection-menu').count(),0)
+
+  // Unsaved draft blocks collecting until saved.
+  await p.keyboard.type('临时改动')
+  await p.locator('.tools').getByRole('button',{name:'收为知识点'}).click()
+  await p.getByRole('status').filter({hasText:'Ctrl+S'}).waitFor()
+  assert.equal(await p.locator('dialog[open]').count(),0)
+  await p.keyboard.press('Control+z')
+  await p.locator('footer .status').filter({hasText:'已保存到本机'}).waitFor()
+
+  // Select text on line 3 ('第一段正文') and right-click -> selection menu -> 收为知识点.
+  const lineBox=await p.locator('.cm-line').filter({hasText:'第一段正文'}).boundingBox()
+  await p.mouse.move(lineBox.x+4,lineBox.y+lineBox.height/2)
+  await p.mouse.down()
+  await p.mouse.move(lineBox.x+80,lineBox.y+lineBox.height/2)
+  await p.mouse.up()
+  await p.mouse.click(lineBox.x+30,lineBox.y+lineBox.height/2,{button:'right'})
+  const menu=p.locator('.selection-menu')
+  await menu.waitFor()
+  assert.equal(await menu.getByRole('menuitem').count(),4)
+  await menu.getByRole('menuitem',{name:'收为知识点',exact:true}).click()
+
+  const dialog=p.locator('dialog[open]')
+  await dialog.waitFor()
+  await dialog.getByLabel('知识点名称').fill('核心论点')
+  const litCheckbox=dialog.locator('input[type="checkbox"]')
+  assert.equal(await litCheckbox.isDisabled(),false)
+  await litCheckbox.check()
+  await dialog.getByRole('button',{name:'保存知识点'}).click()
+  await dialog.waitFor({state:'hidden'})
+  await p.getByRole('status').filter({hasText:'已创建知识点「核心论点」'}).waitFor()
+
+  const writes=await p.evaluate(()=>window.pointWrites)
+  assert.equal(writes.length,1)
+  assert.equal(writes[0].name,'核心论点')
+  assert.equal(writes[0].lit,true)
+  assert.equal(writes[0].bindings.length,1)
+  assert.equal(writes[0].bindings[0].kind,'range')
+  assert.equal(writes[0].bindings[0].start,2)
+  assert.equal(writes[0].bindings[0].end,3)
+
+  // Sidebar `…` -> `收为知识点` on empty page prefills a grey point with gentle notice.
+  await p.locator('.node').filter({hasText:'空白页'}).hover()
+  await p.getByRole('button',{name:'更多操作：空白页'}).click()
+  await p.locator('.page-menu').getByRole('button',{name:'收为知识点'}).click()
+  await dialog.waitFor()
+  await dialog.locator('.seed-notice').filter({hasText:'尚无正文'}).waitFor()
+  assert.equal(await dialog.getByLabel('学科归属').inputValue(),'empty')
+  assert.equal(await dialog.locator('input[type="checkbox"]').isDisabled(),true)
+  await p.keyboard.press('Escape')
+  await dialog.waitFor({state:'hidden'})
+})

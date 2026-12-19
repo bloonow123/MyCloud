@@ -6,7 +6,7 @@ type Shore = {area:Area; rim:Position[]; inner:Position[]; phase:number}
 
 // Work in local coordinates, centred on the allocated space (not on the
 // label, which follows the dot for a one-point group).
-function shore(area:Area, children:Shore[], parent?:Area):Shore {
+function shore(area:Area, children:Shore[], parent?:Area, directDots?:Position[]):Shore {
   const a=(area.right-area.left)/2,b=(area.bottom-area.top)/2
   const rx=parent ? Math.min(a*.93,(parent.right-parent.left)*.325) : a
   const ry=parent ? Math.min(b*.93,(parent.bottom-parent.top)*.325) : b
@@ -27,6 +27,23 @@ function shore(area:Area, children:Shore[], parent?:Area):Shore {
       for (let j=-12;j<=12;j++) {
         const k=(i+j+n)%n
         reach[k]=Math.max(reach[k],distance-.0018*j*j)
+      }
+    }
+  }
+  if (directDots?.length) {
+    const cx=(area.left+area.right)/2, cy=(area.top+area.bottom)/2
+    const pad=46
+    for (const dot of directDots) {
+      const dx=dot.x-cx, dy=dot.y-cy
+      for (let m=0;m<8;m++) {
+        const ang=m*tau/8
+        const x=(dx+Math.cos(ang)*pad)/rx, y=(dy+Math.sin(ang)*pad)/ry
+        const i=Math.round(Math.atan2(y,x)/step)
+        const distance=Math.hypot(x,y)+.05
+        for (let j=-10;j<=10;j++) {
+          const k=(i+j+n)%n
+          reach[k]=Math.max(reach[k],distance-.002*j*j)
+        }
       }
     }
   }
@@ -53,7 +70,14 @@ export function shorelines(layout:Layout) {
     family.children.push(child)
     return child
   })
-  const regions=Array.from(families.values(),({area,children})=>shore(area,children))
+  const directByRegion=new Map<string,Position[]>()
+  for (const dot of layout.dots.values()) {
+    if (dot.group!==null) continue
+    let list=directByRegion.get(dot.region)
+    if (!list) directByRegion.set(dot.region,list=[])
+    list.push(dot)
+  }
+  const regions=Array.from(families.values(),({area,children})=>shore(area,children,undefined,directByRegion.get(area.id)))
   return {regions,groups}
 }
 
@@ -100,6 +124,7 @@ export function paintCloud(ctx:CanvasRenderingContext2D,cloud:Cloud,center:Posit
                            opacity:number,accent:boolean) {
   const {area,color,outline,bank}=cloud
   const sub=area.id!==area.region
+  const empty=!area.members.length
   const w=area.right-area.left,h=area.bottom-area.top
   ctx.save()
   ctx.translate(center.x,center.y)
@@ -107,6 +132,23 @@ export function paintCloud(ctx:CanvasRenderingContext2D,cloud:Cloud,center:Posit
   const shoreColor=sub?'#718b76':'#b28a50'
   ctx.lineJoin='round'
   ctx.strokeStyle=shoreColor
+  if (empty) {
+    ctx.globalAlpha=opacity*(accent ? .22 : .12)
+    ctx.fillStyle=color+'38'
+    ctx.fill(outline)
+    ctx.globalAlpha=opacity*(accent ? .65 : .42)
+    ctx.strokeStyle=shoreColor
+    ctx.lineWidth=(accent ? 1.5 : 1.15)/zoom
+    ctx.setLineDash([7/zoom,5/zoom])
+    ctx.stroke(outline)
+    ctx.setLineDash([])
+    ctx.globalAlpha=opacity*(accent ? .26 : .14)
+    ctx.strokeStyle=color
+    ctx.lineWidth=.85/zoom
+    ctx.stroke(bank.outline)
+    ctx.restore()
+    return
+  }
   const shortSide=Math.min(w,h)*zoom
   const haze=Math.min(16,shortSide*.075)
   for (let size=1;size<=6;size++) {

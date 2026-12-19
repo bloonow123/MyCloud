@@ -42,6 +42,21 @@ pub(crate) const SCHEMA_V6: &str = "
     DROP TABLE old_tree_operations;
     CREATE UNIQUE INDEX one_tree_pending ON tree_operations((1)) WHERE pending IS NOT NULL;";
 
+pub(crate) const SCHEMA_V7: &str = "
+    CREATE TABLE map_islands(
+        note TEXT PRIMARY KEY NOT NULL REFERENCES notes(id)
+    );
+    ALTER TABLE tree_operations RENAME TO old_tree_operations;
+    CREATE TABLE tree_operations(
+        request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
+        action TEXT NOT NULL CHECK(action IN ('create','rename','move','delete','restore','extract','purge','island')),
+        note TEXT NOT NULL, tree_version INTEGER NOT NULL UNIQUE, pending TEXT
+        CHECK(pending IS NULL OR action IN ('create','extract','purge'))
+    );
+    INSERT INTO tree_operations SELECT * FROM old_tree_operations;
+    DROP TABLE old_tree_operations;
+    CREATE UNIQUE INDEX one_tree_pending ON tree_operations((1)) WHERE pending IS NOT NULL;";
+
 pub fn query(ws: &mut Workspace, op: &str, args: &Value) -> Checked<Value> {
     if op == "organize.trash" {
         let mut stmt = ws.db.prepare(
@@ -408,6 +423,9 @@ pub(crate) fn purge_execute(
         [id],
     )?;
     tx.execute("DELETE FROM visits WHERE kind='page' AND subject=?", [id])?;
+    if ws.version >= 7 {
+        tx.execute("DELETE FROM map_islands WHERE note=?", [id])?;
+    }
     for name in &plan.assets {
         tx.execute("DELETE FROM assets WHERE name=?", [name])?;
     }

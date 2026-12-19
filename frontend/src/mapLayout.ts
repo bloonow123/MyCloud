@@ -2,12 +2,13 @@ import type { KnowledgePoint } from './points'
 import type { PageTreeState } from './tree'
 
 export type Position = { x:number; y:number }
-export type PlacedPoint = Position & { point:KnowledgePoint; region:string; group:string }
+export type PlacedPoint = Position & { point:KnowledgePoint; region:string; group:string|null }
 export type Area = Position & {
   id:string; name:string; region:string; members:string[]
   left:number; right:number; top:number; bottom:number
+  pinned?:boolean
 }
-export type Layout = { dots:Map<string,PlacedPoint>; regions:Area[]; groups:Area[] }
+export type Layout = { dots:Map<string,PlacedPoint>; regions:Area[]; groups:Area[]; direct?:Area[] }
 
 const dx=184, dy=132, groupTitle=40, regionTitle=56, inset=24
 const unassigned='@unassigned'
@@ -99,6 +100,11 @@ function pack(boxes:Area[], previous:Map<string,Area>, level:'region'|'group', p
 
 function sizeGroup(group:Area, old?:Area) {
   const count=group.members.length
+  if (!count) {
+    group.right=dx
+    group.bottom=dy+groupTitle
+    return
+  }
   // Reserve roughly one row for additions. Reclaim mostly empty areas
   // after large moves instead of permanently reserving their high-water mark.
   const spare=count<4 ? 0 : Math.ceil(Math.sqrt(count))
@@ -112,7 +118,8 @@ function sizeGroup(group:Area, old?:Area) {
 }
 
 function fillGroup(group:Area, previous:Layout|undefined, old:Area|undefined,
-                   dots:Map<string,PlacedPoint>, neighbours:Map<string,string[]>) {
+                   dots:Map<string,PlacedPoint>, neighbours:Map<string,string[]>, direct=false) {
+  if (!group.members.length) return
   const cols=(group.right-group.left)/dx
   const rows=(group.bottom-group.top-groupTitle)/dy
   const used=new Uint8Array(cols*rows)
@@ -135,7 +142,8 @@ function fillGroup(group:Area, previous:Layout|undefined, old:Area|undefined,
   if (previous && old) {
     for (const id of group.members) {
       const prior=previous.dots.get(id)
-      if (prior?.group!==group.id) continue
+      const same=direct ? prior?.region===group.region && prior.group===null : prior?.group===group.id
+      if (!same || !prior) continue
       const col=Math.floor((prior.x-old.left)/dx), row=Math.floor((prior.y-old.top-groupTitle)/dy)
       if (col<cols && row<rows) put(id,row*cols+col)
     }
@@ -173,43 +181,92 @@ function fillGroup(group:Area, previous:Layout|undefined, old:Area|undefined,
   }
 }
 
-export function layoutPoints(points:readonly KnowledgePoint[], tree:Pick<PageTreeState,'path'>, previous?:Layout):Layout {
-  const regions=new Map<string,Area>(), groups=new Map<string,Area>()
+export function layoutPoints(points:readonly KnowledgePoint[], tree:Pick<PageTreeState,'path'> & Partial<Pick<PageTreeState,'notes'>>, previous?:Layout):Layout {
+  const regions=new Map<string,Area>(), groups=new Map<string,Area>(), directs=new Map<string,Area>()
   const children=new Map<string,Area[]>()
   const dots=new Map<string,PlacedPoint>()
   const neighbours=new Map<string,string[]>()
-  const oldGroups=new Map(previous?.groups.map(group=>[group.id,group]))
+  const oldBoxes=new Map([
+    ...(previous?.groups ?? []).map(group=>[group.id,group] as const),
+    ...(previous?.direct ?? []).map(box=>[box.id,box] as const),
+  ])
   const oldRegions=new Map(previous?.regions.map(region=>[region.id,region]))
+
+  function ensureRegion(id:string, name:string, pinned=false) {
+    let region=regions.get(id)
+    if (!region) {
+      region=area(id,name)
+      regions.set(id,region)
+      children.set(id,[])
+    }
+    if (pinned) region.pinned=true
+    return region
+  }
+
+  function ensureGroup(id:string, name:string, regionId:string, pinned=false) {
+    let group=groups.get(id)
+    if (!group) {
+      group=area(id,name,regionId)
+      groups.set(id,group)
+      children.get(regionId)!.push(group)
+    }
+    if (pinned) group.pinned=true
+    return group
+  }
 
   for (const point of points) {
     const note=point.home ?? point.bindings.find(b=>b.state==='ok')?.note
     const [root,branch]=note ? tree.path(note) : []
     const regionId=root?.id ?? unassigned
-    const groupId=branch?.id ?? '@'+regionId
-    if (!regions.has(regionId)) {
-      regions.set(regionId,area(regionId,root?.title ?? '未分类'))
-      children.set(regionId,[])
+    const region=ensureRegion(regionId,root?.title ?? '未分类',!!root?.island)
+    region.members.push(point.id)
+    if (branch) {
+      const group=ensureGroup(branch.id,branch.title,regionId,!!branch.island)
+      group.members.push(point.id)
+      dots.set(point.id,{point,region:regionId,group:branch.id,x:0,y:0})
+    } else {
+      const directId='@'+regionId
+      let box=directs.get(directId)
+      if (!box) {
+        box=area(directId,root?.title ?? '未分类',regionId)
+        directs.set(directId,box)
+        children.get(regionId)!.push(box)
+      }
+      box.members.push(point.id)
+      dots.set(point.id,{point,region:regionId,group:null,x:0,y:0})
     }
-    if (!groups.has(groupId)) {
-      const group=area(groupId,branch?.title ?? root?.title ?? '未分类',regionId)
-      groups.set(groupId,group)
-      children.get(regionId)!.push(group)
-    }
-    regions.get(regionId)!.members.push(point.id)
-    groups.get(groupId)!.members.push(point.id)
-    dots.set(point.id,{point,region:regionId,group:groupId,x:0,y:0})
     neighbours.set(point.id,[])
   }
+
+  for (const page of tree.notes?.value ?? []) {
+    if (!page.island) continue
+    const [root,branch]=tree.path(page.id)
+    if (!root) continue
+    ensureRegion(root.id,root.title,true)
+    if (branch && page.id===branch.id) {
+      ensureGroup(branch.id,branch.title,root.id,true)
+    }
+  }
+
   for (const point of points) {
+    const self=dots.get(point.id)!
     for (const {target} of point.references) {
-      if (point.id===target || dots.get(target)?.group!==dots.get(point.id)!.group) continue
+      const other=dots.get(target)
+      if (point.id===target || !other || other.region!==self.region || other.group!==self.group) continue
       neighbours.get(point.id)!.push(target)
       neighbours.get(target)!.push(point.id)
     }
   }
-  for (const group of groups.values()) sizeGroup(group,oldGroups.get(group.id))
+  for (const group of groups.values()) sizeGroup(group,oldBoxes.get(group.id))
+  for (const box of directs.values()) sizeGroup(box,oldBoxes.get(box.id))
   for (const region of regions.values()) {
-    const {width,height}=pack(children.get(region.id)!,oldGroups,'group',oldRegions.get(region.id))
+    const list=children.get(region.id)!
+    if (!list.length) {
+      region.right=Math.round(dx*1.4)+2*inset
+      region.bottom=Math.round(dy*1.3)+regionTitle+inset
+      continue
+    }
+    const {width,height}=pack(list,oldBoxes,'group',oldRegions.get(region.id))
     region.right=width+2*inset
     region.bottom=height+regionTitle+inset
   }
@@ -217,11 +274,11 @@ export function layoutPoints(points:readonly KnowledgePoint[], tree:Pick<PageTre
   pack(all,oldRegions,'region')
   for (const region of all) {
     const list=children.get(region.id)!
-    for (const group of list) {
-      move(group,region.left+inset,region.top+regionTitle)
-      fillGroup(group,previous,oldGroups.get(group.id),dots,neighbours)
+    for (const box of list) {
+      move(box,region.left+inset,region.top+regionTitle)
+      fillGroup(box,previous,oldBoxes.get(box.id),dots,neighbours,directs.has(box.id))
     }
     if (list.length===1) { region.x=list[0].x; region.y=list[0].y }
   }
-  return {dots,regions:all,groups:[...groups.values()]}
+  return {dots,regions:all,groups:[...groups.values()],direct:[...directs.values()]}
 }

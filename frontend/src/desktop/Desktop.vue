@@ -3,13 +3,16 @@ import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, 
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
-  ArrowLeft, ArrowUpRight, BookOpen, Cloud, Trash2, Check, ChevronDown, ChevronRight, CodeXml, FileText,
-  HardDrive, PanelLeft, PanelLeftClose, Plus, Save, Search, Settings, X,
+  ArrowLeft, ArrowUpRight, BookOpen, Cloud, Copy, Trash2, Check, ChevronDown, ChevronRight, CodeXml, FileText,
+  HardDrive, Network, PanelLeft, PanelLeftClose, Plus, Save, Search, Settings, X,
 } from '@lucide/vue'
 import { createEditor, outline, pageLink, type Heading } from '../editor'
+import { resolveCapture, type CaptureSource } from '../capture'
+import type { Binding } from '../points'
 import EditorTools from './EditorTools.vue'
 import PageTree from '../PageTree.vue'
 import PageDialog from '../PageDialog.vue'
+import PointDialog from '../PointDialog.vue'
 import type { Change } from '../tree'
 import type { Backlink } from '../session'
 import { desktopCall, desktopLibrary } from './api'
@@ -36,7 +39,12 @@ const vaultDialog=ref<InstanceType<typeof VaultDialog>>()
 const tree=useDesktopTree()
 const {notes,byId,busy,pending,retry,warning}=tree
 const pageDialog=ref<InstanceType<typeof PageDialog>>()
-const managing=ref(false)
+const pointDialog=ref<InstanceType<typeof PointDialog>>()
+const dialogManaging=ref(false)
+const pointEditing=ref(false)
+const managing=computed(()=>dialogManaging.value || pointEditing.value)
+const hasSelection=ref(false)
+const selectionMenu=shallowRef<{x:number; y:number}>()
 const tabs=ref<HTMLElement>()
 const childList=ref<HTMLDetailsElement>()
 const searchDialog=ref<InstanceType<typeof SearchDialog>>()
@@ -139,6 +147,8 @@ async function openNote(id:PageId,explicit=true) {
         if (view!==editor.value?.view) return
         line.value=view.state.doc.lineAt(view.state.selection.main.head).number
         lines.value=view.state.doc.lines
+        hasSelection.value=!view.state.selection.main.empty
+        if (selectionMenu.value) selectionMenu.value=undefined
         if (changed) {
           clearTimeout(outlineTimer)
           if (lines.value<3000) outlineTimer=window.setTimeout(refreshOutline,350)
@@ -161,6 +171,8 @@ async function openNote(id:PageId,explicit=true) {
     const state=entry.view.state
     line.value=state.doc.lineAt(state.selection.main.head).number
     lines.value=state.doc.lines
+    hasSelection.value=!state.selection.main.empty
+    selectionMenu.value=undefined
     refreshOutline()
     if (!page.recovery) entry.view.focus()
   } catch (error) {
@@ -239,6 +251,7 @@ function pickLink(trigger=false) {
 }
 
 function copyReference() {
+  selectionMenu.value=undefined
   const page=active.value
   if (!page || !editor.value) return
   if (unsafe.value.has(page.id)) return warn('请先保存来源页，再复制引用。')
@@ -246,6 +259,100 @@ function copyReference() {
   const {from,to}=selection.main
   void reference.value?.open({mode:'copy',id:page.id,revision:page.revision,
     start:doc.lineAt(from).number-1,end:doc.lineAt(to>from?to-1:to).number})
+}
+
+async function collectPoint(id?:string, forceWhole=false) {
+  selectionMenu.value=undefined
+  const current=library.value, model=points.value
+  if (!current || !model || treeBlocked.value || locked.value || picking.value) return
+  if (model.busy.value || model.pending.value) return warn('知识云图有待核操作，请先打开知识云图核对。')
+  const pageId=id ?? active.value?.id
+  if (!pageId) return
+  const meta=byId.value.get(pageId)
+  if (!meta) return warn('页面不在当前知识库中。')
+  if (unsafe.value.has(pageId)) return warn('请先按 Ctrl+S 保存「'+meta.title+'」，再收为知识点。')
+  const ticket=++navigation
+  if (!pages.has(pageId)) {
+    try {
+      const stored=await firstDraft(current.id,pageId)
+      if (ticket!==navigation || current!==library.value) return
+      if (stored) return warn('「'+meta.title+'」有未保存草稿，请先打开并保存后再收为知识点。')
+    } catch {
+      return warn('无法核实本机草稿，已暂停创建知识点。')
+    }
+  }
+  let range:{start:number; end:number}|undefined
+  let expectedRev=meta.revision
+  if (!id && !forceWhole && editor.value && active.value?.id===pageId) {
+    const {doc,selection}=editor.value.view.state
+    const {from,to}=selection.main
+    expectedRev=active.value.revision
+    if (to>from) {
+      range={start:doc.lineAt(from).number-1,end:doc.lineAt(to-1).number}
+    }
+  }
+  try {
+    const [,targetSource]=await Promise.all([
+      model.refresh(),
+      desktopCall<CaptureSource>(current.id,'targets',{id:pageId}),
+    ])
+    if (ticket!==navigation || current!==library.value || document.querySelector('dialog[open]')) return
+    if (targetSource.id!==pageId || targetSource.revision!==expectedRev) {
+      return warn('来源已变化，请刷新后再收为知识点。')
+    }
+    const seed=resolveCapture(targetSource,meta.title,range)
+    if ('blank' in seed) return warn('空白内容不能作为知识点依据。')
+    await pointDialog.value?.open(undefined,false,seed)
+  } catch (e) {
+    if (ticket===navigation) warn(e instanceof Error ? e.message : '无法读取来源内容，请重试。')
+  }
+}
+
+function bindEvidence(add:(item:Binding)=>void) {
+  void reference.value?.open({mode:'evidence',accept:add})
+}
+
+function pointSaved(id:string) {
+  selectedPoint.value=id
+  const name=points.value?.byId.value.get(id)?.name
+  warn(name ? '已创建知识点「'+name+'」' : '知识点已保存')
+}
+
+async function toggleIsland(id:string, pinned:boolean) {
+  if (treeBlocked.value || locked.value) return
+  const meta=byId.value.get(id)
+  if (!meta) return
+  const depth=tree.path(id).length
+  await tree.setIsland(id,pinned)
+  if (!warning.value && !pending.value) {
+    warn(pinned
+      ? '已在云图创建'+(depth===1?'母岛':'子岛')+'「'+meta.title+'」'
+      : '已从云图移出空岛「'+meta.title+'」（若岛内已有知识点，将由知识点继续保留）')
+  }
+}
+
+function openSelectionMenu(event:MouseEvent) {
+  if (!active.value || active.value.recovery || !editor.value) return
+  const {from,to}=editor.value.view.state.selection.main
+  if (to<=from) { selectionMenu.value=undefined; return }
+  event.preventDefault()
+  const x=Math.min(event.clientX,window.innerWidth-196)
+  const y=Math.min(event.clientY,window.innerHeight-168)
+  selectionMenu.value={x:Math.max(8,x),y:Math.max(8,y)}
+}
+
+function copySelectedText() {
+  const view=editor.value?.view
+  selectionMenu.value=undefined
+  if (!view) return
+  const {from,to}=view.state.selection.main
+  if (to<=from) return
+  const text=view.state.sliceDoc(from,to)
+  void navigator.clipboard?.writeText(text).catch(()=>{})
+}
+
+function dismissSelectionMenu() {
+  if (selectionMenu.value) selectionMenu.value=undefined
 }
 
 function repair(id:string,anchor:string) {
@@ -395,7 +502,7 @@ async function organized(change:Change,id:string) {
       if (change.action==='extract') await openNote(old.id)
     }
   }
-  if (change.action!=='delete' && change.action!=='purge' && byId.value.has(id)) await openNote(id)
+  if (change.action!=='delete' && change.action!=='purge' && change.action!=='island' && byId.value.has(id)) await openNote(id)
   refreshVisible()
 }
 
@@ -423,6 +530,11 @@ function insertImage() {
 }
 
 function keydown(event:KeyboardEvent) {
+  if (selectionMenu.value && event.key==='Escape') {
+    event.preventDefault()
+    selectionMenu.value=undefined
+    return
+  }
   if (locked.value || picking.value || leaving.value || event.isComposing || document.querySelector('dialog[open]')) return
   const key=event.key.toLowerCase()
   const modifier=event.ctrlKey || event.metaKey
@@ -648,6 +760,8 @@ async function finishClose(action:'save'|'keep'|'discard') {
 onMounted(async()=>{
   window.addEventListener('keydown',keydown)
   window.addEventListener('pagehide',flushActiveDraft)
+  window.addEventListener('pointerdown',dismissSelectionMenu)
+  window.addEventListener('blur',dismissSelectionMenu)
   try {
     await getCurrentWindow().onCloseRequested(async event=>{
       if (switching.value || leaving.value || (running.value && vault.action.value!=='sync') ||
@@ -677,7 +791,13 @@ onMounted(async()=>{
     switching.value=false
   }
 })
-onUnmounted(vault.stop)
+onUnmounted(()=>{
+  window.removeEventListener('keydown',keydown)
+  window.removeEventListener('pagehide',flushActiveDraft)
+  window.removeEventListener('pointerdown',dismissSelectionMenu)
+  window.removeEventListener('blur',dismissSelectionMenu)
+  vault.stop()
+})
 </script>
 
 <template>
@@ -687,7 +807,7 @@ onUnmounted(vault.stop)
       @choose="choose" @back="picking=false; selectionError=''; editor?.view.focus()"/>
     <Knowledge ref="knowledgeView" v-if="library && mountedKnowledge && points" :key="'map-'+library.id" v-show="knowledge"
       :visible="knowledge" :model="points" :tree="tree" :selected="selectedPoint"
-      :inert="locked || leaving" @select="selectedPoint=$event" @active="managing=$event" @repaired="repaired"
+      :inert="locked || leaving" @select="selectedPoint=$event" @active="dialogManaging=$event" @repaired="repaired"
       @read="item=>navigate({id:item.note,revision:item.revision},item.start)" @document="navigate"
       @back="knowledge=false; active && openNote(active.id)"/>
     <aside v-if="library" v-show="sidebar && !picking && !knowledge && !settingsOpen" :key="library.id" :inert="locked || leaving">
@@ -700,7 +820,7 @@ onUnmounted(vault.stop)
       </button>
       <button class="entry islands" :disabled="opening" @click="showKnowledge()">知识云图<ArrowUpRight/></button>
       <PageTree :notes="notes" :active="active?.id" :dirty="dirtyIds" :busy="treeBlocked"
-        @organize="openOrganizer"
+        @organize="openOrganizer" @island="toggleIsland" @collect="id=>collectPoint(id,true)"
         @select="openNote" @refresh="tree.refresh" @reorder="tree.reorder" @move-to="tree.move"
         @create="parent=>pageDialog?.open({kind:'create',parent})"
         @rename="id=>pageDialog?.open({kind:'rename',id})"
@@ -771,14 +891,15 @@ onUnmounted(vault.stop)
       <Atlas v-if="mountedAtlas" v-show="inAtlas" @open="openNote"/>
       <div v-show="!inAtlas" class="writing" :inert="waitingForTree"
         @keydown="reading=true" @pointerdown="reading=true" @wheel.passive="reading=true">
-        <EditorTools v-if="active" :inert="!!active.recovery" :tree-blocked="treeBlocked"
-          @run="editor?.run($event)" @image="imageInput?.click()" @reference="pickLink()"
+        <EditorTools v-if="active" :inert="!!active.recovery" :tree-blocked="treeBlocked" :has-selection="hasSelection"
+          @run="editor?.run($event)" @image="imageInput?.click()" @reference="pickLink()" @collect="collectPoint()"
           @child="pageDialog?.open({kind:'create',parent:active.id,link:true})"
           @copy="copyReference" @backlinks="showBacklinks"/>
         <input ref="imageInput" type="file" hidden accept="image/png,image/jpeg,image/gif,image/webp" @change="insertImage">
         <div v-if="failure || active?.error" role="alert" class="notice">{{ failure || active?.error }}</div>
         <div class="paper">
-          <div ref="host" class="editors" :style="editorStyle" :class="{replacing}" :inert="!!active?.recovery"></div>
+          <div ref="host" class="editors" :style="editorStyle" :class="{replacing}" :inert="!!active?.recovery"
+            @contextmenu="openSelectionMenu"></div>
           <button class="replace-toggle" :aria-expanded="replacing" :disabled="!!active?.recovery"
             :aria-label="replacing?'收起替换':'展开替换'" :title="replacing?'收起替换':'展开替换'" @click="toggleReplace">
             <ChevronDown v-if="replacing"/><ChevronRight v-else/>
@@ -825,11 +946,20 @@ onUnmounted(vault.stop)
         </footer>
       </div>
     </main>
-    <PageDialog ref="pageDialog" :tree="tree" @active="managing=$event" @created="created"/>
-    <SearchDialog v-if="library" :key="'search-'+library.id" ref="searchDialog" :tree="tree" @active="managing=$event"
+    <PageDialog ref="pageDialog" :tree="tree" @active="dialogManaging=$event" @created="created"/>
+    <SearchDialog v-if="library" :key="'search-'+library.id" ref="searchDialog" :tree="tree" @active="dialogManaging=$event"
       @pick="navigate" @point="showKnowledge"/>
-    <ReferenceDialog ref="reference" :tree="tree" @active="managing=$event"
+    <ReferenceDialog ref="reference" :tree="tree" @active="dialogManaging=$event"
       @registered="vault.committed()" @repaired="repaired" @copied="warn('已复制引用')"/>
+    <PointDialog v-if="library && points" :key="'point-'+library.id" ref="pointDialog" :model="points" :tree="tree"
+      @active="pointEditing=$event" @saved="pointSaved" @bind="bindEvidence"/>
+    <div v-if="selectionMenu" class="selection-menu" role="menu" aria-label="选区操作"
+      :style="{left:selectionMenu.x+'px',top:selectionMenu.y+'px'}" @pointerdown.stop>
+      <button role="menuitem" @click="collectPoint()"><Network/>收为知识点</button>
+      <button role="menuitem" @click="collectPoint(undefined,true)"><FileText/>将整页收为知识点</button>
+      <button role="menuitem" @click="copyReference()"><Copy/>复制引用</button>
+      <button role="menuitem" @click="copySelectedText()"><Copy/>复制文字</button>
+    </div>
     <VaultDialog ref="vaultDialog" :vault="vault" :name="library?.name"/>
     <TypographyDialog v-if="settingsOpen" v-model="typography" :source="source"
       :paper="!inAtlas && !active?.recovery ? editor?.view.contentDOM : undefined" @close="closeSettings"/>
@@ -850,7 +980,7 @@ onUnmounted(vault.stop)
         </div>
       </div>
     </dialog>
-    <OrganizeDialog ref="organize" :tree="tree" :unsafe="unsafe" @active="managing=$event" @completed="organized"/>
+    <OrganizeDialog ref="organize" :tree="tree" :unsafe="unsafe" @active="dialogManaging=$event" @completed="organized"/>
     <dialog ref="links" aria-label="反向链接">
       <div class="card">
         <button class="icon close" aria-label="关闭反向链接" @click="links?.close()"><X/></button>
@@ -996,5 +1126,13 @@ footer { height:33px; color:var(--muted); padding:0 16px; gap:14px; white-space:
 }
 .link-list { margin-top:10px }
 .link-list button { text-align:left }
+.selection-menu {
+  position:fixed; z-index:40; display:grid; min-width:164px; padding:5px;
+  background:var(--mc-paper,white); border:1px solid var(--line); border-radius:9px;
+  box-shadow:0 8px 24px rgba(24,52,46,0.16);
+}
+.selection-menu button { justify-content:flex-start; gap:8px; height:32px; font-size:13px; color:var(--ink) }
+.selection-menu button:first-child { color:var(--accent); font-weight:600 }
+.selection-menu button svg { width:15px; height:15px }
 .toast { z-index:3 }
 </style>

@@ -10,6 +10,7 @@ import type { PageTreeState } from './tree'
 const props = defineProps<{
   points:readonly KnowledgePoint[]
   selected?:string
+  selectedArea?:string
   matches:ReadonlySet<string>|null
   tree:Pick<PageTreeState,'notes'|'path'>
   // The sample map has no details pane. Only it needs the in-canvas card.
@@ -18,6 +19,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   select:[id:string]
+  selectArea:[area:Area|undefined]
   level:[layer:Layer]
   trace:[edges:Connection[]]
 }>()
@@ -78,6 +80,7 @@ function summaries(areas:Area[]) {
     return {area,questions,matches}
   })
 }
+const hasContent=computed(()=>layout.value.dots.size>0 || layout.value.regions.length>0)
 const regionLabels=computed(()=>summaries(layout.value.regions))
 const groupLabels=computed(()=>summaries(layout.value.groups))
 
@@ -134,8 +137,8 @@ function advance(now:number) {
 watch(layer,level=>emit('level',level))
 
 function overview() {
-  const {dots,regions}=layout.value
-  if (dots.size===1) {
+  const {dots,regions,groups}=layout.value
+  if (dots.size===1 && regions.length===1 && !groups.length) {
     const {x,y}=dots.values().next().value!
     return {x,y,z:1.15}
   }
@@ -148,21 +151,31 @@ function overview() {
   return {x:(left+right)/2,y:(top+bottom)/2-22/z,z}
 }
 function fit(animate=false) {
-  if (!width || !height || !layout.value.dots.size) return
+  if (!width || !height || !hasContent.value) return
   moved=false
   const full=overview()
-  travel({...full,depth:full.z<.23 ? 0 : full.z<.59 ? 1 : 2},animate?300:0)
+  const depth=!layout.value.dots.size ? (layout.value.groups.length ? 1 : 0) : full.z<.23 ? 0 : full.z<.59 ? 1 : 2
+  travel({...full,depth},animate?300:0)
 }
 function goTo(level:Layer, center?:Position|Area) {
-  const {dots,regions}=layout.value
-  if (!dots.size) return
+  const {dots,regions,groups}=layout.value
+  if (!hasContent.value) return
   moved=true
   const depth=levels.indexOf(level)
   const duration=Math.abs(view.value.depth-depth)>1 ? 420 : 300
-  if (level==='region') return travel({...overview(),depth},duration)
+  if (level==='region') {
+    if (center && 'members' in center && !center.members.length) {
+      const z=clamp(Math.min(.9,(width-56)/(center.right-center.left+120),(height-134)/(center.bottom-center.top+120)))
+      return travel({x:center.x,y:center.y-22/z,z,depth},duration)
+    }
+    return travel({...overview(),depth},duration)
+  }
   const focus=selected()
   if (level==='group') {
-    const area=center && 'members' in center ? center : regions.find(r=>r.id===focus?.region)
+    const selectedRegion=props.selectedArea
+      ? (regions.find(r=>r.id===props.selectedArea) ?? regions.find(r=>r.id===groups.find(g=>g.id===props.selectedArea)?.region))
+      : undefined
+    const area=center && 'members' in center ? center : selectedRegion ?? regions.find(r=>r.id===focus?.region)
     if (!area) return travel({...overview(),depth},duration)
     const z=clamp(Math.min(.8,(width-56)/(area.right-area.left),(height-134)/(area.bottom-area.top)))
     return travel({x:area.x,y:area.y-22/z,z,depth},duration)
@@ -171,16 +184,21 @@ function goTo(level:Layer, center?:Position|Area) {
   if (!target || 'members' in target) {
     const origin=target ?? view.value
     let best=Infinity
+    let picked:Position|undefined
     for (const dot of dots.values()) {
-      if (center && 'members' in center && dot.group!==center.id) continue
+      if (center && 'members' in center) {
+        const inArea=center.id===center.region ? dot.region===center.id : dot.group===center.id
+        if (!inArea) continue
+      }
       const dist=(dot.x-origin.x)**2+(dot.y-origin.y)**2
-      if (dist<best) { target=dot;best=dist }
+      if (dist<best) { picked=dot;best=dist }
     }
+    target=picked ?? (center && 'members' in center ? center : regions[0])
   }
   if (target) travel({x:target.x,y:target.y,z:level==='point'?1:1.75,depth},duration)
 }
 function zoom(factor:number,x=width/2,y=(height-44)/2) {
-  if (!layout.value.dots.size || factor===1) return
+  if (!hasContent.value || factor===1) return
   const current=view.value
   // Do not queue notches. Reversing immediately abandons the previous target.
   const reverse=motion && (motion.to.z-current.z)*(factor-1)<0
@@ -239,10 +257,10 @@ function draw(now:number) {
   const {depth}=view.value
   const dot=selected()
   for (const cloud of regions.value) {
-    drawBackdrop(ctx,cloud,Math.max(.06,1-depth*.28-Math.max(0,depth-1)*.35),dot?.region)
+    drawBackdrop(ctx,cloud,Math.max(.06,1-depth*.28-Math.max(0,depth-1)*.35),props.selectedArea ?? dot?.region)
   }
   if (depth>0) for (const cloud of groups.value) {
-    drawBackdrop(ctx,cloud,Math.min(depth*.66,Math.max(.1,1.22-depth*.56)),dot?.group)
+    drawBackdrop(ctx,cloud,Math.min(depth*.66,Math.max(.1,1.22-depth*.56)),props.selectedArea ?? dot?.group ?? undefined)
   }
 
   hits=[]
@@ -276,7 +294,9 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
   const areas=level==='region'?layout.value.regions:layout.value.groups
   const selectedDot=selected()
   const edgesHere=edges(level)
-  let focus=hovered?.id ?? (grouped ? tracedArea ?? selectedDot?.[level] : props.selected)
+  let focus=hovered?.id ?? (grouped
+    ? tracedArea ?? props.selectedArea ?? (level==='group' ? (selectedDot?.group ?? props.selected) : selectedDot?.region)
+    : props.selected)
   if (grouped && !focus && edgesHere.length>9) {
     // The densest overview would otherwise be a mesh of crossing counts.
     // Keep a single starting neighbourhood until the pointer chooses another.
@@ -305,8 +325,21 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
     return chars.slice(0,lo).join('')+'…'
   }
   const centers=new Map<string,Position>()
+  const directCenters=new Map<string,Position>()
   if (grouped) {
     for (const area of areas) centers.set(area.id,project(area))
+    if (level==='group') {
+      const {x:cx,y:cy}=view.value
+      for (const [id,dot] of dots) {
+        if (dot.group!==null) continue
+        const x=width/2+(dot.x-cx)*z, y=(height-44)/2+(dot.y-cy)*z
+        if (x>-130 && x<width+130 && y>-94 && y<height+94) {
+          const pos={x,y}
+          centers.set(id,pos)
+          directCenters.set(id,pos)
+        }
+      }
+    }
   } else {
     const {x:cx,y:cy}=view.value
     for (const [id,dot] of dots) {
@@ -394,9 +427,11 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
       const w=Math.min(180,Math.max(24,(area.right-area.left)*z-8))
       const h=(area.bottom-area.top)*z
       ctx.globalAlpha=opacity*(props.matches && !matches && !active ? .55 : 1)
+      const empty=!area.members.length
+      const areaTip=area.name+(empty?' · 空岛，点击选中或新建知识点':' · 点击展开')
       if (w<40 || h<26) {
-        circle(x,y,active?6:4,matches?'#ce8b13':active?'#126650':'#608674')
-        painted.push({x,y,w:10,h:10,title:area.name+' · 点击展开',area,id:area.id})
+        circle(x,y,active?6:4,matches?'#ce8b13':active?'#126650':empty?'#8ba49b':'#608674')
+        painted.push({x,y,w:10,h:10,title:areaTip,area,id:area.id})
         continue
       }
       const large=level==='region' && w>100 && h>64
@@ -407,20 +442,44 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
       ctx.lineJoin='round';ctx.lineWidth=4
       ctx.strokeStyle='#faf8f0b3'
       ctx.strokeText(title,x,line)
-      ctx.fillStyle=active?'#075e51':'#1a3935'
+      ctx.fillStyle=active?'#075e51':empty?'#4a6861':'#1a3935'
       ctx.fillText(title,x,line)
       if (count) {
-        const summary=matches?matches+' 命中':'疑问 '+questions+' / '+area.members.length
+        const summary=matches?matches+' 命中':empty?'0 个知识点':'疑问 '+questions+' / '+area.members.length
         ctx.font='12px '+font
         ctx.strokeText(summary,x,y+14,w)
-        ctx.fillStyle=matches?'#904e02':'#34554d'
+        ctx.fillStyle=matches?'#904e02':empty?'#5e7b74':'#34554d'
         ctx.fillText(summary,x,y+14,w)
       }
       if (matches || active) {
         ctx.fillStyle=matches?'#cb8815':'#177668'
         ctx.fillRect(x-Math.min(18,w*.3),line-(large?20:14),Math.min(36,w*.6),2)
       }
-      painted.push({x,y,w:w/2,h:count?26:14,title:area.name+' · 点击展开',area,id:area.id})
+      painted.push({x,y,w:w/2,h:count?26:14,title:areaTip,area,id:area.id})
+    }
+    if (level==='group') {
+      for (const [id,pos] of directCenters) {
+        const {point}=dots.get(id)!
+        const {x,y}=pos, match=props.matches?.has(id), active=id===focus || id===props.selected
+        ctx.globalAlpha=opacity*(active || match ? 1 : props.matches || (focus && !nearby.has(id)) ? .72 : .94)
+        const color=point.lit?'#1f5da3':'#576166'
+        const radius=Math.max(3.5,Math.min(7.5,z*7))+(active?1.5:0)
+        if (match) circle(x,y,radius+8,'#f4d277')
+        if (active) {circle(x,y,radius+5,'#699a95');circle(x,y,radius+3.5,'#f6f9f6')}
+        circle(x,y,radius+1.3,'white');circle(x,y,radius,color)
+        if (!point.lit) circle(x,y,radius*.68,'#fffefa')
+        if (z>=.32 || active) {
+          ctx.font=(active?'600 ':'500 ')+Math.max(11,Math.min(14,13*z+2))+'px '+font
+          const text=label(point.name,Math.min(156,Math.max(72,z*130)))
+          const tw=ctx.measureText(text).width
+          ctx.lineWidth=3.5;ctx.lineJoin='round';ctx.strokeStyle='#fafaf4'
+          ctx.strokeText(text,x,y+radius+14);ctx.fillStyle=active?'#134e84':'#243f3d'
+          ctx.fillText(text,x,y+radius+14)
+          painted.push({id,x,y:y+8,w:Math.max(16,tw/2+4),h:26,title:point.name})
+        } else {
+          painted.push({id,x,y,w:radius+5,h:radius+5,title:point.name})
+        }
+      }
     }
   } else {
     if (labelScale!==z) {labelScale=z;pointLabels.clear()}
@@ -499,14 +558,21 @@ function hit(event:PointerEvent) {
     if (item.arrow && Math.hypot(event.offsetX-item.arrow.x,event.offsetY-item.arrow.y)<=11) return item
   }
   // Give text and citation badges first refusal, then the island itself.
-  if (layer.value!=='region' && layer.value!=='group') return
   const ctx=canvas.value!.getContext('2d')!
   const {x,y,z}=view.value
   const px=x+(event.offsetX-width/2)/z, py=y+(event.offsetY-(height-44)/2)/z
-  for (const {area,outline} of layer.value==='region'?regions.value:groups.value) {
+  const candidates=layer.value==='region'
+    ? regions.value
+    : layer.value==='group'
+      ? [...groups.value,...regions.value.filter(c=>!c.area.members.length)]
+      : [...groups.value.filter(c=>!c.area.members.length),...regions.value.filter(c=>!c.area.members.length)]
+  for (const {area,outline} of candidates) {
     if (px<area.left || px>area.right || py<area.top || py>area.bottom) continue
     if (ctx.isPointInPath(outline,px-(area.left+area.right)/2,py-(area.top+area.bottom)/2)) {
-      return hits.find(h=>h.area===area)
+      return hits.find(h=>h.area===area) ?? {
+        x:event.offsetX,y:event.offsetY,w:0,h:0,
+        title:area.name+(!area.members.length?' · 空岛，点击选中或新建知识点':' · 点击展开'),area,id:area.id,
+      }
     }
   }
 }
@@ -550,7 +616,19 @@ function up(event:PointerEvent) {
   const item=hit(event)
   if (!drag.panning && item) {
     if (item.edge) emit('trace',[item.edge])
-    else if (item.area) goTo(layer.value==='region'?'group':'point',item.area)
+    else if (item.area) {
+      const area=item.area
+      const hasChildren=layout.value.groups.some(g=>g.region===area.id)
+      if (!area.members.length) {
+        emit('selectArea',area)
+        if (layer.value==='region' && hasChildren) goTo('group',area)
+        else goTo(layer.value==='region'?'region':'group',area)
+      } else {
+        emit('selectArea',undefined)
+        if (layer.value==='region') goTo(hasChildren?'group':'point',area)
+        else goTo('point',area)
+      }
+    }
     else if (item.id) emit('select',item.id)
   }
   drag=undefined
@@ -568,12 +646,12 @@ watch([()=>props.points,props.tree.notes],()=>{
   tracedArea=undefined
   layout.value=layoutPoints(props.points,props.tree,layout.value)
   hover()
-  if (!layout.value.dots.size) { moved=false;motion=undefined }
+  if (!hasContent.value) { moved=false;motion=undefined }
   if (!moved) fit()
   if (!hadFocus && props.selected && width && height) reveal(props.selected)
   drawSoon()
 },{immediate:true})
-watch([()=>props.matches,()=>props.excerpt],drawSoon)
+watch([()=>props.matches,()=>props.excerpt,()=>props.selectedArea],drawSoon)
 watch(()=>props.selected,id=>{
   tracedArea=undefined
   if (id && width && height) reveal(id)
@@ -597,7 +675,7 @@ onUnmounted(()=>{observer.disconnect();cancelAnimationFrame(frame)})
     <canvas ref="canvas" aria-label="知识点引用图" @wheel.prevent="wheel"
       @pointerdown="down" @pointermove="move" @pointerup="up" @pointerleave="clearHover()"
       @pointercancel="cancel" @lostpointercapture="cancel"/>
-    <div v-if="points.length" class="levels" role="group" aria-label="云图层级">
+    <div v-if="hasContent" class="levels" role="group" aria-label="云图层级">
       <button v-for="(name,key) in layers" :key="key" :aria-pressed="layer===key" @click="goTo(key)">{{ name }}</button>
     </div>
     <button v-if="links.length" class="trace" @click="emit('trace',links)"><ListTree/>引用清单</button>
