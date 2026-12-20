@@ -217,13 +217,12 @@ fn switching_to_an_occupied_or_unreachable_branch_retains_the_original_baseline(
 
 #[test]
 fn switching_keeps_the_prepared_commit_until_a_competing_branch_is_proven() -> Checked<()> {
-    // Read the same record as an earlier v5 installation would.
     fn pending_commit(device: &Device) -> Checked<String> {
         current(&device.app, device.id().as_deref(), |ws| {
             let raw: String = ws
                 .db
                 .query_row("SELECT outgoing FROM vault", [], |r| r.get(0))?;
-            Ok(serde_json::from_str::<Checkpoint>(&raw)?.head)
+            Ok(serde_json::from_str::<Outgoing>(&raw)?.batch.head)
         })
     }
     let root = tempdir()?;
@@ -327,7 +326,10 @@ fn lost_push_receipt_acknowledges_only_the_frozen_snapshot() -> Checked<()> {
     })?;
     let remote = Remote::open(&a.home, &config.repo, &config.branch)?;
     let head = remote.git.prepare(dir.path(), config.head())?;
-    let sent = Checkpoint::read(head, &info, dir.path())?;
+    let sent = Outgoing {
+        batch: Checkpoint::read(head, &info, dir.path())?,
+        previous: None,
+    };
     current(&a.app, Some(&id), |ws| {
         ws.db.execute(
             "UPDATE vault SET outgoing=?",
@@ -335,7 +337,7 @@ fn lost_push_receipt_acknowledges_only_the_frozen_snapshot() -> Checked<()> {
         )?;
         Ok(())
     })?;
-    remote.git.push(&sent.head, config.head())?;
+    remote.git.push(&sent.batch.head, config.head())?;
     drop(remote);
     a.edit(3, "推送过程中又保存了")?;
     let path = a.app.active()?.take().unwrap().root.clone();
@@ -343,7 +345,7 @@ fn lost_push_receipt_acknowledges_only_the_frozen_snapshot() -> Checked<()> {
     assert_eq!(a.action("status")?["status"]["pending"], true);
     assert_eq!(a.action("sync")?["status"]["pending"], false);
     let history = b.action("history")?;
-    assert_eq!(history["history"][1], sent.head);
+    assert_eq!(history["history"][1], sent.batch.head);
     assert_eq!(history["history"].as_array().unwrap().len(), 3);
     b.receive()?;
     assert_eq!(b.text()?, "推送过程中又保存了");

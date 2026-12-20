@@ -105,6 +105,7 @@ pub fn describe(error: Box<dyn std::error::Error>) -> String {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Plan {
     batch: String,
     old: String,
@@ -113,9 +114,8 @@ struct Plan {
     // Only pending operations carry the mapping. Completed receipts retain
     // hashes, not the edit history or a second copy of the document.
     intent: Option<String>,
-    #[serde(default)]
     anchors: serde_json::Value,
-    seal: Option<String>,
+    seal: String,
 }
 
 impl Plan {
@@ -138,12 +138,9 @@ fn fingerprint(
     supplied: &BTreeSet<String>,
     intent: Option<&str>,
 ) -> Checked<String> {
-    let core = (library, request, id, base, new, supplied);
-    // A lost D2/D3 response must still resolve with its original fingerprint.
-    Ok(digest(&match intent {
-        Some(hash) => serde_json::to_vec(&(core, hash))?,
-        None => serde_json::to_vec(&core)?,
-    }))
+    Ok(digest(&serde_json::to_vec(&(
+        library, request, id, base, new, supplied, intent,
+    ))?))
 }
 
 pub(crate) fn request_valid(request: &str) -> bool {
@@ -217,7 +214,7 @@ pub(crate) fn read_image(path: &Path, name: &str) -> Checked<Vec<u8>> {
     Ok(data)
 }
 
-// D2 returns all images with the note. Bound the whole page, not just the
+// We return all images with the note. Bound the whole page, not just the
 // latest submission, until the editor can load attachments on demand.
 const PAGE_LIMIT: usize = 40 * 1024 * 1024;
 
@@ -276,8 +273,7 @@ pub fn verify_documents(ws: &Workspace) -> Checked<()> {
         let data = read_image(&ws.root.join("notes/assets").join(&name), &name)?;
         sizes.insert(name, data.len());
     }
-    // Verification also runs before older workspaces have tree columns.
-    let mut rebuild_links = ws.version >= 4 && references::stale(&ws.db)?;
+    let mut rebuild_links = references::stale(&ws.db)?;
     let mut notes = ws.db.prepare("SELECT id,title FROM notes")?;
     for row in notes.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (id, title) = row?;
@@ -285,7 +281,7 @@ pub fn verify_documents(ws: &Workspace) -> Checked<()> {
             return Err("页面标题无效".into());
         }
         let (_, text) = document(ws, &id)?;
-        if ws.version >= 4 && !rebuild_links {
+        if !rebuild_links {
             rebuild_links = !references::projection_matches(&ws.db, &id, &text)?;
         }
         let mut size = text.len();
@@ -314,13 +310,10 @@ impl Workspace {
     }
 
     pub fn pages(&self) -> Checked<Vec<Page>> {
-        let sql = if self.version >= 7 {
+        let mut stmt = self.db.prepare(
             "SELECT n.id,n.title,n.parent,n.position,n.revision,EXISTS(SELECT 1 FROM map_islands m WHERE m.note=n.id)
-             FROM notes n WHERE n.deleted_at IS NULL ORDER BY n.parent,n.position,n.id"
-        } else {
-            "SELECT id,title,parent,position,revision,0 FROM notes WHERE deleted_at IS NULL ORDER BY parent,position,id"
-        };
-        let mut stmt = self.db.prepare(sql)?;
+             FROM notes n WHERE n.deleted_at IS NULL ORDER BY n.parent,n.position,n.id",
+        )?;
         let pages = stmt
             .query_map([], |r| {
                 Ok(Page {
@@ -509,9 +502,9 @@ impl Workspace {
             supplied: verified.supplied.keys().cloned().collect(),
             intent: verified.intent.clone(),
             anchors,
-            seal: None,
+            seal: String::new(),
         };
-        plan.seal = Some(plan.checksum(&verified.fingerprint)?);
+        plan.seal = plan.checksum(&verified.fingerprint)?;
         Ok(plan)
     }
 
@@ -533,12 +526,8 @@ impl Workspace {
 
     pub fn recover(&mut self) -> Checked<()> {
         self.check()?;
-        if self.version >= 5 {
-            crate::transfer::resume(self)?;
-        }
-        if self.version >= 3 {
-            crate::tree::recover(self)?;
-        }
+        crate::transfer::resume(self)?;
+        crate::tree::recover(self)?;
         let pending = self
             .db
             .query_row(
@@ -578,10 +567,9 @@ impl Workspace {
                 &plan.supplied,
                 plan.intent.as_deref(),
             )? != hash
-            || (self.version >= 4
-                && (plan.seal.as_ref() != Some(&plan.checksum(&hash)?)
-                    || !plan.anchors.is_array()
-                    || references::active(&self.db, &id)? != base))
+            || plan.seal != plan.checksum(&hash)?
+            || !plan.anchors.is_array()
+            || references::active(&self.db, &id)? != base
         {
             return Err("未完成的保存记录与原版本不符，已保留现场".into());
         }
@@ -653,10 +641,8 @@ impl Workspace {
         {
             return Err("保存基线不匹配，已停止恢复".into());
         }
-        if self.version >= 4 {
-            references::apply(&tx, &id, revision, &plan.anchors)?;
-            references::reindex(&tx, &id, std::str::from_utf8(&bytes)?)?;
-        }
+        references::apply(&tx, &id, revision, &plan.anchors)?;
+        references::reindex(&tx, &id, std::str::from_utf8(&bytes)?)?;
         tx.commit()?;
         Ok(())
     }

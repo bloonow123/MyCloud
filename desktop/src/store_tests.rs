@@ -64,6 +64,44 @@ fn accept_illustrated(ws: &Workspace) -> String {
 }
 
 #[test]
+fn old_workspace_is_rejected_before_publishing_pending_save() -> Checked<()> {
+    for version in [5, 7] {
+        let dir = tempdir()?;
+        let root = dir.path().join("old");
+        fs::create_dir(&root)?;
+        let ws = Workspace::create(&root, false)?;
+        let batch = accept_illustrated(&ws);
+        let request = illustrated(&ws);
+        // Leave the entire pending plan usable: the format gate alone must stop it.
+        ws.db.pragma_update(None, "user_version", version)?;
+        drop(ws);
+        let path = root.join("mycloud.sqlite3");
+        let before = fs::read(&path)?;
+        let notes = root.join("notes");
+        let assets = notes.join("assets");
+        let name = &request.assets[0].name;
+        let error = Workspace::open(&root, None)
+            .err()
+            .expect("old format accepted");
+        assert!(error.to_string().contains("新建知识库"));
+        assert!(Workspace::create(&root, false).is_err());
+        assert_eq!(fs::read(path)?, before);
+        assert_eq!(fs::read(notes.join("scratch.md"))?, b"");
+        assert_eq!(
+            fs::read_to_string(notes.join(format!(".{batch}-scratch.md")))?,
+            request.text
+        );
+        assert_eq!(
+            fs::read(assets.join(format!(".{batch}-{name}")))?,
+            b"GIF89a-test"
+        );
+        assert!(!assets.join(name).exists());
+        assert!(!dir.path().join("old.backups").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_pasted_image_inside_a_code_block_is_not_silently_dropped() {
     let dir = tempdir().unwrap();
     let mut ws = Workspace::create(dir.path(), false).unwrap();

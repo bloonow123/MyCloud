@@ -79,12 +79,16 @@ fn visits(db: &Connection) -> Checked<Vec<Visit>> {
 }
 
 fn purged(db: &Connection) -> Checked<HashSet<String>> {
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 6 {
-        return Ok(HashSet::new());
-    }
     Ok(db
         .prepare("SELECT id FROM purged_notes")?
         .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn removed_images(db: &Connection) -> Checked<HashSet<(String, String)>> {
+    Ok(db
+        .prepare("SELECT note,name FROM purged_assets")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -369,7 +373,21 @@ fn plan(ws: &Workspace, next: &Connection, resuming: bool) -> Checked<Vec<FileCh
     if !local_purged.is_subset(&remote_purged) {
         return Err("远端缺少已彻底删除的页面记录，不能自动接收".into());
     }
-    let newly_purged: HashSet<_> = remote_purged.difference(&local_purged).cloned().collect();
+    // Historical removals cannot authorize deleting an image imported again later.
+    let mut previous = removed_images(&ws.db)?;
+    let mut removed = HashSet::new();
+    for (note, name) in removed_images(next)? {
+        if local_purged.contains(&note) {
+            if !previous.remove(&(note, name)) {
+                return Err("远端改写了已有的附件清理记录，不能自动接收".into());
+            }
+        } else {
+            removed.insert(name);
+        }
+    }
+    if !previous.is_empty() {
+        return Err("远端缺少已有的附件清理记录，不能自动接收".into());
+    }
     check_totals(next, &read_base(&ws.db)?)?;
     // Point merges and damaged anchors retain their original identities. Even
     // a self-consistent remote database may have dropped a local receipt target.
@@ -401,8 +419,8 @@ fn plan(ws: &Workspace, next: &Connection, resuming: bool) -> Checked<Vec<FileCh
     let existing = images(&ws.db)?;
     let assets = images(next)?;
     for name in existing.difference(&assets) {
-        if newly_purged.is_empty() {
-            return Err("远端缺少本机登记的附件".into());
+        if !removed.contains(name) {
+            return Err("远端缺少本机登记的附件，且没有对应的新增清理记录".into());
         }
         if !valid_image_name(name) {
             return Err("附件名无效".into());
@@ -528,11 +546,8 @@ pub fn resume(ws: &mut Workspace) -> Checked<()> {
         DELETE FROM point_references; DELETE FROM point_aliases; DELETE FROM point_bindings;
         DELETE FROM points; DELETE FROM note_links; DELETE FROM link_index;
         DELETE FROM anchors; DELETE FROM notes; DELETE FROM assets; DELETE FROM visits;
-        DELETE FROM purged_notes;",
+        DELETE FROM purged_assets; DELETE FROM purged_notes; DELETE FROM map_islands;",
     )?;
-    if ws.version >= 7 {
-        tx.execute("DELETE FROM map_islands", [])?;
-    }
     for id in &incoming_purged {
         tx.execute(
             "DELETE FROM operations WHERE note=? AND pending IS NULL",
@@ -546,7 +561,7 @@ pub fn resume(ws: &mut Workspace) -> Checked<()> {
     references::rebuild(&tx, &ws.root)?;
     next.confirm(&tx)?;
     tx.execute("UPDATE vault SET receiving=NULL WHERE singleton=1", [])?;
-    if workspace::inspect(&tx)?.1 != ws.id {
+    if workspace::inspect(&tx)? != ws.id {
         return Err("接收后知识库身份不符".into());
     }
     tx.commit()?;

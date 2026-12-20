@@ -229,12 +229,7 @@ fn check_new_links(db: &Connection, old: &str, new: &str, damaged: &BTreeSet<&st
         }
     }
     let mut deleted = db.prepare("SELECT 1 FROM notes WHERE id=? AND deleted_at IS NOT NULL")?;
-    let has_purged = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 6;
-    let mut purged = if has_purged {
-        Some(db.prepare("SELECT 1 FROM purged_notes WHERE id=?")?)
-    } else {
-        None
-    };
+    let mut purged = db.prepare("SELECT 1 FROM purged_notes WHERE id=?")?;
     let mut valid = db.prepare(
         "SELECT 1 FROM anchors a JOIN notes n ON n.id=a.note
          WHERE a.note=? AND a.id=? AND a.state='ok' AND a.revision=n.revision",
@@ -246,9 +241,7 @@ fn check_new_links(db: &Connection, old: &str, new: &str, damaged: &BTreeSet<&st
         if deleted.exists([&link.note])? {
             return Err("新增引用指向回收站，请先恢复来源或移除该入口".into());
         }
-        if let Some(stmt) = purged.as_mut()
-            && stmt.exists([&link.note])?
-        {
+        if purged.exists([&link.note])? {
             return Err("新增引用指向已彻底删除的页面，请移除该入口".into());
         }
         if let Some(key) = link.anchor

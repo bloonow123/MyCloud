@@ -24,7 +24,7 @@ import SearchDialog from '../SearchDialog.vue'
 import ReferenceDialog from '../ReferenceDialog.vue'
 import OrganizeDialog from '../OrganizeDialog.vue'
 import { useDesktopTree } from './tree'
-import { firstDraft, openDocument, type DocumentState, type PageId } from './document'
+import { checkPurgeDrafts, firstDraft, openDocument, type DocumentState, type PageId } from './document'
 import LibraryPicker from './LibraryPicker.vue'
 import { sameRevision, useVault, type Library } from './vault'
 import VaultDialog from './VaultDialog.vue'
@@ -36,7 +36,11 @@ const knowledgeView=ref<InstanceType<typeof Knowledge>>()
 const Atlas=defineAsyncComponent(()=>import('./Atlas.vue'))
 const library=shallowRef<Library>()
 const vaultDialog=ref<InstanceType<typeof VaultDialog>>()
-const tree=useDesktopTree()
+const tree=useDesktopTree(async (library,id)=>{
+  const info=await desktopCall<{id:string;orphanAssets:number}>(library,'organize.purge',{id})
+  if (info.id!==id) throw new Error('页面已变化。')
+  await checkPurgeDrafts(library,id,info.orphanAssets,()=>unsafe.value,key=>byId.value.get(key)?.title)
+})
 const {notes,byId,busy,pending,retry,warning}=tree
 const pageDialog=ref<InstanceType<typeof PageDialog>>()
 const pointDialog=ref<InstanceType<typeof PointDialog>>()
@@ -270,9 +274,21 @@ async function collectPoint(id?:string, forceWhole=false) {
   if (!pageId) return
   const meta=byId.value.get(pageId)
   if (!meta) return warn('页面不在当前知识库中。')
-  if (unsafe.value.has(pageId)) return warn('请先按 Ctrl+S 保存「'+meta.title+'」，再收为知识点。')
+  const saveFirst=()=>warn('请先按 Ctrl+S 保存「'+meta.title+'」，再收为知识点。')
+  if (unsafe.value.has(pageId)) return saveFirst()
+  // Ctrl+S updates the editor, not the tree. For a closed tab, targets reads
+  // the latest saved revision under the library lock.
+  const page=pages.get(pageId), revision=page?.revision
+  const state=id ? undefined : editor.value?.view.state
+  let range
+  if (!forceWhole && state && !state.selection.main.empty) {
+    const {from,to}=state.selection.main
+    const text=state.sliceDoc(from,to)
+    if (!text.trim()) return warn('空白内容不能作为知识点依据。')
+    range={start:state.doc.lineAt(from).number-1,end:state.doc.lineAt(to-1).number,text}
+  }
   const ticket=++navigation
-  if (!pages.has(pageId)) {
+  if (!page) {
     try {
       const stored=await firstDraft(current.id,pageId)
       if (ticket!==navigation || current!==library.value) return
@@ -281,24 +297,21 @@ async function collectPoint(id?:string, forceWhole=false) {
       return warn('无法核实本机草稿，已暂停创建知识点。')
     }
   }
-  let range:{start:number; end:number}|undefined
-  let expectedRev=meta.revision
-  if (!id && !forceWhole && editor.value && active.value?.id===pageId) {
-    const {doc,selection}=editor.value.view.state
-    const {from,to}=selection.main
-    expectedRev=active.value.revision
-    if (to>from) {
-      range={start:doc.lineAt(from).number-1,end:doc.lineAt(to-1).number}
-    }
-  }
   try {
     const [,targetSource]=await Promise.all([
       model.refresh(),
       desktopCall<CaptureSource>(current.id,'targets',{id:pageId}),
     ])
-    if (ticket!==navigation || current!==library.value || document.querySelector('dialog[open]')) return
-    if (targetSource.id!==pageId || targetSource.revision!==expectedRev) {
+    if (ticket!==navigation || current!==library.value || treeBlocked.value || locked.value ||
+        picking.value || knowledge.value || leaving.value || document.querySelector('dialog[open]')) return
+    if (unsafe.value.has(pageId)) return saveFirst()
+    if (targetSource.id!==pageId || byId.value.get(pageId)!==meta || pages.get(pageId)!==page ||
+        (page && (page.revision!==revision || targetSource.revision!==revision))) {
       return warn('来源已变化，请刷新后再收为知识点。')
+    }
+    const now=editor.value?.view.state
+    if (state && (!now || state.doc!==now.doc || !state.selection.eq(now.selection))) {
+      return warn('编辑内容或选区已变化，请重新收为知识点。')
     }
     const seed=resolveCapture(targetSource,meta.title,range)
     if ('blank' in seed) return warn('空白内容不能作为知识点依据。')
@@ -322,12 +335,10 @@ async function toggleIsland(id:string, pinned:boolean) {
   if (treeBlocked.value || locked.value) return
   const meta=byId.value.get(id)
   if (!meta) return
-  const depth=tree.path(id).length
+  const kind=tree.path(id).length===1?'母岛':'子岛'
   await tree.setIsland(id,pinned)
   if (!warning.value && !pending.value) {
-    warn(pinned
-      ? '已在云图创建'+(depth===1?'母岛':'子岛')+'「'+meta.title+'」'
-      : '已从云图移出空岛「'+meta.title+'」（若岛内已有知识点，将由知识点继续保留）')
+    warn((pinned?'已固定为云图':'已取消固定')+kind+'「'+meta.title+'」')
   }
 }
 
@@ -341,14 +352,17 @@ function openSelectionMenu(event:MouseEvent) {
   selectionMenu.value={x:Math.max(8,x),y:Math.max(8,y)}
 }
 
-function copySelectedText() {
+async function copySelectedText() {
   const view=editor.value?.view
   selectionMenu.value=undefined
   if (!view) return
   const {from,to}=view.state.selection.main
   if (to<=from) return
-  const text=view.state.sliceDoc(from,to)
-  void navigator.clipboard?.writeText(text).catch(()=>{})
+  try {
+    await navigator.clipboard.writeText(view.state.sliceDoc(from,to))
+  } catch {
+    warn('复制失败，请选中文字后按 Ctrl+C 复制。')
+  }
 }
 
 function dismissSelectionMenu() {
@@ -887,6 +901,10 @@ onUnmounted(()=>{
       <div v-if="warning || pending" role="alert" class="notice">
         <span>{{ warning || (busy?'正在核对页面变更…':'页面变更结果待核。') }}</span>
         <button v-if="pending" :disabled="busy" @click="reconcileTree">{{ retry?'重试原操作':'核对变更' }}</button>
+      </div>
+      <div v-if="points?.pending.value && !points.busy.value" role="alert" class="notice">
+        <span>知识点变更待核对，已保留原请求。请勿重复提交。</span>
+        <button :disabled="opening" @click="showKnowledge()">前往云图核对</button>
       </div>
       <Atlas v-if="mountedAtlas" v-show="inAtlas" @open="openNote"/>
       <div v-show="!inAtlas" class="writing" :inert="waitingForTree"

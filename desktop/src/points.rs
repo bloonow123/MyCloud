@@ -16,7 +16,6 @@ use std::collections::HashMap;
 mod tests;
 
 pub(crate) const SCHEMA: &str = "
-    ALTER TABLE library ADD COLUMN point_version INTEGER NOT NULL DEFAULT 1 CHECK(point_version>0);
     CREATE TABLE points(
         id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, question TEXT NOT NULL,
         lit INTEGER NOT NULL CHECK(lit IN (0,1)), home TEXT REFERENCES notes(id),

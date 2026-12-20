@@ -83,29 +83,30 @@ const TABLES: &[Table] = &[
         columns: "kind,subject,day,first_ms,last_ms,entries,duration_ms",
         order: "kind,subject,day",
     },
+    Table {
+        file: "purged.json",
+        name: "purged_notes",
+        columns: "id,purged_at",
+        order: "id",
+    },
+    Table {
+        file: "purged-assets.json",
+        name: "purged_assets",
+        columns: "note,name",
+        order: "note,name",
+    },
+    Table {
+        file: "islands.json",
+        name: "map_islands",
+        columns: "note",
+        order: "note",
+    },
 ];
-
-const PURGED_TABLE: Table = Table {
-    file: "purged.json",
-    name: "purged_notes",
-    columns: "id,purged_at",
-    order: "id",
-};
-
-const ISLANDS_TABLE: Table = Table {
-    file: "islands.json",
-    name: "map_islands",
-    columns: "note",
-    order: "note",
-};
 
 pub(crate) fn file_limit(relative: &str) -> Option<u64> {
     if relative == MANIFEST {
         Some(1024 * 1024)
-    } else if TABLES.iter().any(|t| t.file == relative)
-        || relative == PURGED_TABLE.file
-        || relative == ISLANDS_TABLE.file
-    {
+    } else if TABLES.iter().any(|t| t.file == relative) {
         Some(LIMIT)
     } else if let Some(id) = relative
         .strip_prefix("notes/")
@@ -183,10 +184,10 @@ fn field(table: &str, column: &str, raw: ValueRef<'_>) -> Checked<Value> {
         ValueRef::Text(bytes) => {
             let text = std::str::from_utf8(bytes)?;
             let legal = match (table, column) {
-                ("notes", "id") | ("purged_notes", "id") | ("map_islands", "note") => {
-                    valid_id(text)
-                }
-                ("assets", "name") => valid_image_name(text),
+                ("notes", "id")
+                | ("purged_notes", "id")
+                | ("map_islands" | "purged_assets", "note") => valid_id(text),
+                ("assets" | "purged_assets", "name") => valid_image_name(text),
                 ("points", "id") => store::request_valid(text),
                 ("anchors", "id") => hex_id(text),
                 ("notes", "title") | ("points", "name") => text.chars().count() <= 120,
@@ -317,26 +318,9 @@ fn project(ws: &Workspace, lineage: &str, dest: Option<&Path>) -> Checked<State>
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let has_purged = ws.version >= 6
-        && ws
-            .db
-            .prepare("SELECT 1 FROM purged_notes LIMIT 1")?
-            .exists([])?;
-    let has_islands = ws.version >= 7
-        && ws
-            .db
-            .prepare("SELECT 1 FROM map_islands LIMIT 1")?
-            .exists([])?;
-    let schema = if has_islands {
-        7
-    } else if has_purged {
-        6
-    } else {
-        5
-    };
     let mut state = State {
         format: 1,
-        schema,
+        schema: workspace::VERSION,
         lineage: lineage.to_owned(),
         tree_version,
         point_version,
@@ -347,24 +331,6 @@ fn project(ws: &Workspace, lineage: &str, dest: Option<&Path>) -> Checked<State>
         state.tables.insert(table.file.into(), digest(&bytes));
         if let Some(dir) = dest {
             create(&dir.join(table.file), &bytes)?;
-        }
-    }
-    if has_purged {
-        let bytes = PURGED_TABLE.bytes(&ws.db)?;
-        state
-            .tables
-            .insert(PURGED_TABLE.file.into(), digest(&bytes));
-        if let Some(dir) = dest {
-            create(&dir.join(PURGED_TABLE.file), &bytes)?;
-        }
-    }
-    if has_islands {
-        let bytes = ISLANDS_TABLE.bytes(&ws.db)?;
-        state
-            .tables
-            .insert(ISLANDS_TABLE.file.into(), digest(&bytes));
-        if let Some(dir) = dest {
-            create(&dir.join(ISLANDS_TABLE.file), &bytes)?;
         }
     }
     Ok(state)
@@ -516,8 +482,6 @@ pub(crate) fn export_with(
 /// result against its original verified snapshot before accepting the change.
 pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
     check_dirs(src)?;
-    let mut has_purged_file = false;
-    let mut has_islands_file = false;
     for entry in src.read_dir()? {
         let entry = entry?;
         let name = entry
@@ -525,17 +489,7 @@ pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
             .into_string()
             .map_err(|_| "快照含无效文件名")?;
         let directory = matches!(name.as_str(), "notes" | "assets");
-        if name == PURGED_TABLE.file {
-            has_purged_file = true;
-        }
-        if name == ISLANDS_TABLE.file {
-            has_islands_file = true;
-        }
-        if (!directory
-            && !TABLES.iter().any(|t| t.file == name)
-            && name != PURGED_TABLE.file
-            && name != ISLANDS_TABLE.file
-            && name != MANIFEST)
+        if (!directory && !TABLES.iter().any(|t| t.file == name) && name != MANIFEST)
             || !checked(&entry.path(), directory)?
         {
             return Err("快照含未登记文件或目录".into());
@@ -544,18 +498,14 @@ pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
     let bytes = read_file(&src.join(MANIFEST), file_limit(MANIFEST).unwrap())?;
     let m: Manifest = serde_json::from_slice(&bytes)?;
     let state = m.state;
-    let db_version = tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
-    let expected_tables = match state.schema {
-        5 if db_version >= 5 && !has_purged_file && !has_islands_file => TABLES.len(),
-        6 if db_version >= 6 && has_purged_file && !has_islands_file => TABLES.len() + 1,
-        7 if db_version >= 7 && has_islands_file => TABLES.len() + 1 + usize::from(has_purged_file),
-        _ => return Err("快照格式、版本或清单摘要无效".into()),
-    };
+    if state.schema != workspace::VERSION {
+        return Err("快照版本不受支持，请使用当前版本生成的备份或同步分支".into());
+    }
     if state.format != 1
         || !hex_id(&state.lineage)
         || !(1..=MAX_VERSION).contains(&state.tree_version)
         || !(1..=MAX_VERSION).contains(&state.point_version)
-        || state.tables.len() != expected_tables
+        || state.tables.len() != TABLES.len()
         || !tx.query_row(
             "SELECT strftime('%Y-%m-%d %H:%M:%f',?1) IS ?1",
             [&m.created_at],
@@ -571,32 +521,6 @@ pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
         let hash = state.tables.get(table.file).ok_or("快照缺少元数据表")?;
         table.insert(tx, src, hash)?;
     }
-    if has_purged_file {
-        let hash = state
-            .tables
-            .get(PURGED_TABLE.file)
-            .ok_or("快照缺少元数据表")?;
-        PURGED_TABLE.insert(tx, src, hash)?;
-        if !tx
-            .prepare("SELECT 1 FROM purged_notes LIMIT 1")?
-            .exists([])?
-        {
-            return Err("快照格式、版本或清单摘要无效".into());
-        }
-    }
-    if has_islands_file {
-        let hash = state
-            .tables
-            .get(ISLANDS_TABLE.file)
-            .ok_or("快照缺少元数据表")?;
-        ISLANDS_TABLE.insert(tx, src, hash)?;
-        if !tx
-            .prepare("SELECT 1 FROM map_islands LIMIT 1")?
-            .exists([])?
-        {
-            return Err("快照格式、版本或清单摘要无效".into());
-        }
-    }
     tx.execute("UPDATE library SET tree_version=?1,tree_floor=?1,point_version=?2,point_floor=?2 WHERE singleton=1",
         params![state.tree_version,state.point_version])?;
     check_metadata(tx)?;
@@ -607,7 +531,7 @@ pub(crate) fn verified(src: &Path) -> Checked<(Connection, Info)> {
     let mut db = Connection::open_in_memory()?;
     db.execute_batch("PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON")?;
     let tx = db.transaction()?;
-    workspace::empty_schema(&tx, src)?;
+    workspace::empty_schema(&tx)?;
     let info = import(&tx, src)?;
     payloads(&tx, src, false, |_, _| Ok(()))?;
     tx.commit()?;

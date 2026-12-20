@@ -109,9 +109,6 @@ fn close_gap(db: &Connection, id: &str) -> Checked<()> {
 }
 
 fn normalize_islands(tx: &Connection) -> Checked<()> {
-    if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 7 {
-        return Ok(());
-    }
     tx.execute(
         "DELETE FROM map_islands WHERE note IN (
             SELECT n.id FROM notes n
@@ -171,15 +168,9 @@ impl Change {
             return Err("页面树已更新，请刷新后重新操作".into());
         }
         let db = &ws.db;
-        // A v3 pending create must be completed before the v4 migration.
-        let legacy = ws.version < 4;
         let current: Option<(Option<String>, String, bool)> = db
             .query_row(
-                if legacy {
-                    "SELECT parent,title,0 FROM notes WHERE id=?"
-                } else {
-                    "SELECT parent,title,deleted_at IS NOT NULL FROM notes WHERE id=?"
-                },
+                "SELECT parent,title,deleted_at IS NOT NULL FROM notes WHERE id=?",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -216,7 +207,6 @@ impl Change {
             _ => return Err("页面回收状态已变化".into()),
         };
         if matches!(self.action, Action::Create { .. } | Action::Extract(_))
-            && ws.version >= 6
             && db
                 .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
                 .exists([id])?
@@ -226,22 +216,14 @@ impl Change {
         if let Some(p) = parent
             && (!valid_id(p)
                 || !db
-                    .prepare(if legacy {
-                        "SELECT 1 FROM notes WHERE id=?"
-                    } else {
-                        "SELECT 1 FROM notes WHERE id=? AND deleted_at IS NULL"
-                    })?
+                    .prepare("SELECT 1 FROM notes WHERE id=? AND deleted_at IS NULL")?
                     .exists([p])?)
         {
             return Err("目标父页不存在".into());
         }
-        let conflict = if legacy {
-            "SELECT 1 FROM notes WHERE parent IS ? AND title=? AND id<>?"
-        } else {
-            "SELECT 1 FROM notes WHERE parent IS ? AND title=? AND id<>? AND deleted_at IS NULL"
-        };
         if let Some(name) = name
-            && db.prepare(conflict)?.exists(params![parent, name, id])?
+            && db.prepare("SELECT 1 FROM notes WHERE parent IS ? AND title=? AND id<>? AND deleted_at IS NULL")?
+                .exists(params![parent, name, id])?
         {
             return Err("同一层级已存在同名页面".into());
         }
@@ -420,10 +402,9 @@ impl TreeReceipt {
     // All command families use a single logical request namespace.
     fn recorded(&self, ws: &Workspace, hash: &str, pending: bool) -> Checked<bool> {
         let db = &ws.db;
-        if ws.version >= 4
-            && db
-                .prepare("SELECT 1 FROM point_operations WHERE request=?")?
-                .exists([&self.request_id])?
+        if db
+            .prepare("SELECT 1 FROM point_operations WHERE request=?")?
+            .exists([&self.request_id])?
         {
             return Err("操作标识已用于知识点修改".into());
         }
@@ -468,7 +449,7 @@ pub(crate) fn recover(ws: &mut Workspace) -> Checked<()> {
     let Some((action, json)) = row else {
         return Ok(());
     };
-    if ws.version >= 6 && action == "purge" {
+    if action == "purge" {
         let (request, plan): (Change, PurgePlan) = serde_json::from_str(&json)?;
         let (receipt, hash) = request.identify(ws)?;
         if !receipt.recorded(ws, &hash, true)? {
@@ -488,7 +469,7 @@ pub(crate) fn recover(ws: &mut Workspace) -> Checked<()> {
             request.base,
         );
     }
-    let (request, plan): (Change, Option<Plan>) = if ws.version >= 4 && action == "extract" {
+    let (request, plan): (Change, Option<Plan>) = if action == "extract" {
         let (request, plan) = serde_json::from_str(&json)?;
         (request, Some(plan))
     } else {
@@ -523,15 +504,7 @@ pub(crate) fn recover(ws: &mut Workspace) -> Checked<()> {
         _ => return Err("建页待办类型不匹配".into()),
     };
     let tx = ws.db.transaction()?;
-    let pos: i64 = if ws.version < 4 {
-        tx.query_row(
-            "SELECT count(*)+1 FROM notes WHERE parent IS ?",
-            [parent],
-            |r| r.get(0),
-        )?
-    } else {
-        append_position(&tx, parent, &receipt.id)?
-    };
+    let pos = append_position(&tx, parent, &receipt.id)?;
     tx.execute(
         "INSERT INTO notes(id,title,revision,digest,parent,position) VALUES(?,?,1,?,?,?)",
         params![receipt.id, title.trim(), child_digest, parent, pos],

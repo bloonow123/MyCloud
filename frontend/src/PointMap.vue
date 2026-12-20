@@ -19,7 +19,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   select:[id:string]
-  selectArea:[area:Area|undefined]
+  selectArea:[id?:string]
   level:[layer:Layer]
   trace:[edges:Connection[]]
 }>()
@@ -230,7 +230,12 @@ function reveal(id:string) {
   }
   drawSoon()
 }
-defineExpose({reveal,showExcerpt:()=>goTo('excerpt')})
+function emptyArea(id:string) {
+  const {regions,groups}=layout.value
+  const area=regions.find(a=>a.id===id) ?? groups.find(a=>a.id===id)
+  if (area && !area.members.length) return area
+}
+defineExpose({reveal,emptyArea,showExcerpt:()=>goTo('excerpt')})
 
 // The hit list contains only painted objects, in paint order. The all-links
 // list also exposes intra-area citations and lines hidden by viewport clipping.
@@ -294,20 +299,22 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
   const areas=level==='region'?layout.value.regions:layout.value.groups
   const selectedDot=selected()
   const edgesHere=edges(level)
-  let focus=hovered?.id ?? (grouped
+  const crowded=grouped && edgesHere.length>9
+  let context=grouped
     ? tracedArea ?? props.selectedArea ?? (level==='group' ? (selectedDot?.group ?? props.selected) : selectedDot?.region)
-    : props.selected)
-  if (grouped && !focus && edgesHere.length>9) {
+    : props.selected
+  if (crowded && !context) {
     // The densest overview would otherwise be a mesh of crossing counts.
     // Keep a single starting neighbourhood until the pointer chooses another.
     let largest=0
     for (const area of areas) {
       const {x,y}=project(area)
       if (x<0 || x>width || y<0 || y>height || area.members.length<=largest) continue
-      focus=area.id
+      context=area.id
       largest=area.members.length
     }
   }
+  const focus=hovered?.id ?? context
   const nearby=new Set<string>()
   const visible=(x:number,y:number,w:number,h:number)=>x+w>0 && x-w<width && y+h>0 && y-h<height
   const circle=(x:number,y:number,r:number,color:string)=>{
@@ -358,9 +365,11 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
     if (edge.from===edge.to) continue
     const active=edge.from===focus || edge.to===focus || hovered?.edge===edge
     if (active) {nearby.add(edge.from);nearby.add(edge.to)}
-    if (!active && ((grouped && focus) || centers.size>120)) continue
+    // Hovering a direct point adds emphasis, not a new visibility filter.
+    const inContext=grouped && (edge.from===context || edge.to===context)
+    if (!active && !inContext && ((crowded && context) || centers.size>120)) continue
     const source=centers.get(edge.from),target=centers.get(edge.to)
-    if (!source && !target || !active && (!source || !target)) continue
+    if (!source && !target || !active && !inContext && (!source || !target)) continue
     const a=source ?? project(dots.get(edge.from)!)
     const b=target ?? project(dots.get(edge.to)!)
     if (!visible((a.x+b.x)/2,(a.y+b.y)/2,Math.abs(a.x-b.x)/2+40,Math.abs(a.y-b.y)/2+40)) continue
@@ -620,11 +629,11 @@ function up(event:PointerEvent) {
       const area=item.area
       const hasChildren=layout.value.groups.some(g=>g.region===area.id)
       if (!area.members.length) {
-        emit('selectArea',area)
+        emit('selectArea',area.id)
         if (layer.value==='region' && hasChildren) goTo('group',area)
         else goTo(layer.value==='region'?'region':'group',area)
       } else {
-        emit('selectArea',undefined)
+        emit('selectArea')
         if (layer.value==='region') goTo(hasChildren?'group':'point',area)
         else goTo('point',area)
       }

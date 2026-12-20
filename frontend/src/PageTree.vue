@@ -174,6 +174,13 @@ function stopAutoScroll() {
   }
 }
 
+function refreshDrop() {
+  const state = drag.value
+  if (!state?.active) return
+  drop.value = resolveDrop(state.id, state.x, state.y)
+  scheduleAutoExpand(drop.value, state.id)
+}
+
 function stepAutoScroll() {
   scrollFrame = 0
   const state = drag.value
@@ -187,11 +194,7 @@ function stepAutoScroll() {
   if (!delta) return
   const before = container.scrollTop
   container.scrollTop += delta
-  if (container.scrollTop !== before) {
-    drop.value = resolveDrop(state.id, state.x, state.y)
-    scheduleAutoExpand(drop.value, state.id)
-    scrollFrame = requestAnimationFrame(stepAutoScroll)
-  }
+  if (container.scrollTop !== before) scrollFrame = requestAnimationFrame(stepAutoScroll)
 }
 
 function detachDragListeners() {
@@ -234,21 +237,19 @@ function onPointerMove(event: PointerEvent) {
     window.getSelection()?.removeAllRanges()
   }
   event.preventDefault()
-  drop.value = resolveDrop(state.id, event.clientX, event.clientY)
-  scheduleAutoExpand(drop.value, state.id)
+  refreshDrop()
   if (!scrollFrame) scrollFrame = requestAnimationFrame(stepAutoScroll)
 }
 
 function onPointerUp(event: PointerEvent) {
   const state = drag.value
   if (!state || event.pointerId !== state.pointerId) return
-  const wasActive = state.active
-  const draggedId = state.id
-  const target = wasActive ? (drop.value ?? resolveDrop(draggedId, event.clientX, event.clientY)) : undefined
+  // A wheel or auto-scroll can move the rows before the next scroll event.
+  const target = state.active ? resolveDrop(state.id, event.clientX, event.clientY) : undefined
   cancelDrag()
-  if (!wasActive || !target) return
+  if (!target) return
   if (target.parent) expanded.add(target.parent)
-  emit('moveTo', draggedId, target.parent, target.before)
+  emit('moveTo', state.id, target.parent, target.before)
 }
 
 function onPointerDown(event: PointerEvent, page: Page) {
@@ -308,7 +309,7 @@ onUnmounted(cancelDrag)
     <button aria-label="刷新页面树" title="刷新页面树" :disabled="busy" @click="emit('refresh')"><RefreshCw/></button>
     <button aria-label="新建根页面" title="新建根页面" :disabled="busy" @click="emit('create', null)"><Plus/></button>
   </div>
-  <nav ref="nav" aria-label="笔记" :aria-busy="busy" :class="{ dragging: drag?.active }">
+  <nav ref="nav" aria-label="笔记" :aria-busy="busy" :class="{ dragging: drag?.active }" @scroll="refreshDrop">
     <div v-for="{ page, depth, branch, first, last } in rows" :key="page.id"
       :data-id="page.id"
       class="node" :class="{
@@ -347,9 +348,15 @@ onUnmounted(cancelDrag)
               <button :disabled="first" @click="emit('reorder', page.id, -1)"><ArrowUp/>上移</button>
               <button :disabled="last" @click="emit('reorder', page.id, 1)"><ArrowDown/>下移</button>
               <template v-if="allowOrganize">
-                <button v-if="depth <= 1" @click="emit('island', page.id, !page.island)">
-                  <MapPin/>{{ page.island ? '移出云图空岛' : depth === 0 ? '在云图创建母岛' : '在云图创建子岛' }}
-                </button>
+                <template v-if="depth <= 1">
+                  <button :aria-describedby="page.island ? 'unpin-hint' : undefined" @click="emit('island', page.id, !page.island)">
+                    <MapPin/>{{ page.island ? '取消固定' : '固定为云图' }}{{ depth === 0 ? '母岛' : '子岛' }}
+                  </button>
+                  <small v-if="page.island" id="unpin-hint">
+                    <template v-if="depth === 0 && children.get(page.id)?.some(child => child.island)">同时取消直属子岛的固定。<br></template>
+                    不会删除知识点或正文。
+                  </small>
+                </template>
                 <button @click="emit('collect', page.id)"><Network/>收为知识点</button>
                 <button @click="emit('organize','extract',page.id)"><FileOutput/>提取章节</button>
                 <button class="remove" @click="emit('organize','delete',page.id)"><Trash2/>删除页面</button>
@@ -420,6 +427,7 @@ nav.dragging .node-tools { opacity:0 !important; pointer-events:none !important 
 .page-menu { display:grid; padding:5px; min-width:140px; color:#39475e }
 .page-menu button { justify-content:flex-start; font-size:13px; gap:10px }
 .page-menu svg { width:15px; color:var(--muted) }
+.page-menu small { padding:0 10px 5px; line-height:1.5; color:var(--muted) }
 .page-menu button:nth-child(3) { margin-top:5px }
 .page-menu .remove { color:#b03636; margin-top:4px }
 .page-menu .remove svg { color:inherit }

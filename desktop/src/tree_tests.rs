@@ -608,6 +608,12 @@ fn purge_removes_files_orphan_assets_and_blocks_point_dependencies() -> Checked<
             .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
             .exists([&victim])?
     );
+    let removed = ws
+        .db
+        .prepare("SELECT name FROM purged_assets WHERE note=?")?
+        .query_map([&victim], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(removed, [only_img]);
     assert!(
         !ws.db
             .prepare("SELECT 1 FROM visits WHERE kind='page' AND subject=?")?
@@ -645,7 +651,7 @@ fn purge_removes_files_orphan_assets_and_blocks_point_dependencies() -> Checked<
     }))?;
     assert!(ws.save(bad_link).is_err());
 
-    // Purging every remaining page leaves a valid reopenable v6 workspace.
+    // Purging every remaining page leaves a valid reopenable workspace.
     for (k, id) in [(19, "scratch"), (20, keeper.as_str()), (21, child.as_str())] {
         let del = removal(&mut ws, id, None)?;
         ws.change_tree(command(&ws, k * 2, del)).unwrap();
@@ -694,6 +700,7 @@ fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Check
         "md_removed",
         "asset_removed",
         "external",
+        "external_image",
         "corrupt",
     ] {
         let dir = tempdir()?;
@@ -736,14 +743,19 @@ fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Check
                 fs::remove_file(&img)?;
             }
             "external" => fs::write(&md, b"edited externally")?,
+            "external_image" => fs::write(&img, b"changed image")?,
             _ => {}
         }
         drop(ws);
-        if matches!(phase, "external" | "corrupt") {
+        if matches!(phase, "external" | "external_image" | "corrupt") {
             assert!(Workspace::open(dir.path(), None).is_err(), "{phase}");
+            assert!(md.exists());
             assert!(img.exists());
             if phase == "external" {
                 assert_eq!(fs::read(&md)?, b"edited externally");
+            } else if phase == "external_image" {
+                assert_eq!(fs::read(&img)?, b"changed image");
+                assert_eq!(fs::read_to_string(&md)?, format!("![图](assets/{image})"));
             }
             continue;
         }
@@ -755,6 +767,11 @@ fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Check
                 ws.db
                     .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
                     .exists([&victim])?
+            );
+            assert!(
+                ws.db
+                    .prepare("SELECT 1 FROM purged_assets WHERE note=? AND name=?")?
+                    .exists([&victim, &image])?
             );
             assert_eq!(ws.lookup_tree(&req)?.as_ref(), Some(&receipt));
         }

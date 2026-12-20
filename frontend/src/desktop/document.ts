@@ -37,6 +37,27 @@ export async function firstDraft(library:string,id?:PageId) {
   })
 }
 
+// A pasted Markdown image can preview from disk without a copy in the draft.
+// Check keys only, including closed tabs; read the live buffers after the await.
+export async function checkPurgeDrafts(library:string,id:PageId,orphanAssets:number,
+    buffers:()=>ReadonlySet<PageId>,title:(id:PageId)=>string|undefined) {
+  let draft:PageId|undefined
+  try {
+    draft=await firstDraft(library,orphanAssets===0 ? id : undefined)
+  } catch {
+    throw new Error('无法核实本机草稿，请先检查本地存储后再彻底删除。')
+  }
+  const open=buffers()
+  if (draft===id || open.has(id)) {
+    throw new Error('此页仍有本机草稿，请先恢复该页并处理草稿后再彻底删除。')
+  }
+  const other=draft ?? open.values().next().value
+  if (orphanAssets!==0 && other) {
+    const label=title(other)
+    throw new Error(`${label ? '「'+label+'」' : '其他页面'}仍有本机草稿或待核操作，可能使用待清理的图片。请先保存或处理后再彻底删除。`)
+  }
+}
+
 async function draft(library:string, id:PageId, value?:Draft|null) {
   const db=await openDrafts()
   return new Promise<Draft|undefined>((resolve,reject)=>{

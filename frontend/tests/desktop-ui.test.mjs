@@ -228,16 +228,11 @@ test('desktop: stale search results cannot replace the latest hit or the origina
   assert.match(await editor.innerText(),/原文未保存！$/)
 })
 
-test('desktop: sidebar drag-and-drop reorders, reparents, returns to root, and cancels on Escape',async t=>{
+async function dragWorkspace(t,pages) {
   const {p,click}=await workspace(t,{sample:true})
-  await p.evaluate(()=>{
+  await p.evaluate(pages=>{
     const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
     let version=1
-    let pages=[
-      {id:'a',title:'甲',parent:null,position:1,revision:1},
-      {id:'b',title:'乙',parent:'a',position:1,revision:1},
-      {id:'welcome',title:'示例',parent:null,position:2,revision:1},
-    ]
     window.moves=[]
     ipc.invoke=async(cmd,args)=>{
       if(cmd==='select_library') return {id:'test',name:'样例库',pages:structuredClone(pages),treeVersion:version}
@@ -257,8 +252,17 @@ test('desktop: sidebar drag-and-drop reorders, reparents, returns to root, and c
       }
       return invoke(cmd,args)
     }
-  })
+  },pages)
   await click('新建知识库')
+  return {p,click}
+}
+
+test('desktop: sidebar drag-and-drop reorders, reparents, returns to root, and cancels on Escape',async t=>{
+  const {p,click}=await dragWorkspace(t,[
+    {id:'a',title:'甲',parent:null,position:1,revision:1},
+    {id:'b',title:'乙',parent:'a',position:1,revision:1},
+    {id:'welcome',title:'示例',parent:null,position:2,revision:1},
+  ])
   await click('展开：甲')
 
   async function dragTo(sourceId,targetId,ratio){
@@ -311,6 +315,51 @@ test('desktop: sidebar drag-and-drop reorders, reparents, returns to root, and c
   assert.equal(await p.evaluate(()=>window.moves.length),4)
 })
 
+test('desktop: sidebar wheel updates the drop hint and release target without moving the pointer',async t=>{
+  const {p}=await dragWorkspace(t,Array.from({length:35},(_,i)=>({
+    id:'note'+i,title:'笔记'+i,parent:null,position:i+1,revision:1,
+  })))
+  await p.setViewportSize({width:1210,height:806})
+  const row=id=>p.locator(`.node[data-id="${id}"]`)
+  const from=await row('note0').locator('.page-link').boundingBox()
+  const first=await row('note4').boundingBox()
+  const last=await row('note12').boundingBox()
+  await p.mouse.move(from.x+40,from.y+from.height/2)
+  await p.mouse.down()
+  await p.mouse.move(first.x+65,first.y+first.height/2,{steps:8})
+  await p.locator('.drop-inside[data-id="note4"]').waitFor()
+  await p.mouse.wheel(0,last.y-first.y)
+  await p.locator('.drop-inside[data-id="note12"]').waitFor()
+  await p.mouse.up()
+  await p.waitForFunction(()=>window.moves.length===1)
+  assert.deepEqual(await p.evaluate(()=>window.moves[0]),{id:'note0',parent:'note12',before:null})
+})
+
+test('desktop: a dirty buffer not yet in IndexedDB blocks clearing pictures from another page',async t=>{
+  const {p,click}=await workspace(t)
+  await click('新建知识库')
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    // Simulate a draft key which has not reached storage yet.
+    const getKey=IDBObjectStore.prototype.getKey
+    IDBObjectStore.prototype.getKey=function(){return getKey.call(this,['other','unrelated'])}
+    const note={id:'t',title:'源页',parent:null,deletedAt:'2026-12-19 10:00:00.000',revision:2}
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='knowledge' && args.op==='organize.trash') return {library:'test',treeVersion:1,notes:[note]}
+      if(cmd==='knowledge' && args.op==='organize.purge') return {
+        ...note,library:'test',treeVersion:1,token:'token',blocked:null,blockingPoints:[],backlinks:[],orphanAssets:1,
+      }
+      return invoke(cmd,args)
+    }
+  })
+  await p.locator('.cm-content:visible').press('Control+End')
+  await p.keyboard.insertText('![图](assets/'+'a'.repeat(64)+'.png)')
+  await click('回收站')
+  await click('彻底删除：源页')
+  await p.getByRole('alert').filter({hasText:'「甲」仍有本机草稿'}).waitFor()
+  assert.equal(await p.getByRole('button',{name:'确认彻底删除'}).count(),0)
+})
+
 test('desktop: trash permanent delete blocks on point dependency or local draft and purges clean item',async t=>{
   const {p,click}=await workspace(t)
   await p.evaluate(()=>{
@@ -320,6 +369,7 @@ test('desktop: trash permanent delete blocks on point dependency or local draft 
       {id:'t1',title:'受阻页',parent:null,deletedAt:'2026-12-19 10:00:00.000',revision:2},
       {id:'t2',title:'可清页',parent:null,deletedAt:'2026-12-19 10:01:00.000',revision:3},
     ]
+    window.orphanAssets=2
     window.purges=[]
     ipc.invoke=async(cmd,args)=>{
       if(cmd==='read_tree') return {library:'test',notes:[{id:'a',title:'甲',parent:null,position:1,revision:1},{id:'b',title:'乙',parent:'a',position:1,revision:1}],treeVersion:version}
@@ -335,7 +385,7 @@ test('desktop: trash permanent delete blocks on point dependency or local draft 
         return {
           library:'test',id:'t2',title:'可清页',revision:3,deletedAt:'2026-12-19 10:01:00.000',
           treeVersion:version,token:'tok2',blocked:null,blockingPoints:[],
-          backlinks:[{id:'a',title:'甲',revision:1,line:0,anchor:null,embed:false}],orphanAssets:2,
+          backlinks:[{id:'a',title:'甲',revision:1,line:0,anchor:null,embed:false}],orphanAssets:window.orphanAssets,
         }
       }
       if(cmd==='change_tree' && args.request.action==='purge'){
@@ -354,32 +404,51 @@ test('desktop: trash permanent delete blocks on point dependency or local draft 
   assert.equal(await p.getByRole('button',{name:'确认彻底删除'}).isDisabled(),true)
   await p.locator('dialog[open]').getByRole('button',{name:'回收站'}).click()
 
-  // Seed a local IndexedDB draft for t2 to verify draft guard.
-  await p.evaluate(()=>new Promise((resolve,reject)=>{
+  const draft=(id,keep)=>p.evaluate(({id,keep})=>new Promise((resolve,reject)=>{
     const open=indexedDB.open('mycloud-desktop',1)
     open.onupgradeneeded=()=>open.result.createObjectStore('drafts')
     open.onsuccess=()=>{
       const tx=open.result.transaction('drafts','readwrite')
-      tx.objectStore('drafts').put({id:'t2',revision:3,text:'未保存草稿',assets:[]},['test','t2'])
-      tx.oncomplete=()=>resolve()
+      const store=tx.objectStore('drafts'), key=['test',id]
+      if(keep) store.put({id,revision:3,text:'![图](assets/'+'a'.repeat(64)+'.png)',assets:[]},key)
+      else store.delete(key)
+      tx.oncomplete=()=>{ open.result.close(); resolve() }
       tx.onerror=()=>reject(tx.error)
     }
     open.onerror=()=>reject(open.error)
-  }))
-  await p.getByRole('button',{name:'彻底删除：可清页'}).click()
-  await p.getByRole('alert').filter({hasText:'此页仍有本机草稿'}).waitFor()
-
-  // Clear local draft and recheck.
-  await p.evaluate(()=>new Promise((resolve,reject)=>{
-    const open=indexedDB.open('mycloud-desktop',1)
-    open.onsuccess=()=>{
-      const tx=open.result.transaction('drafts','readwrite')
-      tx.objectStore('drafts').delete(['test','t2'])
-      tx.oncomplete=()=>resolve()
-      tx.onerror=()=>reject(tx.error)
-    }
-    open.onerror=()=>reject(open.error)
-  }))
+  }),{id,keep})
+  const alert=text=>p.getByRole('alert').filter({hasText:text}).waitFor()
+  const preview=()=>p.getByRole('button',{name:'彻底删除：可清页'}).click()
+  const back=()=>p.locator('dialog[open]').getByRole('button',{name:'回收站'}).click()
+  await p.evaluate(()=>window.orphanAssets=0)
+  await draft('t2',true)
+  await preview()
+  await alert('此页仍有本机草稿')
+  await draft('t2',false)
+  await draft('b',true)
+  await click('重新核对')
+  // A different draft does not block deleting a page without image cleanup.
+  await p.getByRole('button',{name:'确认彻底删除'}).waitFor()
+  await back()
+  await p.evaluate(()=>window.orphanAssets=2)
+  await preview()
+  await alert('「乙」仍有本机草稿')
+  await draft('b',false)
+  await p.evaluate(()=>{
+    window.getDraftKey=IDBObjectStore.prototype.getKey
+    IDBObjectStore.prototype.getKey=()=>{throw new Error('storage unavailable')}
+  })
+  await click('重新核对')
+  await alert('无法核实本机草稿')
+  await p.evaluate(()=>IDBObjectStore.prototype.getKey=window.getDraftKey)
+  await click('重新核对')
+  await p.getByText(/2 张图片附件/).waitFor()
+  // A retained draft that appeared after preview still blocks submission.
+  await draft('b',true)
+  await click('确认彻底删除')
+  await alert('「乙」仍有本机草稿')
+  assert.deepEqual(await p.evaluate(()=>window.purges),[])
+  await draft('b',false)
   await click('重新核对')
   await p.getByText(/2 张图片附件/).waitFor()
   await p.getByText(/仍指向此页的活动页面 · 1/).waitFor()
@@ -393,7 +462,7 @@ test('desktop: trash permanent delete blocks on point dependency or local draft 
   assert.equal(purges[0].token,'tok2')
 })
 
-test('desktop: sidebar pins level-1/2 islands, hides depth-3 toggle, and empty islands create points',async t=>{
+async function islandWorkspace(t) {
   const {p,click}=await workspace(t)
   await p.evaluate(()=>{
     const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
@@ -415,6 +484,8 @@ test('desktop: sidebar pins level-1/2 islands, hides depth-3 toggle, and empty i
         target.island=args.request.pinned
         if(args.request.pinned && target.parent){
           pages.find(n=>n.id===target.parent).island=true
+        } else if(!args.request.pinned && !target.parent){
+          for(const page of pages) if(page.parent===target.id) page.island=false
         }
         treeVersion=args.request.base+1
         return {library:'test',requestId:args.request.requestId,action:'island',id:target.id,treeVersion}
@@ -435,24 +506,32 @@ test('desktop: sidebar pins level-1/2 islands, hides depth-3 toggle, and empty i
   await click('新建知识库')
   await click('展开：物理')
   await click('展开：光学')
+  const menu=async title=>{
+    await p.locator('.node').filter({hasText:title}).hover()
+    await click('更多操作：'+title)
+    return p.locator('.page-menu')
+  }
+  return {p,click,menu}
+}
+
+test('desktop: sidebar pins level-1/2 islands, hides depth-3 toggle, and empty islands create points',async t=>{
+  const {p,click,menu}=await islandWorkspace(t)
 
   // Depth-3 page has no island action in the sidebar menu.
-  await p.locator('.node').filter({hasText:'透镜'}).hover()
-  await p.getByRole('button',{name:'更多操作：透镜'}).click()
-  await p.locator('.page-menu').getByRole('button',{name:'收为知识点'}).waitFor()
-  assert.equal(await p.locator('.page-menu').getByRole('button',{name:/云图/}).count(),0)
+  const leaf=await menu('透镜')
+  await leaf.getByRole('button',{name:'收为知识点'}).waitFor()
+  assert.equal(await leaf.getByRole('button',{name:/母岛|子岛/}).count(),0)
   await p.keyboard.press('Escape')
 
   // Pin depth-2 page -> auto-pins depth-1 mother island.
-  await p.locator('.node').filter({hasText:'光学'}).hover()
-  await p.getByRole('button',{name:'更多操作：光学'}).click()
-  await p.locator('.page-menu').getByRole('button',{name:'在云图创建子岛'}).click()
-  await p.getByRole('status').filter({hasText:'已在云图创建子岛「光学」'}).waitFor()
+  await menu('光学')
+  await click('固定为云图子岛')
+  await p.getByRole('status').filter({hasText:'已固定为云图子岛「光学」'}).waitFor()
 
   // Verify depth-1 menu now reflects pinned status.
-  await p.locator('.node').filter({hasText:'物理'}).hover()
-  await p.getByRole('button',{name:'更多操作：物理'}).click()
-  await p.locator('.page-menu').getByRole('button',{name:'移出云图空岛'}).waitFor()
+  const root=await menu('物理')
+  await root.getByRole('button',{name:'取消固定母岛'}).waitFor()
+  await root.getByText(/同时取消直属子岛的固定。.*不会删除知识点或正文。/).waitFor()
   await p.keyboard.press('Escape')
 
   // Open 知识云图: 0 points, but pinned islands suppress .empty-map and render clickable islands.
@@ -478,7 +557,27 @@ test('desktop: sidebar pins level-1/2 islands, hides depth-3 toggle, and empty i
   assert.equal(writes[0].home,homeValue)
 })
 
-test('desktop: collect point from editor selection, selection menu, draft guard, and empty sidebar page',async t=>{
+test('desktop: sidebar unpin clears the selected empty island even when the map is hidden',async t=>{
+  const {p,click,menu}=await islandWorkspace(t)
+  await menu('物理')
+  await click('固定为云图母岛')
+  await p.getByRole('status').filter({hasText:'已固定为云图母岛「物理」'}).waitFor()
+  await click('知识云图')
+  const canvas=p.locator('.map canvas[data-level="region"]')
+  const box=await canvas.boundingBox()
+  await canvas.click({position:{x:box.width/2,y:box.height/2}})
+  await p.locator('.details').getByText('领域母岛 · 空岛').waitFor()
+  await click('返回笔记')
+  await menu('物理')
+  await click('取消固定母岛')
+  await p.getByRole('status').filter({hasText:'已取消固定母岛「物理」'}).waitFor()
+  await click('知识云图')
+  await p.locator('.empty-map').getByText('从一个问题开始').waitFor()
+  assert.equal(await p.locator('.details').count(),0)
+  assert.equal(await p.getByRole('button',{name:'在此岛新建知识点'}).count(),0)
+})
+
+async function captureWorkspace(t) {
   const {p,click}=await workspace(t)
   await p.evaluate(()=>{
     const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
@@ -488,7 +587,7 @@ test('desktop: collect point from editor selection, selection menu, draft guard,
       {id:'empty',title:'空白页',parent:null,position:2,revision:1,island:false},
     ]
     const texts={
-      a:'# 导言\n\n第一段正文\n第二段正文',
+      a:'# 导言\n\n第一段正文\n第二段正文  补充',
       empty:'',
     }
     const points=[]
@@ -496,11 +595,17 @@ test('desktop: collect point from editor selection, selection menu, draft guard,
     ipc.invoke=async(cmd,args)=>{
       if(cmd==='select_library') return {id:'test',name:'样例库',pages:structuredClone(pages),treeVersion:1}
       if(cmd==='read_tree') return {library:'test',notes:structuredClone(pages),treeVersion:1}
-      if(cmd==='read_note') return {id:args.id,text:texts[args.id],assets:[],revision:1}
+      if(cmd==='read_note') return {id:args.id,text:texts[args.id],assets:[],revision:pages.find(n=>n.id===args.id).revision}
+      if(cmd==='save_note'){
+        const {library,id,requestId,base,text}=args.request
+        texts[id]=text
+        pages.find(n=>n.id===id).revision=base+1
+        return {library,id,requestId,revision:base+1}
+      }
       if(cmd==='knowledge' && args.op==='targets'){
         const id=args.args.id
         return {
-          library:'test',id,text:texts[id],revision:1,
+          library:'test',id,text:texts[id],revision:pages.find(n=>n.id===id).revision,
           choices:id==='a'?[{kind:'section',label:'导言',start:0,end:4}]:[],
         }
       }
@@ -522,7 +627,12 @@ test('desktop: collect point from editor selection, selection menu, draft guard,
   await click('新建知识库')
   const editor=p.locator('.cm-content:visible')
   await editor.waitFor()
+  const collect=()=>p.locator('.tools').getByRole('button',{name:'收为知识点'}).click()
+  return {p,click,editor,collect}
+}
 
+test('desktop: collect point from editor selection, selection menu, draft guard, and empty sidebar page',async t=>{
+  const {p,editor,collect}=await captureWorkspace(t)
   // Collapsed cursor right-click does NOT open custom selection menu.
   await editor.click()
   await editor.click({button:'right'})
@@ -530,7 +640,7 @@ test('desktop: collect point from editor selection, selection menu, draft guard,
 
   // Unsaved draft blocks collecting until saved.
   await p.keyboard.type('临时改动')
-  await p.locator('.tools').getByRole('button',{name:'收为知识点'}).click()
+  await collect()
   await p.getByRole('status').filter({hasText:'Ctrl+S'}).waitFor()
   assert.equal(await p.locator('dialog[open]').count(),0)
   await p.keyboard.press('Control+z')
@@ -577,4 +687,130 @@ test('desktop: collect point from editor selection, selection menu, draft guard,
   assert.equal(await dialog.locator('input[type="checkbox"]').isDisabled(),true)
   await p.keyboard.press('Escape')
   await dialog.waitFor({state:'hidden'})
+})
+
+test('desktop: collect the saved revision after Ctrl+S via selection, whole page menu and sidebar, even after closing',async t=>{
+  const {p,click,editor,collect}=await captureWorkspace(t)
+  await editor.press('Control+End')
+  await p.keyboard.insertText('新')
+  await editor.press('Control+s')
+  await p.locator('.stat').filter({hasText:'修订 2'}).waitFor()
+  const dialog=p.locator('dialog[open]')
+  async function saveWhole(){
+    await dialog.locator('.source').filter({hasText:'甲 · 整页'}).waitFor()
+    await click('保存知识点')
+    await dialog.waitFor({state:'hidden'})
+  }
+  await editor.press('Control+a')
+  await collect()
+  await saveWhole()
+
+  await editor.press('Control+End')
+  await editor.press('Shift+Home')
+  await p.locator('.cm-line').filter({hasText:'第二段正文'}).click({button:'right',position:{x:32,y:12}})
+  await p.getByRole('menuitem',{name:'将整页收为知识点'}).click()
+  await saveWhole()
+
+  for(const close of [false,true]){
+    if (close) await click('关闭：甲')
+    await p.locator('.node').filter({hasText:'甲'}).hover()
+    await click('更多操作：甲')
+    await p.locator('.page-menu').getByRole('button',{name:'收为知识点'}).click()
+    await saveWhole()
+  }
+  assert.deepEqual(await p.evaluate(()=>window.pointWrites.map(w=>w.bindings)),
+    Array.from({length:4},()=>[{note:'a',revision:2,anchor:null}]))
+})
+
+test('desktop: collect from sidebar still checks the retained draft of a closed tab',async t=>{
+  const {p,click,editor}=await captureWorkspace(t)
+  await editor.press('Control+End')
+  await p.keyboard.insertText('未保存内容')
+  await click('关闭：甲')
+  await click('保留草稿')
+  await p.locator('.node').filter({hasText:'甲'}).hover()
+  await click('更多操作：甲')
+  await p.locator('.page-menu').getByRole('button',{name:'收为知识点'}).click()
+  await p.getByRole('status').filter({hasText:'「甲」有未保存草稿'}).waitFor()
+  assert.equal(await p.locator('dialog[open]').count(),0)
+})
+
+test('desktop: collect rejects whitespace within a line and a denied clipboard write gives feedback',async t=>{
+  const {p,editor,collect}=await captureWorkspace(t)
+  await editor.press('Control+End')
+  await editor.press('ArrowLeft')
+  await editor.press('ArrowLeft')
+  await editor.press('Shift+ArrowLeft')
+  await editor.press('Shift+ArrowLeft')
+  assert.equal(await p.evaluate(()=>getSelection().toString()),'  ')
+  await collect()
+  await p.getByRole('status').filter({hasText:'空白内容'}).waitFor()
+  assert.equal(await p.locator('dialog[open]').count(),0)
+
+  await p.evaluate(()=>{navigator.clipboard.writeText=async()=>{throw new Error('denied')}})
+  await editor.press('Control+a')
+  await p.locator('.cm-line').filter({hasText:'第一段正文'}).click({button:'right',position:{x:32,y:12}})
+  await p.getByRole('menuitem',{name:'复制文字'}).click()
+  await p.getByRole('status').filter({hasText:'Ctrl+C'}).waitFor()
+})
+
+test('desktop: collect rechecks selection, unsaved input and saved baseline after delayed targets',async t=>{
+  const {p,editor,collect}=await captureWorkspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    ipc.invoke=async(cmd,args)=>{
+      const result=await invoke(cmd,args)
+      if(cmd==='knowledge' && args.op==='targets') await new Promise(resolve=>window.release=resolve)
+      return result
+    }
+  })
+  for(const change of ['selection','draft','save']){
+    await editor.press('Control+a')
+    await collect()
+    await p.waitForFunction(()=>!!window.release)
+    await editor.press('Control+End')
+    if(change!=='selection') await p.keyboard.insertText('改动')
+    if(change==='save'){
+      await editor.press('Control+s')
+      await p.locator('.stat').filter({hasText:'修订 2'}).waitFor()
+    }
+    await p.evaluate(()=>{window.release(); delete window.release})
+    const expected={selection:'选区已变化',draft:'Ctrl+S',save:'来源已变化'}
+    await p.getByRole('status').filter({hasText:expected[change]}).waitFor()
+    assert.equal(await p.locator('dialog[open]').count(),0)
+    if(change==='draft'){
+      await editor.press('Control+z')
+      await p.locator('footer .status').filter({hasText:'已保存到本机'}).waitFor()
+    }
+  }
+})
+
+test('desktop: collect keeps the original request visible and links to receipt lookup without resending',async t=>{
+  const {p,click,collect}=await captureWorkspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    let receipt
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='knowledge' && args.op==='points.change'){
+        receipt=await invoke(cmd,args)
+        throw new Error('lost receipt')
+      }
+      if(cmd==='knowledge' && args.op==='points.lookup'){
+        window.lookup=args.args
+        return receipt
+      }
+      return invoke(cmd,args)
+    }
+  })
+  await collect()
+  await click('保存知识点')
+  const pending=p.getByRole('alert').filter({hasText:'知识点变更待核对'})
+  await pending.waitFor()
+  await collect()
+  assert.equal(await p.locator('dialog[open]').count(),0)
+  await click('前往云图核对')
+  await click('核对知识点变更')
+  await p.getByRole('status').filter({hasText:'知识点已保存'}).waitFor()
+  assert.deepEqual(await p.evaluate(()=>window.pointWrites),[await p.evaluate(()=>window.lookup)])
+  assert.equal(await p.evaluate(()=>localStorage.getItem('mycloud:desktop:points:test')),null)
 })

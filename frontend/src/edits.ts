@@ -25,6 +25,6 @@ export function loadChanges(json:unknown, length:number) {
     const changes = ChangeSet.fromJSON(json)
     if (changes.newLength === length) return changes
   } catch {
-    // A legacy or damaged trace must not prevent recovering the text itself.
+    // A damaged trace must not prevent recovering the text itself.
   }
 }

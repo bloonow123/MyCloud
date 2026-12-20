@@ -9,7 +9,7 @@ const snapshot={library:'a',treeVersion:1,notes:[page('root')]}
 const updated={...snapshot,treeVersion:2,notes:[page('root'),page('new','root')]}
 const receipt=({library,requestId,base,action,id})=>({library,requestId,action,id:id??'new',treeVersion:base+1})
 
-async function setup(t,handle,initial=snapshot) {
+async function setup(t,handle,initial=snapshot,beforePurgeRetry) {
   const storage=new Map()
   globalThis.window={}
   const previous=Object.getOwnPropertyDescriptor(globalThis,'localStorage')
@@ -33,7 +33,7 @@ async function setup(t,handle,initial=snapshot) {
     }
     return handle(cmd,args.request)
   })
-  const tree=useDesktopTree()
+  const tree=useDesktopTree(beforePurgeRetry)
   await tree.attach(initial)
   return {tree,writes,storage}
 }
@@ -74,6 +74,31 @@ test('desktop tree: retry requires a second lookup and sends the original reques
   assert.equal(result.id,'new')
   assert.deepEqual(writes[1],writes[0])
   assert.equal(checks,2)
+  assert.equal(tree.pending.value,undefined)
+})
+
+test('desktop tree: guard a purge retry only after looking up the original receipt',async t=>{
+  let confirmed=false, checks=0
+  const {tree,writes}=await setup(t,(cmd,request)=>{
+    if(cmd==='change_tree') throw new Error('断开')
+    if(cmd==='lookup_tree') return confirmed ? receipt(request) : null
+    return updated
+  },snapshot,async (library,id)=>{
+    checks++
+    assert.equal(library,'a')
+    assert.equal(id,'trashed')
+    throw new Error('另有本机草稿')
+  })
+  await tree.submit({action:'purge',id:'trashed',revision:2,token:'tok'})
+  await tree.submit()
+  assert.equal(tree.retry.value,true)
+  await tree.submit()
+  assert.equal(tree.warning.value,'另有本机草稿')
+  assert.ok(tree.pending.value)
+  confirmed=true
+  await tree.submit()
+  assert.equal(checks,1)
+  assert.equal(writes.length,1)
   assert.equal(tree.pending.value,undefined)
 })
 

@@ -2,7 +2,7 @@
 import { computed, onDeactivated, onUnmounted, ref, shallowRef } from 'vue'
 import { ArrowLeft, RotateCcw, Trash2, X } from '@lucide/vue'
 import { desktopCall, desktopLibrary } from './desktop/api'
-import { firstDraft } from './desktop/document'
+import { checkPurgeDrafts } from './desktop/document'
 import type { Backlink } from './session'
 import type { Change, PageTreeState } from './tree'
 
@@ -72,6 +72,10 @@ async function read<T>(op:'trash'|'targets'|'deletion'|'extraction'|'purge',sign
   return data
 }
 
+function checkDrafts(info:Purge) {
+  return checkPurgeDrafts(desktopLibrary.value,info.id,info.orphanAssets,()=>props.unsafe,key=>byId.value.get(key)?.title)
+}
+
 // Changing the section invalidates both the displayed excerpt and its confirmation.
 async function load(recheck=false) {
   const task = intent.value
@@ -91,18 +95,10 @@ async function load(recheck=false) {
       if (purgeTarget.value) {
         const target = purgeTarget.value
         purging.value = undefined
-        let draftId: string | undefined
-        try {
-          draftId = await firstDraft(desktopLibrary.value, target.id)
-        } catch {
-          throw new Error('无法核实本机草稿，请先检查本地存储后再彻底删除。')
-        }
-        signal.throwIfAborted()
-        if (draftId) {
-          throw new Error('此页仍有本机草稿，请先恢复该页并处理草稿后再彻底删除。')
-        }
         const info = await read<Purge>('purge',signal,target.id)
         if (info.id!==target.id) throw new Error('页面已变化。')
+        await checkDrafts(info)
+        signal.throwIfAborted()
         purging.value = info
         return
       }
@@ -199,6 +195,13 @@ async function confirm() {
   const task = intent.value
   if (!change || base.value===undefined) return
   try {
+    if (change.action==='purge') {
+      const info=purging.value!
+      loading.value=true
+      try { await checkDrafts(info) }
+      finally { if (purging.value===info) loading.value=false }
+      if (purging.value!==info || stale.value || busy.value) return
+    }
     const result = await submit(change,base.value)
     if (task!==intent.value || !desktopLibrary.value) return
     if (change.action==='purge' && result) {
@@ -238,8 +241,9 @@ async function confirm() {
             </div>
           </template>
           <template v-if="purging">
-            <p>永久删除「{{ purging.title }}」（修订 {{ purging.revision }}）。正文文件与页面记录将被彻底清除且无法恢复，原有标识不会再被复用。</p>
+            <p>永久删除「{{ purging.title }}」（修订 {{ purging.revision }}）。本库将清除正文和页面记录，无法从回收站恢复，原有标识不会再被复用。</p>
             <p v-if="purging.orphanAssets">同时清理仅由此页引用的 {{ purging.orphanAssets }} 张图片附件。</p>
+            <p>删除会随同步传播。已有备份和 Git 历史仍可能保留原内容。</p>
             <p v-if="purging.blocked" class="problem" role="alert">{{ purging.blocked }}</p>
             <template v-if="purging.blockingPoints.length">
               <strong>依赖此页的知识点 · {{ purging.blockingPoints.length }}</strong>

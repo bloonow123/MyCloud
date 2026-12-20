@@ -19,11 +19,12 @@ const props = defineProps<{model:PointState; tree:MapTree; visible:boolean; sele
 const emit = defineEmits<{active:[active:boolean];back:[]; select:[id?:string]; read:[binding:Binding]; document:[hit:Destination]; repaired:[]}>()
 const {points,byId,version,busy,pending,retry,warning} = props.model
 const current = computed(()=>byId.value.get(props.selected ?? ''))
-const selectedArea = shallowRef<Area>()
+const selectedAreaId = ref<string>()
 const hasPinnedIslands = computed(()=>props.tree.notes.value.some(n=>n.island))
 const showList = ref(false)
 const {query,limit,hits,status,matches,local,shown} = useMapSearch(props.model,()=>props.visible)
 const map = ref<InstanceType<typeof PointMap>>()
+const selectedArea = computed(()=>selectedAreaId.value ? map.value?.emptyArea(selectedAreaId.value) : undefined)
 const trace = ref<InstanceType<typeof TraceDialog>>()
 const tracing = ref(false)
 const layer = ref<Layer>('point')
@@ -46,14 +47,10 @@ const snippet = computed(()=>{
 watch(()=>props.selected,(id)=>{
   preview.value=undefined
   showList.value=false
-  if (id) selectedArea.value=undefined
+  if (id) selectedAreaId.value=undefined
 })
-watch(()=>props.tree.notes.value,(list)=>{
-  const area=selectedArea.value
-  if (!area) return
-  const page=list.find(p=>p.id===area.id)
-  if (!page) { selectedArea.value=undefined; return }
-  if (page.title!==area.name) selectedArea.value={...area,name:page.title}
+watch(selectedArea,area=>{
+  if (!area) selectedAreaId.value=undefined
 })
 watch([current,snippet,desktopLibrary,()=>props.visible],async ([point,binding,library,visible],_,cleanup)=>{
   excerpt.value=excerptIssue.value=''
@@ -130,19 +127,15 @@ defineExpose({focus})
 function choose(id?:string) {
   showList.value=false
   message.value=''
-  if (id) selectedArea.value=undefined
+  if (id) selectedAreaId.value=undefined
   if (id && id===props.selected) map.value?.reveal(id)
   emit('select',id)
 }
-function chooseArea(area:Area|undefined) {
+function chooseArea(id?:string) {
   showList.value=false
   message.value=''
-  if (area && area.id!=='@unassigned' && props.tree.byId.value.has(area.id)) {
-    emit('select')
-    selectedArea.value=area
-  } else {
-    selectedArea.value=undefined
-  }
+  if (id) emit('select')
+  selectedAreaId.value=id
 }
 function openAreaPage(area:Area) {
   const page=props.tree.byId.value.get(area.id)
@@ -312,8 +305,8 @@ function repaired() {
       </div>
       <div v-else-if="selectedArea" class="details" :key="'area-'+selectedArea.id" aria-label="岛屿详情">
         <div class="line">
-          <span>{{ selectedArea.id===selectedArea.region ? '领域母岛' : '方向子岛' }} · {{ selectedArea.members.length ? selectedArea.members.length+' 个知识点' : '空岛' }}</span>
-          <button class="icon" aria-label="关闭详情" @click="selectedArea=undefined"><X/></button>
+          <span>{{ selectedArea.id===selectedArea.region ? '领域母岛' : '方向子岛' }} · 空岛</span>
+          <button class="icon" aria-label="关闭详情" @click="selectedAreaId=undefined"><X/></button>
         </div>
         <h2>{{ selectedArea.name }}</h2>
         <p class="sub">{{ tree.path(selectedArea.id).map(n=>n.title).join(' / ') }}</p>

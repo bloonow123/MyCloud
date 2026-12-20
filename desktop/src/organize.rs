@@ -15,46 +15,24 @@ use std::{
 };
 
 pub(crate) const SCHEMA: &str = "
-    ALTER TABLE tree_operations RENAME TO old_tree_operations;
-    CREATE TABLE tree_operations(
-        request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
-        action TEXT NOT NULL CHECK(action IN ('create','rename','move','delete','restore','extract')),
-        note TEXT NOT NULL, tree_version INTEGER NOT NULL UNIQUE, pending TEXT
-        CHECK(pending IS NULL OR action IN ('create','extract'))
-    );
-    INSERT INTO tree_operations SELECT * FROM old_tree_operations;
-    DROP TABLE old_tree_operations;
-    CREATE UNIQUE INDEX one_tree_pending ON tree_operations((1)) WHERE pending IS NOT NULL;";
-
-pub(crate) const SCHEMA_V6: &str = "
     CREATE TABLE purged_notes(
         id TEXT PRIMARY KEY NOT NULL,
         purged_at TEXT NOT NULL
     );
-    ALTER TABLE tree_operations RENAME TO old_tree_operations;
-    CREATE TABLE tree_operations(
-        request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
-        action TEXT NOT NULL CHECK(action IN ('create','rename','move','delete','restore','extract','purge')),
-        note TEXT NOT NULL, tree_version INTEGER NOT NULL UNIQUE, pending TEXT
-        CHECK(pending IS NULL OR action IN ('create','extract','purge'))
+    CREATE TABLE purged_assets(
+        note TEXT NOT NULL REFERENCES purged_notes(id),
+        name TEXT NOT NULL,
+        PRIMARY KEY(note,name)
     );
-    INSERT INTO tree_operations SELECT * FROM old_tree_operations;
-    DROP TABLE old_tree_operations;
-    CREATE UNIQUE INDEX one_tree_pending ON tree_operations((1)) WHERE pending IS NOT NULL;";
-
-pub(crate) const SCHEMA_V7: &str = "
     CREATE TABLE map_islands(
         note TEXT PRIMARY KEY NOT NULL REFERENCES notes(id)
     );
-    ALTER TABLE tree_operations RENAME TO old_tree_operations;
     CREATE TABLE tree_operations(
         request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
         action TEXT NOT NULL CHECK(action IN ('create','rename','move','delete','restore','extract','purge','island')),
         note TEXT NOT NULL, tree_version INTEGER NOT NULL UNIQUE, pending TEXT
         CHECK(pending IS NULL OR action IN ('create','extract','purge'))
     );
-    INSERT INTO tree_operations SELECT * FROM old_tree_operations;
-    DROP TABLE old_tree_operations;
     CREATE UNIQUE INDEX one_tree_pending ON tree_operations((1)) WHERE pending IS NOT NULL;";
 
 pub fn query(ws: &mut Workspace, op: &str, args: &Value) -> Checked<Value> {
@@ -372,19 +350,20 @@ pub(crate) fn purge_execute(
     if still_referenced {
         return Err("仍有知识点依赖此页，已停止彻底删除并保留现场".into());
     }
-    let notes_dir = ws.root.join("notes");
-    let md_path = notes_dir.join(format!("{id}.md"));
-    if checked(&md_path, false)? {
-        let bytes = read_file(&md_path, TEXT_LIMIT)?;
-        if digest(&bytes) != plan.digest {
-            return Err("页面原文出现外部改动，已停止彻底删除并保留现场".into());
-        }
-        fs::remove_file(&md_path)?;
-        sync_dir(&notes_dir)?;
+    if ws
+        .db
+        .prepare("SELECT 1 FROM notes WHERE parent=? AND deleted_at IS NULL")?
+        .exists([id])?
+    {
+        return Err("页面仍存在活动子页，已停止彻底删除".into());
     }
+    // An accepted purge can resume much later. Check every remaining dependency
+    // before deleting anything, then recheck each file at the point of removal.
+    let notes_dir = ws.root.join("notes");
+    let assets_dir = notes_dir.join("assets");
+    let mut remaining = Vec::new();
     if !plan.assets.is_empty() {
         let used_elsewhere = other_note_images(ws, id)?;
-        let assets_dir = ws.root.join("notes/assets");
         for name in &plan.assets {
             if !valid_image_name(name)
                 || !store::registered(ws, name)?
@@ -395,18 +374,27 @@ pub(crate) fn purge_execute(
             let img_path = assets_dir.join(name);
             if checked(&img_path, false)? {
                 store::read_image(&img_path, name)?;
-                fs::remove_file(&img_path)?;
+                remaining.push((img_path, name));
             }
         }
+    }
+    let md_path = notes_dir.join(format!("{id}.md"));
+    if checked(&md_path, false)? {
+        let bytes = read_file(&md_path, TEXT_LIMIT)?;
+        if digest(&bytes) != plan.digest {
+            return Err("页面原文出现外部改动，已停止彻底删除并保留现场".into());
+        }
+        fs::remove_file(&md_path)?;
+    }
+    sync_dir(&notes_dir)?;
+    for (path, name) in remaining {
+        store::read_image(&path, name)?;
+        fs::remove_file(path)?;
+    }
+    if !plan.assets.is_empty() {
         sync_dir(&assets_dir)?;
     }
     let tx = ws.db.transaction()?;
-    if tx
-        .prepare("SELECT 1 FROM notes WHERE parent=? AND deleted_at IS NULL")?
-        .exists([id])?
-    {
-        return Err("页面仍存在活动子页，已停止彻底删除".into());
-    }
     tx.execute(
         "UPDATE notes SET parent=NULL WHERE parent=? AND deleted_at IS NOT NULL",
         [id],
@@ -423,12 +411,7 @@ pub(crate) fn purge_execute(
         [id],
     )?;
     tx.execute("DELETE FROM visits WHERE kind='page' AND subject=?", [id])?;
-    if ws.version >= 7 {
-        tx.execute("DELETE FROM map_islands WHERE note=?", [id])?;
-    }
-    for name in &plan.assets {
-        tx.execute("DELETE FROM assets WHERE name=?", [name])?;
-    }
+    tx.execute("DELETE FROM map_islands WHERE note=?", [id])?;
     if tx.execute(
         "DELETE FROM notes WHERE id=? AND deleted_at IS NOT NULL AND revision=? AND digest=?",
         params![id, revision, plan.digest],
@@ -440,6 +423,15 @@ pub(crate) fn purge_execute(
         "INSERT INTO purged_notes(id,purged_at) VALUES(?,strftime('%Y-%m-%d %H:%M:%f','now','+8 hours'))",
         [id],
     )?;
+    for name in &plan.assets {
+        if tx.execute("DELETE FROM assets WHERE name=?", [name])? != 1 {
+            return Err("未能核对彻底删除的图片".into());
+        }
+        tx.execute(
+            "INSERT INTO purged_assets(note,name) VALUES(?,?)",
+            params![id, name],
+        )?;
+    }
     if tx.execute(
         "UPDATE library SET tree_version=tree_version+1 WHERE singleton=1 AND tree_version=?",
         [base],

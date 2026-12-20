@@ -154,6 +154,17 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
     let only_img = format!("{}.gif", digest(only_bytes));
     let shared_bytes = b"GIF89a-sync-shared";
     let shared_img = format!("{}.gif", digest(shared_bytes));
+    let spare_bytes = b"GIF89a-spare";
+    let spare = format!("{}.gif", digest(spare_bytes));
+    // This image was purged once before being imported again. The old
+    // record must not authorize deleting the re-imported copy.
+    remote.db.execute(
+        "INSERT INTO purged_notes VALUES('retired',strftime('%Y-%m-%d %H:%M:%f','now','+8 hours'))",
+        [],
+    )?;
+    remote
+        .db
+        .execute("INSERT INTO purged_assets VALUES('retired',?)", [&spare])?;
     remote
         .save(serde_json::from_value(json!({
             "library":remote.id,"id":victim,"base":1,"requestId":Uuid::from_u128(2).to_string(),
@@ -167,6 +178,14 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
     remote
         .save(serde_json::from_value(json!({
             "library":remote.id,"id":"scratch","base":1,"requestId":Uuid::from_u128(3).to_string(),
+            "text":format!("保留 ![共](assets/{shared_img}) ![另](assets/{spare})"),
+            "assets":[{"name":spare,"data":STANDARD.encode(spare_bytes)}]
+        }))?)
+        .unwrap();
+    // No page uses this image now, but the library still owns it.
+    remote
+        .save(serde_json::from_value(json!({
+            "library":remote.id,"id":"scratch","base":2,"requestId":Uuid::from_u128(30).to_string(),
             "text":format!("保留 ![共](assets/{shared_img})"),
             "assets":[]
         }))?)
@@ -248,6 +267,34 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
         .rand_bytes(16)
         .tempdir_in(vault::backup_dir(&local)?)?;
     let info2 = archive::export(&remote, stage2.path(), &lineage)?;
+    // Even an internally consistent snapshot with a real purge cannot use
+    // that purge to silently drop another registered image.
+    remote
+        .db
+        .execute("DELETE FROM assets WHERE name=?", [&spare])?;
+    fs::remove_file(a_dir.join("notes/assets").join(&spare))?;
+    let damaged = Builder::new()
+        .prefix(".receive-")
+        .rand_bytes(16)
+        .tempdir_in(vault::backup_dir(&local)?)?;
+    let info = archive::export(&remote, damaged.path(), &lineage)?;
+    let error = Incoming {
+        library: local.id.clone(),
+        dir: damaged,
+        previous: "a".repeat(40),
+        head: "b".repeat(40),
+        info,
+    }
+    .apply(&mut local)
+    .unwrap_err();
+    assert!(error.to_string().contains("清理记录"));
+    assert_eq!(fs::read(&local_victim_md)?, original_md);
+    assert!(b_dir.join("notes/assets").join(&only_img).exists());
+    assert_eq!(
+        fs::read(b_dir.join("notes/assets").join(&spare))?,
+        spare_bytes
+    );
+
     Incoming {
         library: local.id.clone(),
         dir: stage2,
@@ -259,6 +306,13 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
     assert!(!local_victim_md.exists());
     assert!(!b_dir.join("notes/assets").join(&only_img).exists());
     assert!(b_dir.join("notes/assets").join(&shared_img).exists());
+    assert!(b_dir.join("notes/assets").join(&spare).exists());
+    assert!(
+        local
+            .db
+            .prepare("SELECT 1 FROM purged_assets WHERE note=? AND name=?")?
+            .exists(params![victim, only_img])?
+    );
     assert!(
         local
             .db
@@ -279,6 +333,22 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
     );
     drop(local);
     let mut local = Workspace::open(&b_dir, None)?;
+
+    // Neither dropping an old record nor retroactively expanding a past
+    // deletion can be used to justify a missing image.
+    remote
+        .db
+        .execute("DELETE FROM purged_assets WHERE note='retired'", [])?;
+    assert!(
+        matches!(plan(&local, &remote.db, false), Err(e) if e.to_string().contains("缺少已有的附件清理记录"))
+    );
+    remote.db.execute(
+        "INSERT INTO purged_assets VALUES(?,?)",
+        params![victim, spare],
+    )?;
+    assert!(
+        matches!(plan(&local, &remote.db, false), Err(e) if e.to_string().contains("改写了已有的附件清理记录"))
+    );
 
     // Remote cannot un-purge a page that local already recorded in purged_notes.
     let unpurged_dir = tempdir()?;
@@ -481,7 +551,7 @@ fn receiving_remote_island_changes_updates_local_islands_cleanly() -> Checked<()
     assert!(local.pages()?.iter().find(|p| p.id == math).unwrap().island);
     assert!(local.pages()?.iter().find(|p| p.id == la).unwrap().island);
 
-    // Remote unpins mother island (clears child too) -> local mirrors cleanly back to v5 snapshot.
+    // Remote unpins mother island (clears child too) -> local clears both markers.
     remote
         .change_tree(serde_json::from_value(json!({
             "library":remote.id,"action":"island","requestId":Uuid::from_u128(204).to_string(),

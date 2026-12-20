@@ -226,20 +226,40 @@ fn checksums_alone_cannot_authorize_untrusted_paths_or_bindings() -> Checked<()>
 }
 
 #[test]
-fn purged_notes_round_trip_in_v6_snapshot_and_reject_overlap_or_empty_v6() -> Checked<()> {
+fn snapshot_requires_current_schema_and_all_tables_even_when_empty() -> Checked<()> {
+    let source = tempdir()?;
+    let ws = Workspace::create(source.path(), false)?;
+    let dir = tempdir()?;
+    let info = export(&ws, dir.path(), &ws.id)?;
+    let file = dir.path().join(MANIFEST);
+    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&file)?)?;
+    assert_eq!(manifest.state.schema, workspace::VERSION);
+    for name in ["purged.json", "purged-assets.json", "islands.json"] {
+        assert!(dir.path().join(name).is_file());
+    }
+    assert_eq!(verify(dir.path())?, info);
+
+    let dest = tempdir()?;
+    manifest.state.schema -= 1;
+    manifest.digest = manifest.state.hash()?;
+    fs::write(&file, serde_json::to_vec(&manifest)?)?;
+    assert!(verify(dir.path()).unwrap_err().to_string().contains("版本"));
+    assert!(materialize(dir.path(), dest.path()).is_err());
+    assert!(dest.path().read_dir()?.next().is_none());
+
+    manifest.state.schema = workspace::VERSION;
+    manifest.state.tables.remove("purged-assets.json");
+    manifest.digest = manifest.state.hash()?;
+    fs::write(file, serde_json::to_vec(&manifest)?)?;
+    fs::remove_file(dir.path().join("purged-assets.json"))?;
+    assert!(verify(dir.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn purged_notes_round_trip_and_reject_overlapping_id() -> Checked<()> {
     let source = tempdir()?;
     let mut ws = Workspace::create(source.path(), false)?;
-    // Empty purged_notes keeps the canonical v5 snapshot format.
-    let v5_dir = tempdir()?;
-    export(&ws, v5_dir.path(), &ws.id)?;
-    let v5_manifest: Manifest = serde_json::from_slice(&fs::read(v5_dir.path().join(MANIFEST))?)?;
-    assert_eq!(v5_manifest.state.schema, 5);
-    assert!(!v5_dir.path().join("purged.json").exists());
-    let v5_copy = tempdir()?;
-    let restored_v5 = materialize(v5_dir.path(), v5_copy.path())?;
-    assert_eq!(restored_v5.version, 7);
-
-    // Purging a page switches snapshot canonically to schema 6 with purged.json.
     ws.change_tree(serde_json::from_value(json!({
         "library":ws.id,"action":"create","requestId":key(10),"base":1,"parent":null,"title":"临时页"
     }))?)
@@ -263,15 +283,12 @@ fn purged_notes_round_trip_in_v6_snapshot_and_reject_overlap_or_empty_v6() -> Ch
     }))?)
     .unwrap();
 
-    let v6_dir = tempdir()?;
-    let info = export(&ws, v6_dir.path(), &ws.id)?;
-    let v6_manifest: Manifest = serde_json::from_slice(&fs::read(v6_dir.path().join(MANIFEST))?)?;
-    assert_eq!(v6_manifest.state.schema, 6);
-    assert!(v6_dir.path().join("purged.json").exists());
-    assert_eq!(verify(v6_dir.path())?, info);
+    let dir = tempdir()?;
+    let info = export(&ws, dir.path(), &ws.id)?;
+    assert_eq!(verify(dir.path())?, info);
 
     let copy = tempdir()?;
-    let restored = materialize(v6_dir.path(), copy.path())?;
+    let restored = materialize(dir.path(), copy.path())?;
     assert!(
         restored
             .db
@@ -281,28 +298,24 @@ fn purged_notes_round_trip_in_v6_snapshot_and_reject_overlap_or_empty_v6() -> Ch
     let again = tempdir()?;
     assert_eq!(export(&restored, again.path(), &ws.id)?, info);
 
-    // Reject overlapping ID between notes and purged_notes, and reject empty schema-6 purged.json.
-    for bad in [
-        "[\n{\"id\":\"scratch\",\"purged_at\":\"2026-12-19 10:00:00.000\"}\n]\n",
-        "[\n\n]\n",
-    ] {
-        let tampered = tempdir()?;
-        export(&ws, tampered.path(), &ws.id)?;
-        fs::write(tampered.path().join("purged.json"), bad)?;
-        let file = tampered.path().join(MANIFEST);
-        let mut m: Manifest = serde_json::from_slice(&fs::read(&file)?)?;
-        m.state
-            .tables
-            .insert("purged.json".into(), digest(bad.as_bytes()));
-        m.digest = m.state.hash()?;
-        fs::write(file, serde_json::to_vec(&m)?)?;
-        assert!(verify(tampered.path()).is_err());
-    }
+    // A live page cannot also be a tombstone.
+    let bad = "[\n{\"id\":\"scratch\",\"purged_at\":\"2026-12-19 10:00:00.000\"}\n]\n";
+    let tampered = tempdir()?;
+    export(&ws, tampered.path(), &ws.id)?;
+    fs::write(tampered.path().join("purged.json"), bad)?;
+    let file = tampered.path().join(MANIFEST);
+    let mut m: Manifest = serde_json::from_slice(&fs::read(&file)?)?;
+    m.state
+        .tables
+        .insert("purged.json".into(), digest(bad.as_bytes()));
+    m.digest = m.state.hash()?;
+    fs::write(file, serde_json::to_vec(&m)?)?;
+    assert!(verify(tampered.path()).is_err());
     Ok(())
 }
 
 #[test]
-fn map_islands_round_trip_in_v7_snapshot_and_reject_invalid_depth_or_empty_v7() -> Checked<()> {
+fn map_islands_round_trip_and_reject_invalid_depth() -> Checked<()> {
     let source = tempdir()?;
     let mut ws = Workspace::create(source.path(), false)?;
     ws.change_tree(serde_json::from_value(json!({
@@ -336,22 +349,18 @@ fn map_islands_round_trip_in_v7_snapshot_and_reject_invalid_depth_or_empty_v7() 
         .unwrap()
         .id;
 
-    // Pin depth-2 page -> auto-pins depth-1 parent -> canonical v7 snapshot with islands.json (no purged.json).
+    // Pin depth-2 page -> auto-pins depth-1 parent.
     ws.change_tree(serde_json::from_value(json!({
         "library":ws.id,"action":"island","requestId":key(23),"base":4,"id":num,"pinned":true
     }))?)
     .unwrap();
 
-    let v7_dir = tempdir()?;
-    let info = export(&ws, v7_dir.path(), &ws.id)?;
-    let v7_manifest: Manifest = serde_json::from_slice(&fs::read(v7_dir.path().join(MANIFEST))?)?;
-    assert_eq!(v7_manifest.state.schema, 7);
-    assert!(v7_dir.path().join("islands.json").exists());
-    assert!(!v7_dir.path().join("purged.json").exists());
-    assert_eq!(verify(v7_dir.path())?, info);
+    let dir = tempdir()?;
+    let info = export(&ws, dir.path(), &ws.id)?;
+    assert_eq!(verify(dir.path())?, info);
 
     let copy = tempdir()?;
-    let restored = materialize(v7_dir.path(), copy.path())?;
+    let restored = materialize(dir.path(), copy.path())?;
     let restored_pages = restored.pages()?;
     assert!(restored_pages.iter().find(|p| p.id == math).unwrap().island);
     assert!(restored_pages.iter().find(|p| p.id == num).unwrap().island);
@@ -359,31 +368,8 @@ fn map_islands_round_trip_in_v7_snapshot_and_reject_invalid_depth_or_empty_v7() 
     let again = tempdir()?;
     assert_eq!(export(&restored, again.path(), &ws.id)?, info);
 
-    // Also verify v7 with BOTH purged.json and islands.json present.
-    let del = organize::query(&mut ws, "organize.deletion", &json!({"id":"scratch"}))?;
-    ws.change_tree(serde_json::from_value(json!({
-        "library":ws.id,"action":"delete","requestId":key(24),"base":5,"id":"scratch",
-        "parent":null,"revision":del["revision"],"token":del["token"]
-    }))?)
-    .unwrap();
-    let purge = organize::query(&mut ws, "organize.purge", &json!({"id":"scratch"}))?;
-    ws.change_tree(serde_json::from_value(json!({
-        "library":ws.id,"action":"purge","requestId":key(25),"base":6,"id":"scratch",
-        "revision":purge["revision"],"token":purge["token"]
-    }))?)
-    .unwrap();
-    let both_dir = tempdir()?;
-    let both_info = export(&ws, both_dir.path(), &ws.id)?;
-    let both_manifest: Manifest =
-        serde_json::from_slice(&fs::read(both_dir.path().join(MANIFEST))?)?;
-    assert_eq!(both_manifest.state.schema, 7);
-    assert!(both_dir.path().join("islands.json").exists());
-    assert!(both_dir.path().join("purged.json").exists());
-    assert_eq!(verify(both_dir.path())?, both_info);
-
-    // Reject empty islands.json, depth-3 island, and orphan depth-2 island without parent.
+    // Reject depth-3 islands and orphan depth-2 islands without a pinned parent.
     for bad in [
-        "[\n\n]\n".to_owned(),
         format!("[\n{{\"note\":\"{math}\"}},\n{{\"note\":\"{num}\"}},\n{{\"note\":\"{fp}\"}}\n]\n"),
         format!("[\n{{\"note\":\"{num}\"}}\n]\n"),
     ] {

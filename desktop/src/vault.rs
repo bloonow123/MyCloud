@@ -67,12 +67,9 @@ struct Config {
 }
 
 // A switch is tentative until the new branch confirms the prepared commit.
-// Flattening keeps the v5 pending format readable in both directions.
 #[derive(Serialize, Deserialize)]
 struct Outgoing {
-    #[serde(flatten)]
     batch: Checkpoint,
-    #[serde(skip_serializing_if = "Option::is_none")]
     previous: Option<Previous>,
 }
 

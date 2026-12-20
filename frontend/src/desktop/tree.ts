@@ -17,7 +17,7 @@ function reason(error:unknown) {
   return error && typeof error==='object' && 'message' in error ? String(error.message) : String(error)
 }
 
-export function useDesktopTree() {
+export function useDesktopTree(beforePurgeRetry:(library:string,id:string)=>Promise<void>) {
   const notes=shallowRef<Page[]>([])
   const byId=computed(()=>new Map(notes.value.map(page=>[page.id,page])))
   const version=ref(0)
@@ -115,6 +115,9 @@ export function useDesktopTree() {
           warning.value='未查到凭据，重试仅会发送原操作。'
           return
         }
+        // A new draft may exist since the original confirmation. Never let
+        // this check obscure a receipt for an already accepted deletion.
+        if (receipt===null && request.action==='purge') await beforePurgeRetry(library,request.id)
       }
       if (receipt===null) {
         try {

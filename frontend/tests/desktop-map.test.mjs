@@ -65,32 +65,69 @@ test('map: a new layer, a reversed wheel and a drag interrupt zoom without repla
   assert.equal(await zoom(),interrupted)
 })
 
+async function recordCurves(canvas) {
+  // Record the actual citation curves per frame, independent of palette and layout.
+  await canvas.evaluate(el=>{
+    const ctx=el.getContext('2d')
+    const {clearRect,quadraticCurveTo,fillText}=ctx
+    ctx.clearRect=(...args)=>{el.curves={};el.labels={};clearRect.apply(ctx,args)}
+    ctx.fillText=(name,x,y,...args)=>{
+      el.labels[name]={x,y}
+      fillText.call(ctx,name,x,y,...args)
+    }
+    ctx.quadraticCurveTo=(...args)=>{
+      el.curves[args.join(',')]=ctx.strokeStyle
+      quadraticCurveTo.apply(ctx,args)
+    }
+  })
+}
+
+async function checkHover(canvas,position) {
+  const before=await canvas.evaluate(el=>el.curves)
+  await canvas.hover({position})
+  const after=await canvas.evaluate(el=>new Promise(resolve=>requestAnimationFrame(()=>resolve(el.curves))))
+  const keys=Object.keys(before)
+  assert.ok(keys.every(k=>k in after))
+  assert.ok(keys.some(k=>before[k]!==after[k]))
+  assert.ok(keys.some(k=>before[k]===after[k]))
+}
+
 test('map: hovering a point highlights its citations without removing the other visible curves',async t=>{
   const {p,canvas}=await openMap(t)
   const levels=p.getByRole('group',{name:'云图层级'})
   assert.deepEqual(await levels.getByRole('button').allTextContents(),['领域','方向','知识','原文'])
   await button(p,'领域').click()
   await mapSettled(p,'region')
-  // Record the actual citation curves per frame, independent of palette and layout.
-  await canvas.evaluate(el=>{
-    const ctx=el.getContext('2d')
-    const {clearRect,quadraticCurveTo}=ctx
-    ctx.clearRect=(...args)=>{el.curves={};clearRect.apply(ctx,args)}
-    ctx.quadraticCurveTo=(...args)=>{
-      el.curves[args.join(',')]=ctx.strokeStyle
-      quadraticCurveTo.apply(ctx,args)
-    }
-  })
+  await recordCurves(canvas)
   await button(p,'知识').click()
   await mapSettled(p,'point')
-  const before=await canvas.evaluate(el=>el.curves)
   const box=await canvas.boundingBox()
-  await canvas.hover({position:{x:box.width/2,y:(box.height-44)/2}})
-  const after=await canvas.evaluate(el=>new Promise(resolve=>requestAnimationFrame(()=>resolve(el.curves))))
-  const keys=Object.keys(before)
-  assert.ok(keys.every(k=>k in after))
-  assert.ok(keys.some(k=>before[k]!==after[k]))
-  assert.ok(keys.some(k=>before[k]===after[k]))
+  await checkHover(canvas,{x:box.width/2,y:(box.height-44)/2})
+})
+
+test('map: hovering a direct point at the direction layer keeps the unrelated citation visible',async t=>{
+  const {p,click}=await workspace(t)
+  await p.setViewportSize({width:1480,height:910})
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    const points=['A','B','C','D'].map(id=>({
+      id,name:id,lit:false,home:'a',question:'',aliases:[],visits:null,bindings:[],
+      references:id==='A' || id==='C' ? [{target:id==='A'?'B':'D',context:'引用'}] : [],
+    }))
+    ipc.invoke=async(cmd,args)=>cmd==='knowledge' && args.op==='points.list'
+      ? {library:'test',version:1,points} : invoke(cmd,args)
+  })
+  await click('新建知识库')
+  await click('知识云图')
+  const canvas=p.locator('canvas[data-count="4"]')
+  await canvas.waitFor()
+  await click('领域')
+  await mapSettled(p,'region')
+  await recordCurves(canvas)
+  await click('方向')
+  await mapSettled(p,'group')
+  assert.equal(await canvas.evaluate(el=>Object.keys(el.curves).length),2)
+  await checkHover(canvas,await canvas.evaluate(el=>el.labels.A))
 })
 
 test('map: reduced motion draws the requested layer on the next frame',async t=>{
