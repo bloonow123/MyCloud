@@ -29,20 +29,25 @@ fn restore_keeps_authoritative_data_but_not_device_state() -> Checked<()> {
     )?)
     .unwrap();
     let issue = json!({"action":"put","id":key(5),"library":ws.id,"requestId":key(4),"base":1,
-        "name":"灰点","question":"哪里不懂？","aliases":["Z","A"],"home":null,"lit":false,"bindings":[],"references":[]});
+        "name":"灰点","description":"哪里不懂？","binding":null});
     assert_eq!(
         points::query(&mut ws, "points.change", &issue)?["version"],
         2
     );
     let point = json!({"action":"put","id":key(7),"library":ws.id,"requestId":key(6),"base":2,
-        "name":"亮点","question":"","aliases":["说明","A"],"home":"scratch","lit":true,
-        "bindings":[{"note":"scratch","anchor":"a".repeat(32),"kind":"range","start":0,"end":1,"revision":2},
-                    {"note":"scratch","anchor":null,"revision":2}],
-        "references":[{"target":key(5),"context":"推导","evidence":{"note":"scratch","anchor":"a".repeat(32)}}]});
+        "name":"亮点","description":"",
+        "binding":{"note":"scratch","anchor":"a".repeat(32),"kind":"range","start":0,"end":1,"revision":2}});
     assert_eq!(
         points::query(&mut ws, "points.change", &point)?["version"],
         3
     );
+    let link = format!("[灰点](mc:{}/{})", key(7), key(5));
+    let body = body.replacen("原文🙂", &format!("原文🙂{link}"), 1);
+    ws.save(serde_json::from_value(
+        json!({"library":ws.id,"id":"scratch","requestId":key(41),"base":2,
+        "text":body,"assets":[],"edits":[{"from":4,"to":4,"insert":link}]}),
+    )?)
+    .unwrap();
     let before = snapshot(&ws, &ws.id)?;
     discovery::visit(
         &mut ws,
@@ -61,18 +66,23 @@ fn restore_keeps_authoritative_data_but_not_device_state() -> Checked<()> {
     let copy = tempdir()?;
     let mut restored = materialize(dir.path(), copy.path())?;
     assert_ne!(restored.id, ws.id);
+    assert!(!copy.path().join("notes").exists());
+    assert_eq!(
+        restored
+            .db
+            .query_row("SELECT count(*) FROM point_references", [], |r| r
+                .get::<_, i64>(0))?,
+        1
+    );
     assert_eq!(
         points::query(&mut restored, "points.list", &Value::Null)?,
         graph
     );
     assert_eq!(
-        fs::read(copy.path().join("notes/scratch.md"))?,
+        store::document(&restored, "scratch")?.1.as_bytes(),
         body.as_bytes()
     );
-    assert_eq!(
-        fs::read(copy.path().join("notes/assets").join(&image))?,
-        photo
-    );
+    assert_eq!(fs::read(copy.path().join("assets").join(&image))?, photo);
     assert_eq!(restored.pages()?[1].parent.as_deref(), Some("scratch"));
     assert_eq!(restored.tree_version()?, 2);
     assert!(
@@ -130,9 +140,9 @@ fn empty_tree_and_deleted_original_survive_but_temporary_files_do_not() -> Check
         "base":1,"id":"scratch","parent":null,"revision":2,"token":deletion["token"]}),
     )?)
     .unwrap();
-    let stage = format!("notes/.{}-scratch.md", "a".repeat(32));
+    let stage = format!("assets/.{}-{}.png", "a".repeat(32), "b".repeat(64));
     create(&source.path().join(&stage), b"not accepted")?;
-    let transfer = "notes/assets/.mycloud-receive-1234567890abcdEf";
+    let transfer = "assets/.mycloud-receive-1234567890abcdEf";
     create(&source.path().join(transfer), b"incomplete")?;
     let dir = tempdir()?;
     export(&ws, dir.path(), &ws.id)?;
@@ -180,7 +190,7 @@ fn extra_or_damaged_payloads_do_not_create_a_restored_database() -> Checked<()> 
     assert!(materialize(dir.path(), clean.path()).is_err());
     assert!(clean.path().read_dir()?.next().is_none());
     fs::write(dir.path().join("notes/scratch.md"), b"")?;
-    let outside = source.path().join("notes/unknown.md");
+    let outside = source.path().join("assets/unknown.md");
     create(&outside, b"only copy")?;
     let next = tempdir()?;
     assert!(export(&ws, next.path(), &ws.id).is_err());
@@ -234,7 +244,7 @@ fn snapshot_requires_current_schema_and_all_tables_even_when_empty() -> Checked<
     let file = dir.path().join(MANIFEST);
     let mut manifest: Manifest = serde_json::from_slice(&fs::read(&file)?)?;
     assert_eq!(manifest.state.schema, workspace::VERSION);
-    for name in ["purged.json", "purged-assets.json", "islands.json"] {
+    for name in ["purged.json", "purged-assets.json", "points.json"] {
         assert!(dir.path().join(name).is_file());
     }
     assert_eq!(verify(dir.path())?, info);
@@ -311,79 +321,5 @@ fn purged_notes_round_trip_and_reject_overlapping_id() -> Checked<()> {
     m.digest = m.state.hash()?;
     fs::write(file, serde_json::to_vec(&m)?)?;
     assert!(verify(tampered.path()).is_err());
-    Ok(())
-}
-
-#[test]
-fn map_islands_round_trip_and_reject_invalid_depth() -> Checked<()> {
-    let source = tempdir()?;
-    let mut ws = Workspace::create(source.path(), false)?;
-    ws.change_tree(serde_json::from_value(json!({
-        "library":ws.id,"action":"create","requestId":key(20),"base":1,"parent":null,"title":"数学"
-    }))?)
-    .unwrap();
-    let math = ws
-        .pages()?
-        .into_iter()
-        .find(|p| p.title == "数学")
-        .unwrap()
-        .id;
-    ws.change_tree(serde_json::from_value(json!({
-        "library":ws.id,"action":"create","requestId":key(21),"base":2,"parent":math,"title":"数值分析"
-    }))?)
-    .unwrap();
-    let num = ws
-        .pages()?
-        .into_iter()
-        .find(|p| p.title == "数值分析")
-        .unwrap()
-        .id;
-    ws.change_tree(serde_json::from_value(json!({
-        "library":ws.id,"action":"create","requestId":key(22),"base":3,"parent":num,"title":"浮点数"
-    }))?)
-    .unwrap();
-    let fp = ws
-        .pages()?
-        .into_iter()
-        .find(|p| p.title == "浮点数")
-        .unwrap()
-        .id;
-
-    // Pin depth-2 page -> auto-pins depth-1 parent.
-    ws.change_tree(serde_json::from_value(json!({
-        "library":ws.id,"action":"island","requestId":key(23),"base":4,"id":num,"pinned":true
-    }))?)
-    .unwrap();
-
-    let dir = tempdir()?;
-    let info = export(&ws, dir.path(), &ws.id)?;
-    assert_eq!(verify(dir.path())?, info);
-
-    let copy = tempdir()?;
-    let restored = materialize(dir.path(), copy.path())?;
-    let restored_pages = restored.pages()?;
-    assert!(restored_pages.iter().find(|p| p.id == math).unwrap().island);
-    assert!(restored_pages.iter().find(|p| p.id == num).unwrap().island);
-    assert!(!restored_pages.iter().find(|p| p.id == fp).unwrap().island);
-    let again = tempdir()?;
-    assert_eq!(export(&restored, again.path(), &ws.id)?, info);
-
-    // Reject depth-3 islands and orphan depth-2 islands without a pinned parent.
-    for bad in [
-        format!("[\n{{\"note\":\"{math}\"}},\n{{\"note\":\"{num}\"}},\n{{\"note\":\"{fp}\"}}\n]\n"),
-        format!("[\n{{\"note\":\"{num}\"}}\n]\n"),
-    ] {
-        let tampered = tempdir()?;
-        export(&ws, tampered.path(), &ws.id)?;
-        fs::write(tampered.path().join("islands.json"), &bad)?;
-        let file = tampered.path().join(MANIFEST);
-        let mut m: Manifest = serde_json::from_slice(&fs::read(&file)?)?;
-        m.state
-            .tables
-            .insert("islands.json".into(), digest(bad.as_bytes()));
-        m.digest = m.state.hash()?;
-        fs::write(file, serde_json::to_vec(&m)?)?;
-        assert!(verify(tampered.path()).is_err());
-    }
     Ok(())
 }

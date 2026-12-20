@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Archive, Check, Cloud, CloudDownload, CloudUpload, FolderClock, History, RefreshCw, X } from '@lucide/vue'
+import { Archive, Check, Cloud, CloudDownload, CloudUpload, FileDown, FolderClock, History, RefreshCw, X } from '@lucide/vue'
 import type { Vault } from './vault'
 
 const props=defineProps<{vault:Vault;name?:string}>()
@@ -85,6 +85,11 @@ defineExpose({open,dismiss})
             </div>
             <p class="detail">开启后，开库时及每 30 分钟检查一次，有变更才备份。仅访问记录变化时按日合并。旧快照不会自动清理。</p>
             <p v-if="status?.lastBackup" class="detail">上次备份 · {{ status.lastBackup }}</p>
+          </section>
+          <section v-if="!picker" class="backup">
+            <strong>独立阅读副本</strong>
+            <p>按页面树导出已保存的文章、引用图片和知识索引，不含回收站和草稿。每次新建目录，不覆盖旧文件。恢复原库请用整库快照。</p>
+            <div class="line"><button @click="run({action:'export'})"><FileDown/>导出 Markdown</button></div>
           </section>
           <strong>恢复为独立知识库</strong>
           <p>先选含有 manifest.json 的备份目录，再选恢复位置。新库不覆盖原库，也不关联远端。</p>

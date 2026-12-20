@@ -1,5 +1,5 @@
 use super::*;
-use crate::{points, store, vault};
+use crate::{files::digest, points, vault};
 use serde_json::json;
 use std::fs;
 use tempfile::tempdir;
@@ -23,7 +23,7 @@ fn common(ws: &Workspace) -> Checked<()> {
 
 #[test]
 fn interrupted_receive_finishes_once_or_preserves_an_unexpected_file() -> Checked<()> {
-    for state in ["accepted", "replaced", "unexpected", "missing"] {
+    for state in ["accepted", "unexpected", "missing"] {
         let dir = tempdir()?;
         let root = dir.path().join("test");
         fs::create_dir(&root)?;
@@ -56,18 +56,29 @@ fn interrupted_receive_finishes_once_or_preserves_an_unexpected_file() -> Checke
             "UPDATE vault SET receiving=?",
             [serde_json::to_string(&intent)?],
         )?;
-        let page = root.join("notes/scratch.md");
         match state {
-            "unexpected" => fs::write(&page, b"unrecognized")?,
-            "replaced" => fs::write(&page, "同步更新\n")?,
+            "unexpected" => {
+                ws.db
+                    .execute("UPDATE notes SET content='外部写入' WHERE id='scratch'", [])?;
+            }
             "missing" => fs::remove_file(incoming.path().join("notes/scratch.md"))?,
             _ => {}
         }
+        let before: String =
+            ws.db
+                .query_row("SELECT content FROM notes WHERE id='scratch'", [], |r| {
+                    r.get(0)
+                })?;
         drop(ws);
-        let before = fs::read(&page)?;
         if matches!(state, "unexpected" | "missing") {
             assert!(Workspace::open(&root, None).is_err());
-            assert_eq!(before, fs::read(&page)?);
+            let db = Connection::open(root.join("mycloud.sqlite3"))?;
+            assert_eq!(
+                before,
+                db.query_row("SELECT content FROM notes WHERE id='scratch'", [], |r| {
+                    r.get::<_, String>(0)
+                })?
+            );
         } else {
             for _ in 0..2 {
                 let ws = Workspace::open(&root, None)?;
@@ -95,7 +106,7 @@ fn individually_valid_remote_must_also_preserve_local_point_and_anchor_identitie
     let mut ws = Workspace::create(dir.path(), false)?;
     let point = json!({"library":ws.id,"action":"put","base":1,"name":"待理解",
         "id":Uuid::from_u128(19).to_string(),"requestId":Uuid::from_u128(25).to_string(),
-        "question":"","lit":false,"aliases":[],"home":null,"bindings":[],"references":[]});
+        "description":"","binding":null});
     let result = points::query(&mut ws, "points.change", &point)?;
     assert_eq!(result["version"], 2);
     common(&ws)?;
@@ -212,7 +223,7 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
         .execute("UPDATE vault SET lineage=? WHERE singleton=1", [&lineage])?;
     // Add an existing local completed operation on victim (testing FK cleanup on receive).
     local.db.execute(
-        "INSERT INTO operations(request,fingerprint,note,revision,pending) VALUES(?,'fp',?,2,NULL)",
+        "INSERT INTO operations(request,fingerprint,note,revision) VALUES(?,'fp',?,2)",
         params![Uuid::from_u128(5).to_string(), &victim],
     )?;
     // Add extra local visit on victim after common base.
@@ -238,10 +249,12 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
         }))?)
         .unwrap();
 
-    // Tampered local file must block remote purge receive without deleting the file.
-    let local_victim_md = b_dir.join("notes").join(format!("{victim}.md"));
-    let original_md = fs::read(&local_victim_md)?;
-    fs::write(&local_victim_md, b"external edit")?;
+    // A modified SQLite body must be detected before any local image deletion.
+    let original = store::document(&local, &victim)?.1;
+    local.db.execute(
+        "UPDATE notes SET content='external edit' WHERE id=?",
+        [&victim],
+    )?;
     let stage1 = Builder::new()
         .prefix(".receive-")
         .rand_bytes(16)
@@ -258,10 +271,20 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
         .apply(&mut local)
         .is_err()
     );
-    assert_eq!(fs::read(&local_victim_md)?, b"external edit");
-    fs::write(&local_victim_md, &original_md)?;
+    assert_eq!(
+        local
+            .db
+            .query_row("SELECT content FROM notes WHERE id=?", [&victim], |r| {
+                r.get::<_, String>(0)
+            })?,
+        "external edit"
+    );
+    local.db.execute(
+        "UPDATE notes SET content=? WHERE id=?",
+        params![original, victim],
+    )?;
 
-    // Clean receive succeeds and removes victim.md, only_img, visits, and operations while keeping shared_img.
+    // Clean receive removes the page and exclusive image but keeps shared images.
     let stage2 = Builder::new()
         .prefix(".receive-")
         .rand_bytes(16)
@@ -272,7 +295,7 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
     remote
         .db
         .execute("DELETE FROM assets WHERE name=?", [&spare])?;
-    fs::remove_file(a_dir.join("notes/assets").join(&spare))?;
+    fs::remove_file(a_dir.join("assets").join(&spare))?;
     let damaged = Builder::new()
         .prefix(".receive-")
         .rand_bytes(16)
@@ -288,12 +311,9 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
     .apply(&mut local)
     .unwrap_err();
     assert!(error.to_string().contains("清理记录"));
-    assert_eq!(fs::read(&local_victim_md)?, original_md);
-    assert!(b_dir.join("notes/assets").join(&only_img).exists());
-    assert_eq!(
-        fs::read(b_dir.join("notes/assets").join(&spare))?,
-        spare_bytes
-    );
+    assert_eq!(store::document(&local, &victim)?.1, original);
+    assert!(b_dir.join("assets").join(&only_img).exists());
+    assert_eq!(fs::read(b_dir.join("assets").join(&spare))?, spare_bytes);
 
     Incoming {
         library: local.id.clone(),
@@ -303,10 +323,10 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
         info: info2,
     }
     .apply(&mut local)?;
-    assert!(!local_victim_md.exists());
-    assert!(!b_dir.join("notes/assets").join(&only_img).exists());
-    assert!(b_dir.join("notes/assets").join(&shared_img).exists());
-    assert!(b_dir.join("notes/assets").join(&spare).exists());
+    assert!(store::document(&local, &victim).is_err());
+    assert!(!b_dir.join("assets").join(&only_img).exists());
+    assert!(b_dir.join("assets").join(&shared_img).exists());
+    assert!(b_dir.join("assets").join(&spare).exists());
     assert!(
         local
             .db
@@ -378,7 +398,7 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
 #[test]
 fn interrupted_remote_purge_receive_resumes_across_file_deletions() -> Checked<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    for phase in ["accepted", "md_deleted", "all_deleted"] {
+    for phase in ["accepted", "image_deleted"] {
         let root = tempdir()?;
         let a_dir = root.path().join("A");
         let b_dir = root.path().join("B");
@@ -453,20 +473,14 @@ fn interrupted_remote_purge_receive_resumes_across_file_deletions() -> Checked<(
             "UPDATE vault SET receiving=?",
             [serde_json::to_string(&intent)?],
         )?;
-        let md = b_dir.join("notes").join(format!("{victim}.md"));
-        let img = b_dir.join("notes/assets").join(&only_img);
-        match phase {
-            "md_deleted" => fs::remove_file(&md)?,
-            "all_deleted" => {
-                fs::remove_file(&md)?;
-                fs::remove_file(&img)?;
-            }
-            _ => {}
+        let img = b_dir.join("assets").join(&only_img);
+        if phase == "image_deleted" {
+            fs::remove_file(&img)?;
         }
         drop(local);
         for _ in 0..2 {
             let ws = Workspace::open(&b_dir, None)?;
-            assert!(!md.exists(), "{phase}");
+            assert!(store::document(&ws, &victim).is_err(), "{phase}");
             assert!(!img.exists(), "{phase}");
             assert!(
                 ws.db
@@ -483,97 +497,5 @@ fn interrupted_remote_purge_receive_resumes_across_file_deletions() -> Checked<(
             assert_eq!(read_base(&ws.db)?.head, intent.head);
         }
     }
-    Ok(())
-}
-
-#[test]
-fn receiving_remote_island_changes_updates_local_islands_cleanly() -> Checked<()> {
-    let root = tempdir()?;
-    let a_dir = root.path().join("A");
-    let b_dir = root.path().join("B");
-    fs::create_dir(&a_dir)?;
-    fs::create_dir(&b_dir)?;
-    let mut remote = Workspace::create(&a_dir, false)?;
-    remote
-        .change_tree(serde_json::from_value(json!({
-            "library":remote.id,"action":"create","requestId":Uuid::from_u128(201).to_string(),
-            "base":1,"parent":null,"title":"数学"
-        }))?)
-        .unwrap();
-    let math = remote
-        .pages()?
-        .into_iter()
-        .find(|p| p.title == "数学")
-        .unwrap()
-        .id;
-    remote
-        .change_tree(serde_json::from_value(json!({
-            "library":remote.id,"action":"create","requestId":Uuid::from_u128(202).to_string(),
-            "base":2,"parent":math,"title":"线性代数"
-        }))?)
-        .unwrap();
-    let la = remote
-        .pages()?
-        .into_iter()
-        .find(|p| p.title == "线性代数")
-        .unwrap()
-        .id;
-
-    let seed = tempdir()?;
-    let seed_info = archive::export(&remote, seed.path(), &remote.id)?;
-    let mut local = archive::materialize(seed.path(), &b_dir)?;
-    Checkpoint::read("a".repeat(40), &seed_info, seed.path())?.confirm(&local.db)?;
-    let lineage = remote.id.clone();
-    local
-        .db
-        .execute("UPDATE vault SET lineage=? WHERE singleton=1", [&lineage])?;
-
-    // Remote pins depth-2 island (auto-pins parent).
-    remote
-        .change_tree(serde_json::from_value(json!({
-            "library":remote.id,"action":"island","requestId":Uuid::from_u128(203).to_string(),
-            "base":3,"id":la,"pinned":true
-        }))?)
-        .unwrap();
-    let stage1 = Builder::new()
-        .prefix(".receive-")
-        .rand_bytes(16)
-        .tempdir_in(vault::backup_dir(&local)?)?;
-    let info1 = archive::export(&remote, stage1.path(), &lineage)?;
-    Incoming {
-        library: local.id.clone(),
-        dir: stage1,
-        previous: "a".repeat(40),
-        head: "b".repeat(40),
-        info: info1,
-    }
-    .apply(&mut local)?;
-    assert!(local.pages()?.iter().find(|p| p.id == math).unwrap().island);
-    assert!(local.pages()?.iter().find(|p| p.id == la).unwrap().island);
-
-    // Remote unpins mother island (clears child too) -> local clears both markers.
-    remote
-        .change_tree(serde_json::from_value(json!({
-            "library":remote.id,"action":"island","requestId":Uuid::from_u128(204).to_string(),
-            "base":4,"id":math,"pinned":false
-        }))?)
-        .unwrap();
-    let stage2 = Builder::new()
-        .prefix(".receive-")
-        .rand_bytes(16)
-        .tempdir_in(vault::backup_dir(&local)?)?;
-    let info2 = archive::export(&remote, stage2.path(), &lineage)?;
-    Incoming {
-        library: local.id.clone(),
-        dir: stage2,
-        previous: "b".repeat(40),
-        head: "c".repeat(40),
-        info: info2,
-    }
-    .apply(&mut local)?;
-    assert!(!local.pages()?.iter().find(|p| p.id == math).unwrap().island);
-    assert!(!local.pages()?.iter().find(|p| p.id == la).unwrap().island);
-    drop(local);
-    Workspace::open(&b_dir, None)?;
     Ok(())
 }

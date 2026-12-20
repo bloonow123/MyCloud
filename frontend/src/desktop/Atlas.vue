@@ -16,8 +16,8 @@ const point=computed(()=>selected.value && byId.get(selected.value))
 const excerpt=computed(()=>{
   const current=point.value
   if (!current) return ''
-  if (!current.lit) return current.question
-  return excerpts.get(current.bindings[0].note) ?? ''
+  if (!current.binding) return current.description
+  return excerpts.get(current.binding.note) ?? ''
 })
 
 function choose(id:string) {
@@ -47,12 +47,12 @@ async function showExcerpt(id:string) {
         <span>点选岛屿逐层展开，点击箭头追查引用。</span>
       </div>
       <template v-if="point">
-        <button @click="showExcerpt(point.id)"><ScanText/>{{ point.lit ? '查看摘录' : '查看疑问' }}</button>
+        <button @click="showExcerpt(point.id)"><ScanText/>{{ point.binding ? '查看摘录' : '查看简介' }}</button>
         <button class="icon" aria-label="取消选择知识点" @click="selected=undefined"><X/></button>
       </template>
       <button @click="emit('open','welcome')"><BookOpen/>打开示例笔记</button>
     </div>
-    <TraceDialog ref="trace" :by-id="byId" @select="choose" @read="showExcerpt($event.source)"/>
+    <TraceDialog ref="trace" :by-id="byId" @select="choose" @read="showExcerpt($event.from)"/>
   </div>
 </template>
 

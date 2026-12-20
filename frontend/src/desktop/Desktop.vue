@@ -6,13 +6,15 @@ import {
   ArrowLeft, ArrowUpRight, BookOpen, Cloud, Copy, Trash2, Check, ChevronDown, ChevronRight, CodeXml, FileText,
   HardDrive, Network, PanelLeft, PanelLeftClose, Plus, Save, Search, Settings, X,
 } from '@lucide/vue'
-import { createEditor, outline, pageLink, type Heading } from '../editor'
+import { createEditor, outline, pageLink, pointLink, type Heading } from '../editor'
 import { resolveCapture, type CaptureSource } from '../capture'
 import type { Binding } from '../points'
 import EditorTools from './EditorTools.vue'
 import PageTree from '../PageTree.vue'
 import PageDialog from '../PageDialog.vue'
 import PointDialog from '../PointDialog.vue'
+import CitationDialog, {type OriginChoice} from '../CitationDialog.vue'
+import { refreshPointLinks } from '../live'
 import type { Change } from '../tree'
 import type { Backlink } from '../session'
 import { desktopCall, desktopLibrary } from './api'
@@ -43,6 +45,7 @@ const tree=useDesktopTree(async (library,id)=>{
 })
 const {notes,byId,busy,pending,retry,warning}=tree
 const pageDialog=ref<InstanceType<typeof PageDialog>>()
+const citation=ref<InstanceType<typeof CitationDialog>>()
 const pointDialog=ref<InstanceType<typeof PointDialog>>()
 const dialogManaging=ref(false)
 const pointEditing=ref(false)
@@ -158,7 +161,10 @@ async function openNote(id:PageId,explicit=true) {
           if (lines.value<3000) outlineTimer=window.setTimeout(refreshOutline,350)
           else if (headings.value.length) headings.value=[]
         }
-      },warn,openReference,repair,()=>pickLink(true),confirmReference)
+      },warn,openReference,repair,()=>pickLink(true),confirmReference,{
+        resolve:id=>points.value?.resolve(id),
+        open:openPointLink,
+      })
       editors.set(id,entry)
       pages.set(id,page)
     }
@@ -254,6 +260,83 @@ function pickLink(trigger=false) {
   }})
 }
 
+async function pickCitation() {
+  const original=editor.value, page=active.value, model=points.value, lib=library.value
+  if (!original || !page || !model || !lib || page.recovery || treeBlocked.value || locked.value) return
+  if (model.pending.value || model.busy.value) return warn('请先在知识云图中核对上次操作。')
+  if (page.writing || page.pending) return warn('请先确认本次保存。')
+  if (!original.canCite()) return warn('请把光标移到链接、图片、代码、公式和 HTML 之外的正文。')
+  const ticket=++navigation
+  const {doc,selection}=original.view.state
+  const revision=page.revision
+  const current=()=>ticket===navigation && lib===library.value && !treeBlocked.value && !locked.value &&
+    !leaving.value && !picking.value && !knowledge.value && !inAtlas.value && !page.writing && !page.pending &&
+    original===editor.value && doc===original.view.state.doc && selection.eq(original.view.state.selection)
+  const {head}=selection.main
+  try {
+    await model.refresh()
+    if (!current() || page.revision!==revision || document.querySelector('dialog[open]')) return
+    const contains=page.originsAt(head)
+    const candidates=model.points.value.filter(p=>contains(p.binding))
+    const choices:OriginChoice[]=[]
+    if (!candidates.length) {
+      if (page.dirty) {
+        const confirmed=await confirmReference('当前位置还没有知识点。要先保存这篇笔记，再选择引用起点吗？')
+        if (!confirmed || !current() || page.revision!==revision) return
+        await saveCurrent()
+        if (current() && !page.dirty && !page.impact) return pickCitation()
+        return
+      }
+      const source=await desktopCall<CaptureSource>(lib.id,'targets',{id:page.id})
+      if (!current() || source.id!==page.id || source.revision!==revision ||
+          page.revision!==revision || document.querySelector('dialog[open]')) return
+      if (!source.text.trim()) return warn('请先写下并保存原文，再创建引用起点。')
+      const title=byId.value.get(page.id)!.title
+      const row=doc.lineAt(head)
+      const start=row.number-1
+      const local=resolveCapture(source,title,{start,end:start+1,text:row.text})
+      if (!('blank' in local) && local.binding?.anchor) {
+        choices.push({label:'当前位置',name:local.name ?? title,binding:local.binding})
+      }
+      for (const item of source.choices) {
+        if (item.kind!=='section' || item.start>start || item.end<=start ||
+            choices.some(c=>c.binding.start===item.start && c.binding.end===item.end)) continue
+        choices.push({label:item.label,name:item.label.slice(0,120),binding:{
+          title, note:page.id, anchor:crypto.randomUUID().replaceAll('-',''), kind:'range',
+          revision,state:'ok',start:item.start,end:item.end,
+        }})
+      }
+      choices.push({label:'整个页面',name:title,binding:{
+        title,note:page.id,anchor:null,kind:'page',start:0,end:doc.lines,revision,state:'ok',
+      }})
+    }
+    await citation.value?.open({candidates,choices,current:()=>current() && revision===page.revision,
+      accept(from,to,embed) {
+        original.insertLink(pointLink(from,to.id,to.name,embed),embed)
+      },
+    })
+  } catch(e) {
+    if (current()) warn(e instanceof Error ? e.message : '未能核实知识，请重试。')
+  }
+}
+
+async function openPointLink(id:string) {
+  const model=points.value
+  if (!model || locked.value || picking.value || document.querySelector('dialog[open]')) return
+  const ticket=++navigation
+  try {
+    await model.refresh()
+    if (ticket!==navigation || model!==points.value || document.querySelector('dialog[open]')) return
+    const point=model.resolve(id)
+    if (!point) return warn('未找到引用终点，请检查知识引用。')
+    const b=point.binding
+    if (!b || b.state!=='ok') return showKnowledge(point.id)
+    await navigate({id:b.note,revision:b.revision},b.start)
+  } catch {
+    if (ticket===navigation) warn('未能核对引用终点，请刷新后重试。')
+  }
+}
+
 function copyReference() {
   selectionMenu.value=undefined
   const page=active.value
@@ -321,25 +404,14 @@ async function collectPoint(id?:string, forceWhole=false) {
   }
 }
 
-function bindEvidence(add:(item:Binding)=>void) {
-  void reference.value?.open({mode:'evidence',accept:add})
+function bindEvidence(add:(item:Binding)=>void,current?:Binding) {
+  void reference.value?.open({mode:'evidence',accept:add,current})
 }
 
 function pointSaved(id:string) {
   selectedPoint.value=id
   const name=points.value?.byId.value.get(id)?.name
-  warn(name ? '已创建知识点「'+name+'」' : '知识点已保存')
-}
-
-async function toggleIsland(id:string, pinned:boolean) {
-  if (treeBlocked.value || locked.value) return
-  const meta=byId.value.get(id)
-  if (!meta) return
-  const kind=tree.path(id).length===1?'母岛':'子岛'
-  await tree.setIsland(id,pinned)
-  if (!warning.value && !pending.value) {
-    warn((pinned?'已固定为云图':'已取消固定')+kind+'「'+meta.title+'」')
-  }
+  warn(name ? '已保存知识点「'+name+'」' : '知识点已保存')
 }
 
 function openSelectionMenu(event:MouseEvent) {
@@ -374,7 +446,10 @@ function repair(id:string,anchor:string) {
 }
 
 function refreshVisible() {
-  if (editor.value && !knowledge.value && !inAtlas.value) refreshEmbeds(editor.value.view)
+  if (editor.value && !knowledge.value && !inAtlas.value) {
+    refreshPointLinks(editor.value.view)
+    refreshEmbeds(editor.value.view)
+  }
 }
 
 function repaired() {
@@ -466,7 +541,6 @@ async function showBacklinks() {
 
 function sourceLabel(item:Backlink) {
   if (item.point) {
-    if (item.home) return '知识点 · 学科归属'
     if (!item.anchor) return '知识点 · 整页依据'
   }
   return (item.point?'知识点':item.embed?'嵌入':'链接')+' · 第 '+(item.line+1)+' 行'
@@ -516,7 +590,7 @@ async function organized(change:Change,id:string) {
       if (change.action==='extract') await openNote(old.id)
     }
   }
-  if (change.action!=='delete' && change.action!=='purge' && change.action!=='island' && byId.value.has(id)) await openNote(id)
+  if (change.action!=='delete' && change.action!=='purge' && byId.value.has(id)) await openNote(id)
   refreshVisible()
 }
 
@@ -570,9 +644,10 @@ function keydown(event:KeyboardEvent) {
     return
   }
   if (!modifier || !['s','/','w','n','tab','p','k','f'].includes(key)) return
-  if (key==='f' && event.defaultPrevented) return
+  if ((key==='f' || key==='k') && event.defaultPrevented) return
   event.preventDefault()
   if (inAtlas.value || opening.value || recovering.value) return
+  if (key==='k' && event.altKey) return void pickCitation()
   if (key==='p' || key==='k') return searchDialog.value?.open()
   if (key==='n') {
     if (!treeBlocked.value) pageDialog.value?.open({kind:'create',parent:null})
@@ -638,12 +713,23 @@ watch(locked,lockedNow=>{
 
 // Only committed revisions trigger publication. Opening a tab or loading
 // point metadata for the first time is not a local change.
+function refreshPointModel() {
+  const model=points.value
+  if (model) void model.refresh().catch(()=>{if (model===points.value) warn('知识引用暂时无法更新，请打开云图刷新。')})
+}
+watch(()=>points.value?.points.value,refreshVisible,{flush:'post'})
 watch(()=>new Map([...pages].map(([id,p])=>[id,p.revision])),(current,old)=>{
-  if (!locked.value && !switching.value && [...current].some(([id,rev])=>old.has(id) && old.get(id)!==rev)) vault.committed()
+  if (!locked.value && !switching.value && [...current].some(([id,rev])=>old.has(id) && old.get(id)!==rev)) {
+    vault.committed()
+    refreshPointModel()
+  }
   refreshVisible()
 },{flush:'post'})
 watch([tree.version,()=>points.value?.version.value],([version,graph],[before,previous])=>{
-  if (!locked.value && !switching.value && (version!==before || (previous && graph!==previous))) vault.committed()
+  if (!locked.value && !switching.value && (version!==before || (previous && graph!==previous))) {
+    vault.committed()
+    if (version!==before) refreshPointModel()
+  }
 })
 
 async function showLibrary(selected:Library) {
@@ -673,6 +759,7 @@ async function showLibrary(selected:Library) {
   previousPage.value=undefined
   desktopLibrary.value=selected.id
   points.value=useDesktopPoints(selected.id)
+  refreshPointModel()
   library.value=selected
   await tree.attach({library:selected.id,treeVersion:selected.treeVersion,notes:selected.pages})
   picking.value=false
@@ -821,8 +908,8 @@ onUnmounted(()=>{
       @choose="choose" @back="picking=false; selectionError=''; editor?.view.focus()"/>
     <Knowledge ref="knowledgeView" v-if="library && mountedKnowledge && points" :key="'map-'+library.id" v-show="knowledge"
       :visible="knowledge" :model="points" :tree="tree" :selected="selectedPoint"
-      :inert="locked || leaving" @select="selectedPoint=$event" @active="dialogManaging=$event" @repaired="repaired"
-      @read="item=>navigate({id:item.note,revision:item.revision},item.start)" @document="navigate"
+      :inert="locked || leaving" @select="selectedPoint=$event" @active="dialogManaging=$event"
+      @read="(item,at)=>navigate({id:item.note,revision:item.revision},at ?? item.start)" @document="navigate"
       @back="knowledge=false; active && openNote(active.id)"/>
     <aside v-if="library" v-show="sidebar && !picking && !knowledge && !settingsOpen" :key="library.id" :inert="locked || leaving">
       <div class="brand">
@@ -834,7 +921,7 @@ onUnmounted(()=>{
       </button>
       <button class="entry islands" :disabled="opening" @click="showKnowledge()">知识云图<ArrowUpRight/></button>
       <PageTree :notes="notes" :active="active?.id" :dirty="dirtyIds" :busy="treeBlocked"
-        @organize="openOrganizer" @island="toggleIsland" @collect="id=>collectPoint(id,true)"
+        @organize="openOrganizer" @collect="id=>collectPoint(id,true)"
         @select="openNote" @refresh="tree.refresh" @reorder="tree.reorder" @move-to="tree.move"
         @create="parent=>pageDialog?.open({kind:'create',parent})"
         @rename="id=>pageDialog?.open({kind:'rename',id})"
@@ -910,7 +997,7 @@ onUnmounted(()=>{
       <div v-show="!inAtlas" class="writing" :inert="waitingForTree"
         @keydown="reading=true" @pointerdown="reading=true" @wheel.passive="reading=true">
         <EditorTools v-if="active" :inert="!!active.recovery" :tree-blocked="treeBlocked" :has-selection="hasSelection"
-          @run="editor?.run($event)" @image="imageInput?.click()" @reference="pickLink()" @collect="collectPoint()"
+          @run="editor?.run($event)" @image="imageInput?.click()" @reference="pickLink()" @collect="collectPoint()" @cite="pickCitation()"
           @child="pageDialog?.open({kind:'create',parent:active.id,link:true})"
           @copy="copyReference" @backlinks="showBacklinks"/>
         <input ref="imageInput" type="file" hidden accept="image/png,image/jpeg,image/gif,image/webp" @change="insertImage">
@@ -969,7 +1056,8 @@ onUnmounted(()=>{
       @pick="navigate" @point="showKnowledge"/>
     <ReferenceDialog ref="reference" :tree="tree" @active="dialogManaging=$event"
       @registered="vault.committed()" @repaired="repaired" @copied="warn('已复制引用')"/>
-    <PointDialog v-if="library && points" :key="'point-'+library.id" ref="pointDialog" :model="points" :tree="tree"
+    <CitationDialog v-if="library && points" :key="'citation-'+library.id" ref="citation" :model="points" @active="dialogManaging=$event"/>
+    <PointDialog v-if="library && points" :key="'point-'+library.id" ref="pointDialog" :model="points"
       @active="pointEditing=$event" @saved="pointSaved" @bind="bindEvidence"/>
     <div v-if="selectionMenu" class="selection-menu" role="menu" aria-label="选区操作"
       :style="{left:selectionMenu.x+'px',top:selectionMenu.y+'px'}" @pointerdown.stop>

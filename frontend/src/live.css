@@ -133,7 +133,8 @@
   font-weight: 550;
 }
 .mc-embed-body { padding: 11px 16px; font-size: calc(var(--text-size) - 1px); line-height: var(--text-height); color: var(--ink) }
-.mc-embed-body .mc-embed-node { margin-block: 5px }
+.mc-link.mc-point { color:var(--mc-citation); text-decoration:underline; text-decoration-style:dotted; text-underline-offset:3px }
+.mc-link.mc-grey { color:var(--muted) }
 .mc-embed-body .mc-link { display: inline; height: auto; padding: 0; white-space: normal }
 .mc-embed-text { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
 .mc-embed-text img { display: block; max-width: 100%; height: auto; margin: auto }

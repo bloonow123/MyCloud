@@ -264,11 +264,10 @@ pub(crate) fn choices(text: &str) -> Vec<Value> {
 fn locate(db: &Connection, id: &str, anchor: &str) -> Checked<Option<Anchor>> {
     use rusqlite::OptionalExtension;
     Ok(db
-        .query_row(
+        .prepare_cached(
             "SELECT id,kind,start,end,revision,state FROM anchors WHERE note=? AND id=?",
-            params![id, anchor],
-            Anchor::row,
-        )
+        )?
+        .query_row(params![id, anchor], Anchor::row)
         .optional()?)
 }
 
@@ -294,60 +293,86 @@ impl Anchor {
     }
 }
 
+// A page with many overlapping ranges is scanned once. The running
+// non-blank count also distinguishes an empty range from a broken one.
+pub(crate) struct BindingPage<'a> {
+    db: &'a Connection,
+    id: &'a str,
+    title: String,
+    revision: i64,
+    deleted: bool,
+    nonblank: Vec<u32>,
+}
+
+impl<'a> BindingPage<'a> {
+    pub(crate) fn new(db: &'a Connection, id: &'a str, text: &str) -> Checked<Self> {
+        let (title, revision, deleted) = db
+            .prepare_cached("SELECT title,revision,deleted_at IS NOT NULL FROM notes WHERE id=?")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut nonblank = vec![0];
+        let mut count = 0;
+        for line in lf(text).split('\n') {
+            count += u32::from(!line.trim().is_empty());
+            nonblank.push(count);
+        }
+        Ok(Self {
+            db,
+            id,
+            title,
+            revision,
+            deleted,
+            nonblank,
+        })
+    }
+
+    pub(crate) fn binding(&self, key: Option<&str>) -> Checked<Value> {
+        let count = self.nonblank.len() - 1;
+        let (kind, start, end, mut state) = if let Some(key) = key {
+            match locate(self.db, self.id, key)? {
+                Some(a) => {
+                    let state = if a.state != "ok" {
+                        a.state
+                    } else if a.revision != self.revision || a.start >= a.end || a.end > count {
+                        "unresolved".to_owned()
+                    } else if self.nonblank[a.start] == self.nonblank[a.end] {
+                        "missing".to_owned()
+                    } else {
+                        "ok".to_owned()
+                    };
+                    (a.kind, a.start, a.end, state)
+                }
+                None => ("range".into(), 0, 0, "missing".into()),
+            }
+        } else {
+            (
+                "page".into(),
+                0,
+                count,
+                if self.nonblank[count] == 0 {
+                    "missing"
+                } else {
+                    "ok"
+                }
+                .to_owned(),
+            )
+        };
+        if self.deleted {
+            state = "deleted".into()
+        }
+        Ok(
+            json!({"note":self.id,"title":self.title,"revision":self.revision,"anchor":key,
+              "kind":kind,"start":start,"end":end,"state":state}),
+        )
+    }
+}
+
 pub(crate) fn binding(
     db: &Connection,
     id: &str,
     anchor: Option<&str>,
     text: &str,
 ) -> Checked<Value> {
-    let (title, revision, deleted): (String, i64, bool) = db.query_row(
-        "SELECT title,revision,deleted_at IS NOT NULL FROM notes WHERE id=?",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    let text = lf(text);
-    let count = text.matches('\n').count() + 1;
-    let (kind, start, end, mut state) = if let Some(key) = anchor {
-        match locate(db, id, key)? {
-            Some(a) => {
-                let state = if a.state != "ok" {
-                    a.state
-                } else if a.revision != revision || a.start >= a.end || a.end > count {
-                    "unresolved".to_owned()
-                } else if text
-                    .split('\n')
-                    .skip(a.start)
-                    .take(a.end - a.start)
-                    .all(|s| s.trim().is_empty())
-                {
-                    "missing".to_owned()
-                } else {
-                    "ok".to_owned()
-                };
-                (a.kind, a.start, a.end, state)
-            }
-            None => ("range".into(), 0, 0, "missing".into()),
-        }
-    } else {
-        (
-            "page".into(),
-            0,
-            count,
-            if text.trim().is_empty() {
-                "missing"
-            } else {
-                "ok"
-            }
-            .into(),
-        )
-    };
-    if deleted {
-        state = "deleted".into()
-    }
-    Ok(
-        json!({"note":id,"title":title,"revision":revision,"anchor":anchor,
-              "kind":kind,"start":start,"end":end,"state":state}),
-    )
+    BindingPage::new(db, id, text)?.binding(anchor)
 }
 
 #[derive(Deserialize)]
@@ -376,7 +401,18 @@ pub(crate) fn bind(db: &Connection, id: &str, text: &str, args: &Value) -> Check
         return Err("不能绑定空白范围".into());
     }
     let existing = locate(db, id, &s.anchor)?;
-    let fields = params![s.kind, start, end, s.revision, s.anchor, id];
+    // A heading can suggest a new range for a broken point, but later
+    // headings must not silently redefine a knowledge boundary.
+    let kind = if s.repair
+        && db
+            .prepare("SELECT 1 FROM points WHERE anchor=? AND note=?")?
+            .exists(params![s.anchor, id])?
+    {
+        "range"
+    } else {
+        &s.kind
+    };
+    let fields = params![kind, start, end, s.revision, s.anchor, id];
     match existing {
         Some(a)
             if a.kind == s.kind
@@ -537,7 +573,7 @@ pub(crate) fn verify_ranges(db: &Connection, id: &str, text: &str) -> Checked<()
         if doc.range(&a.kind, a.start, a.end) != Some((a.start, a.end))
             || text[doc.starts[a.start]..doc.stop(a.end)].trim().is_empty()
         {
-            return Err("快照中的有效引用范围与原文不符".into());
+            return Err("有效引用范围与原文不符".into());
         }
     }
     Ok(())
@@ -599,9 +635,19 @@ pub(crate) fn extraction(
     }
     let revision = super::active(db, id)?;
     let mut plan = Vec::new();
+    let mut used = db.prepare(
+        "SELECT 1 FROM points WHERE note=?1 AND anchor=?2
+         UNION ALL SELECT 1 FROM note_links WHERE target=?1 AND anchor=?2",
+    )?;
     for a in live(db, id)? {
         if a.start < end && start < a.end {
-            return Err("提取范围与局部锚点重叠，不能自动迁移".into());
+            if used.exists(params![id, a.id])? {
+                return Err("提取范围与局部锚点重叠，不能自动迁移".into());
+            }
+            // Rebinding a point must not block extraction forever. Keep a
+            // repairable identity for drafts that may still name this anchor.
+            plan.push(json!([a.id, "unresolved", a.start, a.end]));
+            continue;
         }
         let shift = if a.start >= end { end - start - 1 } else { 0 };
         if a.revision != revision

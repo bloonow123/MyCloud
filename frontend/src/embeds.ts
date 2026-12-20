@@ -1,30 +1,37 @@
 import { isolateHistory } from '@codemirror/commands'
 import { EditorView, WidgetType } from '@codemirror/view'
+import type { KnowledgePoint } from './points'
 import { desktopCall, desktopLibrary } from './desktop/api'
 
 export type OpenPage = (id: string, anchor?: string) => void
+export type PointNavigation = {
+  resolve:(id:string)=>KnowledgePoint|undefined
+  open:(id:string)=>void
+}
 export type EmbedActions = {
+  points: PointNavigation
   open: OpenPage
   confirm: (message:string) => boolean | Promise<boolean>
   repair: (id: string, anchor: string) => void
   warn: (message: string) => void
-  render: (root: HTMLElement, text: string, open: OpenPage) => void
+  render: (root: HTMLElement, text: string, open: OpenPage, points:PointNavigation) => void
 }
 
 const states = {
   ok: '', missing: '来源或范围已失效', unresolved: '引用范围待定位',
-  cycle: '循环引用，已停止展开', limit: '内容过多，已停止展开', incomplete: '内容不完整，暂不能转为正文',
+  limit: '内容过多，已停止展开', incomplete: '内容不完整，暂不能转为正文',
 }
 type Source = {
   library: string
   id: string
   title: string
+  revision: number
   anchor: string | null
   start: number | null
   end: number | null
   state: keyof typeof states
   token: string | null
-  parts: ({text:string}|{embed:Source})[]
+  parts: {text:string}[]
 }
 
 function button(label:string, action:()=>void) {
@@ -48,14 +55,14 @@ export function refreshEmbeds(view:EditorView) {
 
 export class Embed extends WidgetType {
   constructor(readonly raw:string, readonly id:string, readonly anchor:string|null,
-              readonly actions:EmbedActions) { super() }
+              readonly actions:EmbedActions, readonly point?:KnowledgePoint) { super() }
 
   eq(other:Embed) {
-    return this.raw === other.raw
+    return this.raw===other.raw && this.point===other.point
   }
 
   toDOM(view:EditorView) {
-    const { id, anchor, raw, actions } = this
+    const { id, anchor, raw, actions, point } = this
     const root = document.createElement('div')
     root.className = 'mc-embed'
     root.contentEditable = 'false'
@@ -82,7 +89,7 @@ export class Embed extends WidgetType {
       const before = view.state.doc
       const request = active
       if (!row || !source.token || !desktopLibrary.value) return
-      if (!await actions.confirm('将当前引用和其中的嵌入转为独立正文？只修改本机草稿，之后不再跟随来源。') ||
+      if (!await actions.confirm('将当前嵌入转为独立正文，内部引用改为普通链接或文字？只修改本机草稿，之后不再跟随原文。') ||
           request.signal.aborted || view.state.doc!==before || entry()?.from!==row.from) return
       btn.disabled = true
       try {
@@ -110,29 +117,28 @@ export class Embed extends WidgetType {
       }
     }
 
-    function node(source:Source, top:boolean):HTMLElement {
+    function node(source:Source):HTMLElement {
       const panel = document.createElement('details')
       panel.className = 'mc-embed-node'
       panel.dataset.id = source.id
       panel.dataset.state = source.state
       panel.open = true
       const heading = document.createElement('summary')
-      const title = button(source.title, ()=>actions.open(source.id,source.anchor ?? undefined))
+      const title = button(point?.name ?? source.title, ()=>point
+        ? actions.points.open(point.id) : actions.open(source.id,source.anchor ?? undefined))
       title.className = 'mc-embed-source'
-      title.title = title.ariaLabel = '打开来源：' + source.title
+      title.title = title.ariaLabel = '打开来源：' + (point?.name ?? source.title)
       const label = document.createElement('span')
       label.textContent = !source.anchor ? '整页' : source.start === null ? '片段'
         : source.start + 1 === source.end ? '第 '+source.end+' 行' : '第 '+(source.start+1)+'–'+source.end+' 行'
       heading.append('引用', title, label)
-      if (source.anchor && (source.state === 'missing' || source.state === 'unresolved')) {
+      if (!point && source.anchor && (source.state === 'missing' || source.state === 'unresolved')) {
         heading.append(button('重新定位',()=>actions.repair(source.id,source.anchor!)))
       }
-      if (top) {
-        const convert = button('转为正文',()=>void detach(source,convert))
-        convert.className = 'mc-embed-detach'
-        convert.disabled = !source.token || source.state !== 'ok'
-        heading.append(button('显示入口源码',editEntry),convert)
-      }
+      const convert = button('转为正文',()=>void detach(source,convert))
+      convert.className = 'mc-embed-detach'
+      convert.disabled = !source.token || source.state !== 'ok'
+      heading.append(button('显示入口源码',editEntry),convert)
       const body = document.createElement('div')
       body.className = 'mc-embed-body'
       if (source.state !== 'ok') {
@@ -141,10 +147,7 @@ export class Embed extends WidgetType {
         issue.textContent = states[source.state]
         body.append(issue)
       }
-      for (const part of source.parts) {
-        if ('embed' in part) body.append(node(part.embed,false))
-        else actions.render(body,part.text,actions.open)
-      }
+      for (const part of source.parts) actions.render(body,part.text,actions.open,actions.points)
       panel.append(heading,body)
       return panel
     }
@@ -164,7 +167,12 @@ export class Embed extends WidgetType {
         const data = await desktopCall<Source>(library,'preview',{id,anchor})
         if (request.signal.aborted) return
         if (data.id !== id || data.anchor !== anchor) throw new Error()
-        const tree = node(data,true)
+        if (point?.binding && (data.start!==point.binding.start || data.end!==point.binding.end ||
+            data.revision!==point.binding.revision)) {
+          root.textContent='原文已变化，请刷新知识点。'
+          return
+        }
+        const tree = node(data)
         if (previous?.open === false) tree.removeAttribute('open')
         root.replaceChildren(tree)
       } catch {

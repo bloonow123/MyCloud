@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onDeactivated, ref, shallowRef } from 'vue'
 import { ArrowRight, BookOpen, X } from '@lucide/vue'
-import { bindingLabel, sameSource, type KnowledgePoint } from './points'
+import { bindingLabel, type KnowledgePoint } from './points'
 import type { Citation, Connection } from './citations'
 
 const props = defineProps<{byId:ReadonlyMap<string,KnowledgePoint>}>()
@@ -15,11 +15,11 @@ const rows = computed(()=>{
   const results=[]
   for (const edge of entries.value) {
     for (const item of edge.items) {
-      const source=props.byId.get(item.source), target=props.byId.get(item.link.target)
+      const source=props.byId.get(item.from), target=props.byId.get(item.link.target)
       if (!source || !target) continue
-      if (q && ![source.name,target.name,edge.fromName,edge.toName,item.link.context]
+      if (q && ![source.name,target.name,edge.fromName,edge.toName]
           .some(s=>s.toLowerCase().includes(q))) continue
-      const binding=item.link.evidence && source.bindings.find(b=>sameSource(b,item.link.evidence))
+      const binding=source.binding
       results.push({edge,item,source,target,binding})
     }
   }
@@ -48,7 +48,7 @@ onDeactivated(close)
     <div class="card">
       <button class="icon close" aria-label="关闭引用清单" @click="close"><X/></button>
       <h2>引用清单 <span>{{ rows.length }} 处</span></h2>
-      <input v-model="search" type="search" aria-label="筛选引用" placeholder="查找领域、知识点或引用说明" @input="limit=40">
+      <input v-model="search" type="search" aria-label="筛选引用" placeholder="查找领域或知识点" @input="limit=40">
       <div class="results">
         <p v-if="!rows.length">没有匹配的引用。</p>
         <article v-for="({edge,item,source,target,binding},i) in rows.slice(0,limit)" :key="i">
@@ -57,9 +57,9 @@ onDeactivated(close)
             <button @click="close();emit('select',source.id)">{{ source.name }}</button>
             <ArrowRight/><button @click="close();emit('select',target.id)">{{ target.name }}</button>
           </div>
-          <p>{{ item.link.context }}</p>
+          <p>{{ item.link.embed?'嵌入':'引用' }} · 第 {{ item.link.line+1 }} 行</p>
           <button v-if="binding?.state==='ok'" class="read" @click="close();emit('read',item)"><BookOpen/>打开出处：{{ bindingLabel(binding) }}</button>
-          <span v-else>{{ item.link.evidence ? '原文已失效，需核实' : '仅有说明 · 未指定原文' }}</span>
+          <span v-else>未绑定有效原文</span>
         </article>
         <button v-if="rows.length>limit" @click="limit+=40">显示更多引用</button>
       </div>

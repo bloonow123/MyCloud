@@ -137,6 +137,28 @@ test('desktop vault: a failed backup survives successful sync and skipped checks
   assert.equal(vault.badge.value,'已同步')
 })
 
+test('desktop vault: exporting a reading copy never confirms a backup or sends local changes',async t=>{
+  let cancel=true
+  const {vault,actions,loaded}=setup(t,({action})=>{
+    if (action==='backup') throw new Error('磁盘空间不足')
+    if (action==='export') return cancel?{cancelled:true}:{message:'已导出'}
+    return {status:linked}
+  })
+  await vault.attach()
+  vault.committed()
+  await vault.run({action:'backup'})
+  await vault.run({action:'export'})
+  assert.equal(vault.message.value,'')
+  cancel=false
+  await vault.run({action:'export'})
+  assert.equal(vault.message.value,'已导出')
+  assert.match(vault.backupIssue.value,/磁盘空间不足/)
+  assert.equal(vault.status.value.lastBackup,null)
+  assert.equal(vault.status.value.base,'A')
+  assert.deepEqual(actions(),['status','sync','backup','export','export'])
+  assert.deepEqual(loaded,[])
+})
+
 test('desktop vault: closed drafts and edits during draft lookup both prevent incoming replacement',async t=>{
   let reason='',draft='上次编辑'
   const {vault,actions,loaded}=setup(t,({action})=>action==='sync'

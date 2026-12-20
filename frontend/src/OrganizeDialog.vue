@@ -250,8 +250,7 @@ async function confirm() {
               <ul class="impacts">
                 <li v-for="(link,i) in purging.blockingPoints" :key="i">
                   <span>{{ link.title }}</span>
-                  <small v-if="link.home">学科归属</small>
-                  <small v-else>知识点 · {{ link.anchor ? '第 '+(link.line+1)+' 行' : '整页' }}<template v-if="link.evidenceCount"> · {{ link.evidenceCount }} 处引用</template></small>
+                  <small>知识点 · {{ link.anchor ? '第 '+(link.line+1)+' 行' : '整页' }}<template v-if="link.evidenceCount"> · {{ link.evidenceCount }} 处引用</template></small>
                 </li>
               </ul>
             </template>
@@ -307,8 +306,7 @@ async function confirm() {
             <ul v-if="preview.backlinks.length" class="impacts">
               <li v-for="(link,i) in preview.backlinks" :key="i">
                 <span>{{ link.title }}</span>
-                <small v-if="link.home">学科归属 · 暂移到未分类</small>
-                <small v-else-if="link.point">知识点 · {{ link.anchor ? '第 '+(link.line+1)+' 行' : '整页' }}<template v-if="link.evidenceCount"> · {{ link.evidenceCount }} 处引用</template></small>
+                <small v-if="link.point">知识点 · {{ link.anchor ? '第 '+(link.line+1)+' 行' : '整页' }}<template v-if="link.evidenceCount"> · {{ link.evidenceCount }} 处引用</template></small>
                 <small v-else>{{ link.embed?'嵌入':'链接' }} · 第 {{ link.line+1 }} 行</small>
               </li>
             </ul>

@@ -42,7 +42,7 @@ test('desktop points: a lost merge receipt survives reopening without publishing
   const {points,writes,storage}=setup(t,(op,args)=>{
     if (op==='points.change') throw '回执丢失'
     if (op==='points.lookup') return result(args)
-    return {points:[{id:'to'}],version:3}
+    return {redirects:{},detached:[],points:[{id:'to'}],version:3}
   })
   await points.submit(merge,1)
   assert.ok(points.pending.value)
@@ -61,7 +61,7 @@ test('desktop points: lookup failure and absent receipt require a separate check
       if (!lookups++) throw '无法核实'
       return {found:false}
     }
-    if (op==='points.list') return {points:[],version:2}
+    if (op==='points.list') return {redirects:{},detached:[],points:[],version:2}
     if (!attempts++) throw '回执丢失'
     return {rejected:'原文依据已变化'}
   })
@@ -82,9 +82,9 @@ test('desktop points: late read of an earlier binding at the same version cannot
   const delayed=Promise.withResolvers()
   const {points}=setup(t,()=>delayed.promise)
   const old=points.refresh()
-  mockIPC(()=>({library:'home',version:2,points:[{id:'a',bindings:[{revision:3}]}]}))
+  mockIPC(()=>({library:'home',version:2,redirects:{},detached:[],points:[{id:'a',binding:{revision:3}}]}))
   await points.refresh()
-  delayed.resolve({version:2,points:[{id:'a',bindings:[{revision:1}]}]})
+  delayed.resolve({version:2,redirects:{},detached:[],points:[{id:'a',binding:{revision:1}}]})
   await old
-  assert.equal(points.byId.value.get('a').bindings[0].revision,3)
+  assert.equal(points.byId.value.get('a').binding.revision,3)
 })

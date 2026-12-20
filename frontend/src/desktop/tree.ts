@@ -168,11 +168,5 @@ export function useDesktopTree(beforePurgeRetry:(library:string,id:string)=>Prom
     catch (error) { warning.value=reason(error) }
   }
 
-  async function setIsland(id:string,pinned:boolean) {
-    if (!byId.value.has(id) || busy.value || pending.value) return
-    try { await submit({action:'island',id,pinned}) }
-    catch (error) { warning.value=reason(error) }
-  }
-
-  return { notes,byId,path,version,busy,pending,retry,warning,attach,refresh,submit,reorder,move,setIsland }
+  return { notes,byId,path,version,busy,pending,retry,warning,attach,refresh,submit,reorder,move }
 }

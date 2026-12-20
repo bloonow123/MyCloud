@@ -363,7 +363,6 @@ mod tests {
             parent: None,
             position: 1,
             revision: 1,
-            island: false,
         }];
         let original =
             "# 一\r\n\r\n监听端口 C++\n~~~\n# 代码\n~~~\nHTTP_2\n## 二\n监听端口 \"局域网\"";
@@ -424,7 +423,6 @@ mod tests {
                 parent: None,
                 position: 1,
                 revision: 1,
-                island: false,
             })
             .collect();
         refresh(&mut db, &pages, |id, _| {

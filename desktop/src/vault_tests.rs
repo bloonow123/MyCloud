@@ -459,3 +459,161 @@ fn snapshots_are_isolated_and_never_reenable_a_restored_device() -> Checked<()> 
     assert!(!Config::read(&copy, &app.home)?.automatic);
     Ok(())
 }
+
+#[test]
+fn export_is_an_independent_readable_tree_and_omits_recycled_content() -> Checked<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = tempdir()?;
+    let mut device = Device::new(&dir.path().join("device"))?;
+    let live = folder(dir.path(), "work")?;
+    device.app.select(None, Action::Create, &live)?;
+    let parent = folder(dir.path(), "reading")?;
+    assert!(device.action("export")?["cancelled"].as_bool().unwrap());
+    assert!(
+        device
+            .command(json!({"action":"export"}), &[&live])
+            .is_err()
+    );
+    let raw = b"GIF89a-export";
+    let image = format!("{}.gif", digest(raw));
+    let key = |n| Uuid::from_u128(n).to_string();
+    current(&device.app, device.id().as_deref(), |ws| {
+        for (base, title) in [(1, "a/b"), (2, "a:b"), (3, "NUL"), (4, "回收页")] {
+            ws.change_tree(serde_json::from_value(
+                json!({"library":ws.id,"action":"create","base":base,
+                "parent":"scratch","title":title,"requestId":key(base)}),
+            )?)
+            .unwrap();
+        }
+        let trash = ws
+            .pages()?
+            .into_iter()
+            .find(|p| p.title == "回收页")
+            .unwrap()
+            .id;
+        let del = crate::organize::query(ws, "organize.deletion", &json!({"id":trash}))?;
+        ws.change_tree(serde_json::from_value(json!({"library":ws.id,"action":"delete","base":5,
+            "id":trash,"parent":null,"revision":del["revision"],"token":del["token"],"requestId":key(5)}))?).unwrap();
+        let first = ws
+            .pages()?
+            .into_iter()
+            .find(|p| p.title == "a/b")
+            .unwrap()
+            .id;
+        ws.save(serde_json::from_value(json!({"library":ws.id,"id":first,"base":1,
+            "requestId":key(6),"text":format!("![示意图](assets/{image})\n[父页面](scratch.md)\n\n~~~\n[代码](scratch.md)\n~~~"),
+            "assets":[{"name":image,"data":STANDARD.encode(raw)}]}))?).unwrap();
+        Ok(())
+    })?;
+    let report = device.command(json!({"action":"export"}), &[&parent])?;
+    assert!(report["message"].as_str().unwrap().contains("4 篇"));
+    let book = parent.read_dir()?.next().unwrap()?.path();
+    let overview = fs::read_to_string(book.join("README.md"))?;
+    assert!(!overview.contains("回收页"));
+    assert!(overview.contains("a_b%20%282%29.md"));
+    assert!(book.join("随手记/_NUL.md").is_file());
+    let file = book.join("随手记/a_b.md");
+    let article = fs::read_to_string(&file)?;
+    assert!(article.contains(&format!("(../assets/{image})")));
+    assert!(article.contains("[父页面](../随手记.md)"));
+    assert!(article.contains("[代码](scratch.md)"));
+    assert_eq!(fs::read(book.join("assets").join(&image))?, raw);
+    fs::write(&file, "用户自己的修改")?;
+    fs::write(live.join("assets").join(&image), "broken")?;
+    assert!(
+        device
+            .command(json!({"action":"export"}), &[&parent])
+            .is_err()
+    );
+    assert_eq!(parent.read_dir()?.count(), 1);
+    assert_eq!(fs::read_to_string(file)?, "用户自己的修改");
+    Ok(())
+}
+
+#[test]
+fn citation_and_lighting_survive_two_device_sync_and_one_level_export() -> Checked<()> {
+    use crate::points;
+    let dir = tempdir()?;
+    let (mut a, mut b) = pair(dir.path())?;
+    let key = |n| Uuid::from_u128(n).to_string();
+    let (from, to) = (key(21), key(22));
+    current(&a.app, a.id().as_deref(), |ws| {
+        for (n, name, binding) in [
+            (
+                1,
+                "导数",
+                json!({"note":"scratch","revision":2,"anchor":null}),
+            ),
+            (2, "极限", Value::Null),
+        ] {
+            points::query(
+                ws,
+                "points.change",
+                &json!({"action":"put","library":ws.id,"id":key(20+n),
+                "name":name,"description":"","requestId":key(10+n),"base":n,"binding":binding}),
+            )?;
+        }
+        Ok(())
+    })?;
+    a.edit(
+        2,
+        &format!("导数的正文\n\n[极限](mc:{from}/{to} \"mc:embed\")"),
+    )?;
+    a.action("sync")?;
+    b.receive()?;
+    let gray = folder(dir.path(), "gray")?;
+    b.command(json!({"action":"export"}), &[&gray])?;
+    let book = gray.read_dir()?.next().unwrap()?.path();
+    assert!(fs::read_to_string(book.join("随手记.md"))?.contains(&format!("知识索引.md#k-{to}")));
+    let second = current(&b.app, b.id().as_deref(), |ws| {
+        ws.change_tree(serde_json::from_value(json!({"action":"create","library":ws.id,"parent":null,"base":1,"title":"极限","requestId":key(30)}))?).unwrap();
+        let id = ws
+            .pages()?
+            .into_iter()
+            .find(|p| p.title == "极限")
+            .unwrap()
+            .id;
+        ws.save(serde_json::from_value(
+            json!({"library":ws.id,"id":id,"requestId":key(31),
+            "base":1,"text":"定义","assets":[]}),
+        )?)
+        .unwrap();
+        points::query(
+            ws,
+            "points.change",
+            &json!({"action":"put","library":ws.id,"id":to,"name":"函数极限","description":"已整理",
+             "requestId":key(32),"base":3,"binding":{"note":id,"revision":2,"anchor":null}}),
+        )?;
+        ws.save(serde_json::from_value(
+            json!({"library":ws.id,"id":id,"requestId":key(33),
+            "base":2,"text":format!("定义\n\n[导数](mc:{to}/{from} \"mc:embed\")"),"assets":[]}),
+        )?)
+        .unwrap();
+        Ok(id)
+    })?;
+    b.action("sync")?;
+    a.receive()?;
+    current(&a.app, a.id().as_deref(), |ws| {
+        let data = points::query(ws, "points.list", &json!({}))?;
+        let items = data["points"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .all(|p| p["references"].as_array().unwrap().len() == 1)
+        );
+        assert_eq!(
+            items.iter().find(|p| p["id"] == to).unwrap()["binding"]["note"],
+            second
+        );
+        Ok(())
+    })?;
+    let dst = folder(dir.path(), "lit")?;
+    a.command(json!({"action":"export"}), &[&dst])?;
+    let article = fs::read_to_string(dst.read_dir()?.next().unwrap()?.path().join("随手记.md"))?;
+    assert!(article.contains("[函数极限](极限.md)"));
+    assert!(article.contains("> 定义"));
+    assert!(article.contains("> [导数](随手记.md)"));
+    assert!(!article.contains("mc:") && !article.contains("> >"));
+    Ok(())
+}

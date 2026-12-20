@@ -1,19 +1,15 @@
-//! A save publishes immutable images and one Markdown file. SQLite records
-//! the intent before any rename, then commits the revision and receipt together.
+//! Bodies, ranges, links and receipts commit in one SQLite transaction.
+//! Only newly supplied image bytes cross a filesystem publication boundary.
 use crate::files::{
-    Checked, IMAGE_LIMIT, TEXT_LIMIT, check_image, checked, create, digest, images, read_file,
-    sync_dir, valid_id, valid_image_name,
+    Checked, IMAGE_LIMIT, TEXT_LIMIT, check_image, checked, create, digest, images, publish_new,
+    read_file, sync_dir, valid_id, valid_image_name,
 };
 use crate::references::{self, Edit};
 use crate::workspace::Workspace;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -41,7 +37,6 @@ pub struct Page {
     pub parent: Option<String>,
     pub position: i64,
     pub revision: i64,
-    pub island: bool,
 }
 
 #[derive(Deserialize)]
@@ -104,52 +99,12 @@ pub fn describe(error: Box<dyn std::error::Error>) -> String {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Plan {
-    batch: String,
-    old: String,
-    new: String,
-    supplied: BTreeSet<String>,
-    // Only pending operations carry the mapping. Completed receipts retain
-    // hashes, not the edit history or a second copy of the document.
-    intent: Option<String>,
-    anchors: serde_json::Value,
-    seal: String,
-}
-
-impl Plan {
-    fn checksum(&self, hash: &str) -> Checked<String> {
-        Ok(digest(&serde_json::to_vec(&(
-            hash,
-            &self.batch,
-            &self.old,
-            &self.anchors,
-        ))?))
-    }
-}
-
-fn fingerprint(
-    library: &str,
-    request: &str,
-    id: &str,
-    base: i64,
-    new: &str,
-    supplied: &BTreeSet<String>,
-    intent: Option<&str>,
-) -> Checked<String> {
-    Ok(digest(&serde_json::to_vec(&(
-        library, request, id, base, new, supplied, intent,
-    ))?))
-}
-
 pub(crate) fn request_valid(request: &str) -> bool {
     Uuid::parse_str(request).is_ok_and(|uuid| uuid.to_string() == request)
 }
 
 struct Verified {
     fingerprint: String,
-    intent: Option<String>,
     new: String,
     supplied: BTreeMap<String, Vec<u8>>,
 }
@@ -182,26 +137,18 @@ impl Save {
             supplied.insert(item.name.clone(), bytes);
         }
         let new = digest(self.text.as_bytes());
-        let intent = if self.edits.is_none() && self.confirmation.is_none() {
-            None
-        } else {
-            Some(digest(&serde_json::to_vec(&(
-                &self.edits,
-                &self.confirmation,
-            ))?))
-        };
-        let fingerprint = fingerprint(
+        let fingerprint = digest(&serde_json::to_vec(&(
             library,
             &self.request_id,
             &self.id,
             self.base,
             &new,
-            &supplied.keys().cloned().collect(),
-            intent.as_deref(),
-        )?;
+            supplied.keys().collect::<Vec<_>>(),
+            &self.edits,
+            &self.confirmation,
+        ))?);
         Ok(Verified {
             fingerprint,
-            intent,
             new,
             supplied,
         })
@@ -235,31 +182,25 @@ pub(crate) fn registered(ws: &Workspace, name: &str) -> Checked<bool> {
 }
 
 pub(crate) fn document(ws: &Workspace, id: &str) -> Checked<(i64, String)> {
-    document_at(&ws.db, &ws.root, id)
+    document_at(&ws.db, id)
 }
 
-pub(crate) fn document_at(
-    db: &rusqlite::Connection,
-    root: &Path,
-    id: &str,
-) -> Checked<(i64, String)> {
+pub(crate) fn document_at(db: &rusqlite::Connection, id: &str) -> Checked<(i64, String)> {
     if !valid_id(id) {
         return Err("页面标识无效".into());
     }
-    let (revision, expected): (i64, String) = db
-        .query_row("SELECT revision,digest FROM notes WHERE id=?", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+    let (revision, expected, text): (i64, String, String) = db
+        .query_row(
+            "SELECT revision,digest,content FROM notes WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .optional()?
         .ok_or("找不到这篇笔记")?;
-    let bytes = read_file(&root.join("notes").join(format!("{id}.md")), TEXT_LIMIT)?;
-    if digest(&bytes) != expected {
-        return Err("正文存在外部改动，请保留文件并核对".into());
+    if text.len() as u64 > TEXT_LIMIT || digest(text.as_bytes()) != expected {
+        return Err("正文大小或内容摘要异常，请保留原库并核对".into());
     }
-    Ok((
-        revision,
-        String::from_utf8(bytes).map_err(|_| "笔记并非有效的 UTF-8")?,
-    ))
+    Ok((revision, text))
 }
 
 pub fn verify_documents(ws: &Workspace) -> Checked<()> {
@@ -270,7 +211,7 @@ pub fn verify_documents(ws: &Workspace) -> Checked<()> {
         if !valid_image_name(&name) {
             return Err("图片标识无效".into());
         }
-        let data = read_image(&ws.root.join("notes/assets").join(&name), &name)?;
+        let data = read_image(&ws.root.join("assets").join(&name), &name)?;
         sizes.insert(name, data.len());
     }
     let mut rebuild_links = references::stale(&ws.db)?;
@@ -281,6 +222,7 @@ pub fn verify_documents(ws: &Workspace) -> Checked<()> {
             return Err("页面标题无效".into());
         }
         let (_, text) = document(ws, &id)?;
+        references::verify_ranges(&ws.db, &id, &text)?;
         if !rebuild_links {
             rebuild_links = !references::projection_matches(&ws.db, &id, &text)?;
         }
@@ -294,7 +236,7 @@ pub fn verify_documents(ws: &Workspace) -> Checked<()> {
     }
     if rebuild_links {
         let tx = ws.db.unchecked_transaction()?;
-        references::rebuild(&tx, &ws.root)?;
+        references::rebuild(&tx)?;
         tx.commit()?;
     }
     Ok(())
@@ -311,7 +253,7 @@ impl Workspace {
 
     pub fn pages(&self) -> Checked<Vec<Page>> {
         let mut stmt = self.db.prepare(
-            "SELECT n.id,n.title,n.parent,n.position,n.revision,EXISTS(SELECT 1 FROM map_islands m WHERE m.note=n.id)
+            "SELECT n.id,n.title,n.parent,n.position,n.revision
              FROM notes n WHERE n.deleted_at IS NULL ORDER BY n.parent,n.position,n.id",
         )?;
         let pages = stmt
@@ -322,7 +264,6 @@ impl Workspace {
                     parent: r.get(2)?,
                     position: r.get(3)?,
                     revision: r.get(4)?,
-                    island: r.get(5)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -345,7 +286,7 @@ impl Workspace {
             if !registered(self, &name)? {
                 return Err("图片不属于此知识库".into());
             }
-            let image = read_image(&self.root.join("notes/assets").join(&name), &name)?;
+            let image = read_image(&self.root.join("assets").join(&name), &name)?;
             count_image(&mut size, image.len())?;
             let data = STANDARD.encode(image);
             assets.push(Asset { name, data });
@@ -373,7 +314,7 @@ impl Workspace {
             .db
             .query_row(
                 "SELECT fingerprint,note,revision FROM operations
-             WHERE request=? AND pending IS NULL",
+             WHERE request=?",
                 [&request.request_id],
                 |r| {
                     Ok((
@@ -414,16 +355,12 @@ impl Workspace {
         {
             return Ok(receipt);
         }
-        let plan = self
+        let tx = self
             .prepare(&request, &verified)
             .map_err(Failure::rejected)?;
-        // Even an error returned by SQLite during commit is not proof of rejection.
-        // Only a fresh connection may resolve an uncertain result.
-        if self
-            .accept(&request, &verified, plan)
-            .and_then(|_| self.recover())
-            .is_err()
-        {
+        // A failed commit or missing reply isn't proof of rollback. A receipt
+        // becomes visible to the editor only after its images are available.
+        if tx.commit().is_err() || (!verified.supplied.is_empty() && self.recover().is_err()) {
             return self
                 .lookup(&request)
                 .ok()
@@ -436,8 +373,9 @@ impl Workspace {
             .ok_or_else(Failure::unknown)
     }
 
-    fn prepare(&self, request: &Save, verified: &Verified) -> Checked<Plan> {
-        references::active(&self.db, &request.id)?;
+    fn prepare(&mut self, request: &Save, verified: &Verified) -> Checked<Transaction<'_>> {
+        let tx = self.db.unchecked_transaction()?;
+        references::active(&tx, &request.id)?;
         let (revision, previous) = document(self, &request.id)?;
         if revision != request.base {
             return Err("修订已变化，不能覆盖新版本".into());
@@ -453,11 +391,7 @@ impl Workspace {
             request.edits.as_deref(),
             request.confirmation.as_deref(),
         )?;
-        let notes = self.root.join("notes");
-        let folder = notes.join("assets");
-        let batch: String = self
-            .db
-            .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+        let folder = self.root.join("assets");
         let names = images(&request.text)?;
         if verified.supplied.keys().any(|name| !names.contains(name)) {
             return Err(
@@ -482,168 +416,85 @@ impl Workspace {
                 added.push((name, bytes));
             }
         }
+        let next = revision + 1;
+        if tx.execute(
+            "UPDATE notes SET content=?,digest=?,revision=? WHERE id=? AND revision=? AND deleted_at IS NULL",
+            params![request.text,verified.new,next,request.id,revision],
+        )? != 1 {
+            return Err("原文已改变，未覆盖本机内容".into());
+        }
+        references::apply(&tx, &request.id, next, &anchors)?;
+        references::reindex(&tx, &request.id, &request.text)?;
+        tx.execute(
+            "INSERT INTO operations(request,fingerprint,note,revision) VALUES(?,?,?,?)",
+            params![request.request_id, verified.fingerprint, request.id, next],
+        )?;
         if !added.is_empty() {
+            self.check()?;
+            let batch: String =
+                tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
             for (name, bytes) in added {
+                // Before commit, only private stage names can exist. A rejected
+                // save never creates a loose file at an official image path.
                 create(&folder.join(format!(".{batch}-{name}")), bytes)?;
+                tx.execute(
+                    "INSERT INTO assets(name,pending) VALUES(?,?)",
+                    params![name, batch],
+                )?;
             }
             sync_dir(&folder)?;
         }
-        if previous != request.text {
-            create(
-                &notes.join(format!(".{batch}-{}.md", request.id)),
-                request.text.as_bytes(),
-            )?;
-            sync_dir(&notes)?;
-        }
-        let mut plan = Plan {
-            batch,
-            old: digest(previous.as_bytes()),
-            new: verified.new.clone(),
-            supplied: verified.supplied.keys().cloned().collect(),
-            intent: verified.intent.clone(),
-            anchors,
-            seal: String::new(),
-        };
-        plan.seal = plan.checksum(&verified.fingerprint)?;
-        Ok(plan)
-    }
-
-    fn accept(&self, request: &Save, verified: &Verified, plan: Plan) -> Checked<()> {
-        let revision = request.base + 1;
-        let pending = serde_json::to_string(&plan)?;
-        self.db.execute(
-            "INSERT INTO operations(request,fingerprint,note,revision,pending) VALUES(?,?,?,?,?)",
-            params![
-                request.request_id,
-                verified.fingerprint,
-                request.id,
-                revision,
-                pending
-            ],
-        )?;
-        Ok(())
+        Ok(tx)
     }
 
     pub fn recover(&mut self) -> Checked<()> {
         self.check()?;
         crate::transfer::resume(self)?;
         crate::tree::recover(self)?;
-        let pending = self
-            .db
-            .query_row(
-                "SELECT o.request,o.fingerprint,o.note,o.revision,o.pending,n.digest,n.revision
-             FROM operations o JOIN notes n ON n.id=o.note WHERE o.pending IS NOT NULL",
-                [],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, i64>(6)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((request, hash, id, revision, json, old, base)) = pending else {
+        let folder = self.root.join("assets");
+        let mut staged = Vec::new();
+        let mut pending = false;
+        {
+            let mut images = self
+                .db
+                .prepare_cached("SELECT name,pending FROM assets WHERE pending IS NOT NULL")?;
+            let mut rows = images.query([])?;
+            while let Some(row) = rows.next()? {
+                pending = true;
+                let name: String = row.get(0)?;
+                let batch: String = row.get(1)?;
+                if !valid_image_name(&name)
+                    || batch.len() != 32
+                    || !batch.bytes().all(|c| matches!(c,b'a'..=b'f' | b'0'..=b'9'))
+                {
+                    return Err("图片暂存记录无效，已保留现场".into());
+                }
+                let stage = folder.join(format!(".{batch}-{name}"));
+                let target = folder.join(&name);
+                if checked(&stage, false)? {
+                    if checked(&target, false)? {
+                        return Err("图片发布位置已被占用，请保留原文件".into());
+                    }
+                    read_image(&stage, &name)?;
+                    staged.push((stage, target, name));
+                } else {
+                    // An earlier process may already have published this file.
+                    read_image(&target, &name)?;
+                }
+            }
+        }
+        if !pending {
             return Ok(());
-        };
-        let plan: Plan = serde_json::from_str(&json)?;
-        if !valid_id(&id)
-            || !request_valid(&request)
-            || plan.batch.len() != 32
-            || !plan.batch.bytes().all(|b| b.is_ascii_hexdigit())
-            || base.checked_add(1) != Some(revision)
-            || plan.old != old
-            || (old == plan.new && plan.intent.is_none())
-            || fingerprint(
-                &self.id,
-                &request,
-                &id,
-                base,
-                &plan.new,
-                &plan.supplied,
-                plan.intent.as_deref(),
-            )? != hash
-            || plan.seal != plan.checksum(&hash)?
-            || !plan.anchors.is_array()
-            || references::active(&self.db, &id)? != base
-        {
-            return Err("未完成的保存记录与原版本不符，已保留现场".into());
         }
-        let notes = self.root.join("notes");
-        let folder = notes.join("assets");
-        let path = notes.join(format!("{id}.md"));
-        let stage = notes.join(format!(".{}-{id}.md", plan.batch));
-        let mut bytes = read_file(&path, TEXT_LIMIT)?;
-        let actual = digest(&bytes);
-        let replace = actual != plan.new;
-        if replace {
-            if actual != old {
-                return Err("正文出现第三种内容，已停止恢复并保留现场".into());
-            }
-            bytes = read_file(&stage, TEXT_LIMIT)?;
-            if digest(&bytes) != plan.new {
-                return Err("暂存正文校验失败，未覆盖原文".into());
-            }
+        for (stage, target, name) in staged {
+            publish_new(&stage, &target)?;
+            read_image(&target, &name)?;
         }
-        // Check every dependency before the first rename, including after a
-        // previous process already published some of the immutable images.
-        let mut added = Vec::new();
-        let mut size = bytes.len();
-        for name in images(std::str::from_utf8(&bytes)?)? {
-            let target = folder.join(&name);
-            if registered(self, &name)? {
-                count_image(&mut size, read_image(&target, &name)?.len())?;
-                continue;
-            }
-            if !plan.supplied.contains(&name) {
-                return Err("缺少待发布的图片".into());
-            }
-            let staged = folder.join(format!(".{}-{name}", plan.batch));
-            let published = checked(&target, false)?;
-            count_image(
-                &mut size,
-                read_image(if published { &target } else { &staged }, &name)?.len(),
-            )?;
-            added.push((name, staged, target, published));
-        }
-        for (name, staged, target, published) in &added {
-            if !published {
-                fs::rename(staged, target)?;
-                read_image(target, name)?;
-            }
-        }
-        if !added.is_empty() {
-            sync_dir(&folder)?;
-        }
-        if replace {
-            fs::rename(stage, &path)?;
-        }
-        sync_dir(&notes)?;
-        if digest(&read_file(&path, TEXT_LIMIT)?) != plan.new {
-            return Err("发布后的正文无法核实".into());
-        }
-        let tx = self.db.transaction()?;
-        for (name, ..) in added {
-            tx.execute("INSERT INTO assets(name) VALUES(?)", [name])?;
-        }
-        if tx.execute(
-            "UPDATE notes SET digest=?,revision=? WHERE id=? AND revision=? AND digest=?",
-            params![plan.new, revision, id, base, old],
-        )? != 1
-            || tx.execute(
-                "UPDATE operations SET pending=NULL WHERE request=? AND pending IS NOT NULL",
-                [request],
-            )? != 1
-        {
-            return Err("保存基线不匹配，已停止恢复".into());
-        }
-        references::apply(&tx, &id, revision, &plan.anchors)?;
-        references::reindex(&tx, &id, std::str::from_utf8(&bytes)?)?;
-        tx.commit()?;
+        sync_dir(&folder)?;
+        self.db.execute(
+            "UPDATE assets SET pending=NULL WHERE pending IS NOT NULL",
+            [],
+        )?;
         Ok(())
     }
 }

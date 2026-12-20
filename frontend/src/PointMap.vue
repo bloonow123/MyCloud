@@ -4,7 +4,7 @@ import { ListTree, Maximize, Minus, Plus } from '@lucide/vue'
 import { layoutPoints, type Area, type Layout, type Position } from './mapLayout'
 import { clouds, paintCloud, shorelines, type Cloud } from './mapClouds'
 import { connections, type Connection, type Layer } from './citations'
-import type { KnowledgePoint } from './points'
+import { isLit, type KnowledgePoint } from './points'
 import type { PageTreeState } from './tree'
 
 const props = defineProps<{
@@ -70,14 +70,12 @@ function edges(level:Layer) {
   return level==='region' ? regionEdges.value : level==='group' ? groupEdges.value : pointEdges.value
 }
 function summaries(areas:Area[]) {
-  const dots=layout.value.dots
   return areas.map(area=>{
-    let questions=0, matches=0
+    let matches=0
     for (const id of area.members) {
-      if (!dots.get(id)!.point.lit) questions++
       if (props.matches?.has(id)) matches++
     }
-    return {area,questions,matches}
+    return {area,matches}
   })
 }
 const hasContent=computed(()=>layout.value.dots.size>0 || layout.value.regions.length>0)
@@ -138,7 +136,7 @@ watch(layer,level=>emit('level',level))
 
 function overview() {
   const {dots,regions,groups}=layout.value
-  if (dots.size===1 && regions.length===1 && !groups.length) {
+  if (dots.size===1 && regions.length===1 && regions[0].members.length===1 && !groups.length) {
     const {x,y}=dots.values().next().value!
     return {x,y,z:1.15}
   }
@@ -146,6 +144,11 @@ function overview() {
   for (const area of regions) {
     left=Math.min(left,area.left);right=Math.max(right,area.right)
     top=Math.min(top,area.top);bottom=Math.max(bottom,area.bottom)
+  }
+  for (const dot of dots.values()) {
+    if (dot.region!==null) continue
+    left=Math.min(left,dot.x-70);right=Math.max(right,dot.x+70)
+    top=Math.min(top,dot.y-30);bottom=Math.max(bottom,dot.y+40)
   }
   const z=clamp(Math.min(1.15,(width-48)/(right-left+100),(height-134)/(bottom-top+90)))
   return {x:(left+right)/2,y:(top+bottom)/2-22/z,z}
@@ -262,7 +265,7 @@ function draw(now:number) {
   const {depth}=view.value
   const dot=selected()
   for (const cloud of regions.value) {
-    drawBackdrop(ctx,cloud,Math.max(.06,1-depth*.28-Math.max(0,depth-1)*.35),props.selectedArea ?? dot?.region)
+    drawBackdrop(ctx,cloud,Math.max(.06,1-depth*.28-Math.max(0,depth-1)*.35),props.selectedArea ?? dot?.region ?? undefined)
   }
   if (depth>0) for (const cloud of groups.value) {
     drawBackdrop(ctx,cloud,Math.min(depth*.66,Math.max(.1,1.22-depth*.56)),props.selectedArea ?? dot?.group ?? undefined)
@@ -301,7 +304,7 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
   const edgesHere=edges(level)
   const crowded=grouped && edgesHere.length>9
   let context=grouped
-    ? tracedArea ?? props.selectedArea ?? (level==='group' ? (selectedDot?.group ?? props.selected) : selectedDot?.region)
+    ? tracedArea ?? props.selectedArea ?? (level==='group' ? (selectedDot?.group ?? props.selected) : (selectedDot?.region ?? props.selected))
     : props.selected
   if (crowded && !context) {
     // The densest overview would otherwise be a mesh of crossing counts.
@@ -335,16 +338,12 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
   const directCenters=new Map<string,Position>()
   if (grouped) {
     for (const area of areas) centers.set(area.id,project(area))
-    if (level==='group') {
-      const {x:cx,y:cy}=view.value
-      for (const [id,dot] of dots) {
-        if (dot.group!==null) continue
-        const x=width/2+(dot.x-cx)*z, y=(height-44)/2+(dot.y-cy)*z
-        if (x>-130 && x<width+130 && y>-94 && y<height+94) {
-          const pos={x,y}
-          centers.set(id,pos)
-          directCenters.set(id,pos)
-        }
+    for (const [id,dot] of dots) {
+      if (dot.group!==null || (level==='region' && dot.region!==null)) continue
+      const pos=project(dot)
+      if (visible(pos.x,pos.y,130,94)) {
+        centers.set(id,pos)
+        directCenters.set(id,pos)
       }
     }
   } else {
@@ -429,7 +428,7 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
   }
   if (grouped) {
     const summaries=level==='region'?regionLabels.value:groupLabels.value
-    for (const {area,questions,matches} of summaries) {
+    for (const {area,matches} of summaries) {
       const {x,y}=centers.get(area.id)!
       if (!visible(x,y,94,50)) continue
       const active=area.id===focus
@@ -437,7 +436,7 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
       const h=(area.bottom-area.top)*z
       ctx.globalAlpha=opacity*(props.matches && !matches && !active ? .55 : 1)
       const empty=!area.members.length
-      const areaTip=area.name+(empty?' · 空岛，点击选中或新建知识点':' · 点击展开')
+      const areaTip=area.name+(empty?' · 空岛，点击查看页面':' · 点击展开')
       if (w<40 || h<26) {
         circle(x,y,active?6:4,matches?'#ce8b13':active?'#126650':empty?'#8ba49b':'#608674')
         painted.push({x,y,w:10,h:10,title:areaTip,area,id:area.id})
@@ -454,7 +453,7 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
       ctx.fillStyle=active?'#075e51':empty?'#4a6861':'#1a3935'
       ctx.fillText(title,x,line)
       if (count) {
-        const summary=matches?matches+' 命中':empty?'0 个知识点':'疑问 '+questions+' / '+area.members.length
+        const summary=matches?matches+' 命中':empty?'0 个知识点':area.members.length+' 个知识点'
         ctx.font='12px '+font
         ctx.strokeText(summary,x,y+14,w)
         ctx.fillStyle=matches?'#904e02':empty?'#5e7b74':'#34554d'
@@ -466,17 +465,17 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
       }
       painted.push({x,y,w:w/2,h:count?26:14,title:areaTip,area,id:area.id})
     }
-    if (level==='group') {
+    if (directCenters.size) {
       for (const [id,pos] of directCenters) {
         const {point}=dots.get(id)!
         const {x,y}=pos, match=props.matches?.has(id), active=id===focus || id===props.selected
         ctx.globalAlpha=opacity*(active || match ? 1 : props.matches || (focus && !nearby.has(id)) ? .72 : .94)
-        const color=point.lit?'#1f5da3':'#576166'
+        const color=isLit(point)?'#1f5da3':'#576166'
         const radius=Math.max(3.5,Math.min(7.5,z*7))+(active?1.5:0)
         if (match) circle(x,y,radius+8,'#f4d277')
         if (active) {circle(x,y,radius+5,'#699a95');circle(x,y,radius+3.5,'#f6f9f6')}
         circle(x,y,radius+1.3,'white');circle(x,y,radius,color)
-        if (!point.lit) circle(x,y,radius*.68,'#fffefa')
+        if (!isLit(point)) circle(x,y,radius*.68,'#fffefa')
         if (z>=.32 || active) {
           ctx.font=(active?'600 ':'500 ')+Math.max(11,Math.min(14,13*z+2))+'px '+font
           const text=label(point.name,Math.min(156,Math.max(72,z*130)))
@@ -496,12 +495,12 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
       const {point}=dots.get(id)!
       const {x,y}=pos, match=props.matches?.has(id), active=id===focus || id===props.selected
       ctx.globalAlpha=opacity*(active || match ? 1 : props.matches || (focus && !nearby.has(id)) ? .74 : 1)
-      const color=point.lit?'#1f5da3':'#576166'
+      const color=isLit(point)?'#1f5da3':'#576166'
       const radius=Math.max(3,Math.min(9,z*8))+(active?2:0)
       if (match) circle(x,y,radius+9,'#f4d277')
       if (active) {circle(x,y,radius+6,'#699a95');circle(x,y,radius+4,'#f6f9f6')}
       circle(x,y,radius+1.5,'white');circle(x,y,radius,color)
-      if (!point.lit) circle(x,y,radius*.7,'#fffefa')
+      if (!isLit(point)) circle(x,y,radius*.7,'#fffefa')
       if (z<.48 && !active) {
         painted.push({id,x,y,w:radius+4,h:radius+4,title:point.name})
         return
@@ -530,8 +529,8 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
         const left=Math.max(12,Math.min(width-12-w,x-w/2))
         const top=y>178 ? y-132 : y+46
         const {point}=selectedDot
-        const detail=props.excerpt || (point.bindings.some(b=>b.state==='ok') ? '核对摘录中…'
-          : point.question ? '疑问：'+point.question : '尚未绑定可读原文')
+        const detail=props.excerpt || (isLit(point) ? '核对摘录中…'
+          : point.description ? point.description : '尚未绑定可读原文')
         ctx.save()
         ctx.translate(x,y);ctx.scale(.83+.17*t,.83+.17*t);ctx.translate(-x,-y)
         ctx.globalAlpha=t

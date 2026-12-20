@@ -34,9 +34,7 @@ test('capture: whole page captures page binding or falls back to grey point on e
   const whole = resolveCapture(sampleSource, '相对论', undefined, anchor)
   assert.equal('blank' in whole, false)
   assert.equal(whole.name, '相对论')
-  assert.equal(whole.home, null)
-  assert.equal(whole.bindings.length, 1)
-  assert.deepEqual(whole.bindings[0], {
+  assert.deepEqual(whole.binding, {
     note: 'note-1',
     title: '相对论',
     revision: 4,
@@ -50,8 +48,7 @@ test('capture: whole page captures page binding or falls back to grey point on e
   const empty = resolveCapture({ id: 'empty-1', revision: 1, text: '  \n\t\n ', choices: [] }, '空白页', undefined, anchor)
   assert.equal('blank' in empty, false)
   assert.equal(empty.name, '空白页')
-  assert.equal(empty.home, 'empty-1')
-  assert.deepEqual(empty.bindings, [])
+  assert.equal(empty.binding, null)
   assert.match(empty.notice, /尚无正文/)
 })
 
@@ -59,17 +56,17 @@ test('capture: heading selection resolves to full section and element selection 
   const sec = resolveCapture(sampleSource, '相对论', selectLines(sampleSource, 4, 5), anchor)
   assert.equal('blank' in sec, false)
   assert.equal(sec.name, '推导')
-  assert.equal(sec.bindings[0].kind, 'section')
-  assert.equal(sec.bindings[0].start, 4)
-  assert.equal(sec.bindings[0].end, 10)
-  assert.equal(sec.bindings[0].anchor, anchor())
+  assert.equal(sec.binding.kind, 'range')
+  assert.equal(sec.binding.start, 4)
+  assert.equal(sec.binding.end, 10)
+  assert.equal(sec.binding.anchor, anchor())
 
   const elem = resolveCapture(sampleSource, '相对论', selectLines(sampleSource, 6, 7), anchor)
   assert.equal('blank' in elem, false)
   assert.equal(elem.name, '相对论')
-  assert.equal(elem.bindings[0].kind, 'element')
-  assert.equal(elem.bindings[0].start, 5)
-  assert.equal(elem.bindings[0].end, 8)
+  assert.equal(elem.binding.kind, 'range')
+  assert.equal(elem.binding.start, 5)
+  assert.equal(elem.binding.end, 8)
 })
 
 test('capture: selecting all beats a sole section or block, but expanding a local selection does not', () => {
@@ -79,14 +76,14 @@ test('capture: selecting all beats a sole section or block, but expanding a loca
     choices: [{ kind: 'element', label: '代码', start: 1, end: 4 }],
   }
   for (const source of [sampleSource, block]) {
-    const { start, end, kind } = source.choices[0]
+    const { start, end } = source.choices[0]
     const all = resolveCapture(source, '全文', { start, end, text: source.text.trim() }, anchor)
-    assert.equal(all.bindings[0].kind, 'page')
-    assert.equal(all.bindings[0].anchor, null)
+    assert.equal(all.binding.kind, 'page')
+    assert.equal(all.binding.anchor, null)
     const local = resolveCapture(source, '全文', selectLines(source, start, start + 1), anchor)
-    assert.equal(local.bindings[0].kind, kind)
-    assert.equal(local.bindings[0].end, end)
-    assert.equal(local.bindings[0].anchor, anchor())
+    assert.equal(local.binding.kind, 'range')
+    assert.equal(local.binding.end, end)
+    assert.equal(local.binding.anchor, anchor())
   }
 })
 
@@ -94,15 +91,15 @@ test('capture: line boundaries do not turn a partial or blank inline selection i
   const source = { ...sampleSource, text: '甲  乙', choices: [] }
   const line = { start: 0, end: 1 }
   assert.deepEqual(resolveCapture(source, '标题', { ...line, text: '  ' }, anchor), { blank: true })
-  assert.equal(resolveCapture(source, '标题', { ...line, text: '甲' }, anchor).bindings[0].kind, 'range')
+  assert.equal(resolveCapture(source, '标题', { ...line, text: '甲' }, anchor).binding.kind, 'range')
 })
 
 test('capture: range overlapping an element expands to cover complete element and full non-blank selection becomes page', () => {
   const overlapped = resolveCapture(sampleSource, '相对论', selectLines(sampleSource, 4, 7), anchor)
   assert.equal('blank' in overlapped, false)
-  assert.equal(overlapped.bindings[0].kind, 'range')
-  assert.equal(overlapped.bindings[0].start, 4)
-  assert.equal(overlapped.bindings[0].end, 8)
+  assert.equal(overlapped.binding.kind, 'range')
+  assert.equal(overlapped.binding.start, 4)
+  assert.equal(overlapped.binding.end, 8)
   assert.equal(overlapped.name, '推导')
 
   const plainSource = {
@@ -113,16 +110,16 @@ test('capture: range overlapping an element expands to cover complete element an
   }
   const all = resolveCapture(plainSource, '纯正文', selectLines(plainSource, 0, 3), anchor)
   assert.equal('blank' in all, false)
-  assert.equal(all.bindings[0].kind, 'page')
-  assert.equal(all.bindings[0].anchor, null)
-  assert.equal(all.bindings[0].start, 0)
-  assert.equal(all.bindings[0].end, 3)
+  assert.equal(all.binding.kind, 'page')
+  assert.equal(all.binding.anchor, null)
+  assert.equal(all.binding.start, 0)
+  assert.equal(all.binding.end, 3)
 
   const partial = resolveCapture(sampleSource, '相对论', selectLines(sampleSource, 1, 3), anchor)
   assert.equal('blank' in partial, false)
-  assert.equal(partial.bindings[0].kind, 'range')
-  assert.equal(partial.bindings[0].start, 1)
-  assert.equal(partial.bindings[0].end, 3)
+  assert.equal(partial.binding.kind, 'range')
+  assert.equal(partial.binding.start, 1)
+  assert.equal(partial.binding.end, 3)
   assert.equal(partial.name, '相对论')
 })
 

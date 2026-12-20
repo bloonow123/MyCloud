@@ -106,6 +106,15 @@ pub(crate) fn create(path: &Path, bytes: &[u8]) -> Checked<()> {
     Ok(())
 }
 
+// Never overwrite an existing name, and do not discard a durable stage if
+// the rename fails: it may already be named in a committed image record.
+pub(crate) fn publish_new(stage: &Path, target: &Path) -> Checked<()> {
+    let mut file = tempfile::TempPath::try_from_path(stage)?;
+    file.disable_cleanup(true);
+    file.persist_noclobber(target).map_err(|e| e.error)?;
+    Ok(())
+}
+
 pub(crate) fn read_file(path: &Path, limit: u64) -> Checked<Vec<u8>> {
     if !checked(path, false)? {
         return Err("工作区缺少文件，请保留现场".into());

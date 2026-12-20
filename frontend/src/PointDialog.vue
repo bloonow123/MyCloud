@@ -1,27 +1,24 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onDeactivated, ref, shallowRef } from 'vue'
-import { ArrowRight, FilePlus2, Plus, X } from '@lucide/vue'
-import { bindingLabel, sameSource, type Binding, type KnowledgePoint, type MergePreview, type PointChange, type PointState } from './points'
+import { ArrowRight, FilePlus2, X } from '@lucide/vue'
+import { bindingLabel, putPoint, type Binding, type PointDraft, type KnowledgePoint, type MergePreview, type PointChange, type PointState } from './points'
 import { desktopCall, desktopLibrary } from './desktop/api'
-import type { PageTreeState } from './tree'
 
 export type PointSeed = {
   name?: string
-  home?: string | null
-  bindings?: Binding[]
+  binding?: Binding | null
   notice?: string
 }
 
-const props = defineProps<{model:PointState; tree:Pick<PageTreeState,'notes'|'byId'|'path'>}>()
+const props = defineProps<{model:PointState}>()
 const emit = defineEmits<{
-  active:[value:boolean]; saved:[id:string]; bind:[add:(binding:Binding)=>void]
+  active:[value:boolean]; saved:[id:string]; bind:[add:(binding:Binding)=>void,current?:Binding]
 }>()
 const {points,byId,version,busy,submit,pending} = props.model
 const modal = ref<HTMLDialogElement>()
 const editing = ref(false)
 const original = shallowRef<KnowledgePoint>()
-const draft = ref<KnowledgePoint>()
-const aliases = ref('')
+const draft = ref<PointDraft>()
 const base = ref(0)
 const error = ref('')
 const notice = ref('')
@@ -37,19 +34,17 @@ let generation = 0
 
 const others = computed(()=>points.value.filter(p=>p.id!==draft.value?.id))
 const heading = computed(()=>merging.value ? '合并知识点' : original.value ? '编辑知识点' : '新建知识点')
-const hasSource = computed(()=>draft.value?.bindings.some(b=>b.state==='ok'))
+const existing=computed(()=>points.value.find(p=>p.id!==draft.value?.id && p.name===draft.value?.name.trim()))
+const attachGrey=computed(()=>!original.value && draft.value?.binding && existing.value && !existing.value.binding)
 const stale = computed(()=>version.value!==base.value && editing.value)
 
 async function open(point?:KnowledgePoint,merge=false,seed?:PointSeed) {
   if (editing.value || pending.value || busy.value) return
   original.value = point
-  draft.value = point ? structuredClone(point) : {
-    id:crypto.randomUUID(),name:seed?.name ?? '',aliases:[],question:'',lit:false,
-    home:seed?.home ?? null,bindings:seed?.bindings ? structuredClone(seed.bindings) : [],references:[],visits:null,
+  draft.value = point ? {id:point.id,name:point.name,description:point.description,binding:point.binding} : {
+    id:crypto.randomUUID(),name:seed?.name ?? '',description:'',binding:seed?.binding ?? null,
   }
-  for (const link of draft.value.references) link.evidence ??= null
-  aliases.value = point?.aliases.join('\n') ?? ''
-  initial = JSON.stringify([draft.value,aliases.value])
+  initial = JSON.stringify(draft.value)
   confirming.value = false
   base.value = version.value
   merging.value = merge
@@ -75,7 +70,7 @@ function close() {
 // Check only on Escape or ×, not on every edit to a long list of references.
 async function requestClose() {
   if (busy.value) return
-  if (merging.value || JSON.stringify([draft.value,aliases.value])===initial) return close()
+  if (merging.value || JSON.stringify(draft.value)===initial) return close()
   confirming.value=!confirming.value
   await nextTick()
   if (confirming.value) keepEditing.value?.focus()
@@ -88,28 +83,9 @@ function bind() {
   const form = draft.value!
   emit('bind', item=>{
     if (draft.value!==form) return
-    if (form.bindings.some(b=>b.note===item.note && b.kind===item.kind && b.state==='ok'
-        && b.start===item.start && b.end===item.end)) {
-      error.value='已添加同一处原文。'
-      return
-    }
     error.value = ''
-    form.bindings.push(item)
-  })
-}
-
-function removeSource(item:Binding, index:number) {
-  const form = draft.value!
-  if (form.references.some(link=>sameSource(item,link.evidence))) {
-    error.value='此依据仍是引用出处，请先改选出处或移除对应引用。'
-    return
-  }
-  error.value=''
-  form.bindings.splice(index,1)
-}
-
-function path(id:string) {
-  return props.tree.path(id).map(p=>p.title).join(' / ') || '归属页面已移入回收站'
+    form.binding = item
+  },form.binding ?? undefined)
 }
 
 async function review() {
@@ -139,15 +115,10 @@ async function save() {
     if (!preview.value) return
     command = {action:'merge',id:form.id,target:target.value,token:preview.value.token}
   } else {
-    const {id,name,question,lit} = form
-    const bindings = form.bindings.map(({note,anchor,revision,kind,start,end})=>{
-      const existing = original.value?.bindings.some(b=>b.note===note && b.anchor===anchor)
-      return anchor && !existing ? {note,anchor,revision,kind,start,end} : {note,anchor,revision}
-    })
-    command = {action:'put',id,home:form.home ?? null,name:name.trim(),question:question.trim(),lit,bindings,
-      aliases:aliases.value.split('\n').map(s=>s.trim()).filter(Boolean),
-      references:form.references.map(r=>({target:r.target,context:r.context.trim(),
-        ...(r.evidence ? {evidence:{...r.evidence}} : {})}))}
+    if (existing.value) {
+      if (!attachGrey.value) return
+      command=putPoint({...existing.value,binding:form.binding})
+    } else command=putPoint(form)
   }
   error.value = ''
   try {
@@ -176,7 +147,7 @@ async function save() {
       <h2>{{ heading }}</h2>
       <div class="fields"><fieldset :disabled="busy">
         <template v-if="merging">
-          <p>将「{{ draft.name }}」并入另一个知识点。保留目标的灰亮状态、原文依据和访问记录。合并后不能直接撤销。</p>
+          <p>将「{{ draft.name }}」并入另一个知识点。旧引用跟随保留的知识点，访问记录合并。合并后不能直接撤销。</p>
           <label>并入目标
             <select v-model="target" required @change="review">
               <option disabled value="">选择要保留的知识点</option>
@@ -186,65 +157,38 @@ async function save() {
           <p v-if="loading">核对原文与引用中…</p>
           <div v-if="preview" class="summary">
             <strong>{{ draft.name }} <ArrowRight/> {{ byId.get(target)?.name }}</strong>
-            <p>合并后归属：{{ preview.home ? path(preview.home) : '自动跟随原文' }}</p>
-            <p>目标{{ byId.get(target)?.lit?'保持点亮':'仍是灰点' }} · 合并后 {{ preview.bindings }} 处依据</p>
+            <p>{{ preview.binding ? '合并后原文：'+bindingLabel(preview.binding) : '合并后暂无原文' }}</p>
+            <p v-if="preview.description">保留简介：{{ preview.description }}</p>
             <p>引用 {{ preview.outgoing }} 处 · 被引用 {{ preview.incoming }} 处</p>
-            <p v-if="preview.aliases.length">可按这些名称或问题检索：{{ preview.aliases.join('、') }}</p>
-            <p v-if="preview.collapsed.length">两点之间的引用将作为内部线索保留，不再连线：{{ preview.collapsed.join('；') }}</p>
+            <p v-if="preview.droppedBinding" role="alert">两个知识点都有原文，只保留并入目标的绑定。其他页面正文不会删除，但原引用起点可能失效。</p>
           </div>
           <button v-if="error && target && !stale" type="button" @click="review">重新核对</button>
         </template>
         <template v-else>
           <p v-if="notice" class="seed-notice">{{ notice }}</p>
           <label>名称<input ref="nameInput" v-model="draft.name" aria-label="知识点名称" autofocus required maxlength="120" placeholder="例如：HTTPS 身份验证"></label>
-          <label>问题或线索<input v-model="draft.question" maxlength="500" placeholder="还有哪一步没想通？"></label>
-          <label>学科归属
-            <select v-model="draft.home" aria-label="学科归属">
-              <option :value="null">自动跟随第一处有效原文，无依据时归入未分类</option>
-              <option v-if="draft.home && !tree.byId.value.has(draft.home)" :value="draft.home">{{ path(draft.home) }}</option>
-              <option v-for="page in tree.notes.value" :key="page.id" :value="page.id">{{ path(page.id) }}</option>
-            </select>
-          </label>
-          <details :open="!!original">
-            <summary>别名</summary>
-            <textarea aria-label="别名" v-model="aliases" rows="2" placeholder="每行一个，可留空"></textarea>
-          </details>
+          <label v-if="!attachGrey">简介（可选）<input v-model="draft.description" maxlength="500" placeholder="一句话说明这个知识点"></label>
+          <p v-if="attachGrey" class="seed-notice">已有同名灰点，关联原文后会点亮它，保留已有简介和引用。{{ existing?.description }}</p>
+          <p v-else-if="existing" role="alert">此名称已有知识点，请换用其他名称。</p>
           <div class="group">
             <strong>原文依据</strong>
-            <button type="button" @click="bind"><FilePlus2/>绑定原文</button>
+            <button type="button" @click="bind"><FilePlus2/>{{ draft.binding ? '调整原文范围' : '绑定原文' }}</button>
           </div>
-          <div class="source" v-for="(item,i) in draft.bindings" :key="item.anchor || item.note">
-            <span>{{ item.title }} · {{ item.anchor ? '第 '+(item.start+1)+'–'+item.end+' 行' : '整页' }}
-              {{ item.state==='ok' ? '' : '（待核实）' }}</span>
-            <button type="button" class="icon" :aria-label="'移除依据：'+item.title" @click="removeSource(item,i)"><X/></button>
+          <div v-if="draft.binding" class="source">
+            <span>{{ bindingLabel(draft.binding) }} · {{ draft.binding.state==='ok' ? '亮点' : '原文不可用' }}</span>
+            <button type="button" aria-label="移除原文绑定" @click="draft.binding=null"><X/>解除绑定</button>
           </div>
-          <label class="lit"><input type="checkbox" v-model="draft.lit" :disabled="!hasSource && !draft.lit && !original?.lit">我已理解，点亮知识点</label>
-          <small v-if="!hasSource">{{ original?.lit ? '原有判断会保留。请修复依据，或手动改为灰点。' : '先记为灰点，绑定已保存的原文后才能点亮。' }}</small>
-          <div class="group">
-            <strong>引用的知识点</strong>
-            <button type="button" :disabled="!others.length" @click="draft.references.push({target:'',context:'',evidence:null})"><Plus/>添加引用</button>
-          </div>
-          <div v-for="(link,i) in draft.references" :key="i" class="ref-row">
-            <span v-if="link.target===draft.id">合并线索（仅可移除）</span>
-            <select v-else v-model="link.target" aria-label="引用目标" required>
-              <option value="" disabled>选择知识点</option>
-              <option v-for="other in others" :key="other.id" :value="other.id">{{ other.name }}</option>
-            </select>
-            <input v-model="link.context" aria-label="引用说明" :readonly="link.target===draft.id" placeholder="为什么引用它？" required maxlength="500">
-            <button class="icon" type="button" aria-label="移除引用" @click="draft.references.splice(i,1)"><X/></button>
-            <select v-if="draft.bindings.length" aria-label="引用出处" class="evidence" :disabled="link.target===draft.id" v-model="link.evidence">
-              <option :value="null">仅保留引用说明，不指定原文</option>
-              <option v-for="item in draft.bindings" :key="item.anchor || item.note" :value="{note:item.note,anchor:item.anchor}"
-                :disabled="item.state!=='ok'">{{ bindingLabel(item) }}{{ item.state==='ok'?'':'（已失效）' }}</option>
-            </select>
-          </div>
+          <p v-else>没有原文的知识显示为岛外灰点，绑定已保存的原文后自动点亮。</p>
+          <p v-if="original?.references.length && (draft.binding?.note!==original.binding?.note ||
+              draft.binding?.anchor!==original.binding?.anchor)" class="seed-notice">
+            调整后不在新范围内的知识引用将停止连线，正文保留。</p>
         </template>
       </fieldset></div>
       <p v-if="error || stale" role="alert">{{ error }}{{ stale ? ' 知识点已更新，已保留填写内容。请核对后重新打开。' : '' }}</p>
       <div class="row">
         <button type="button" @click="close" :disabled="busy">取消</button>
-        <button class="primary" type="submit" :disabled="busy || stale || (merging ? !preview : !draft.name.trim())">
-          {{ busy ? '正在保存…' : merging ? '确认合并' : '保存知识点' }}
+        <button class="primary" type="submit" :disabled="busy || stale || (merging ? !preview : !draft.name.trim() || (!!existing && !attachGrey))">
+          {{ busy ? '正在保存…' : merging ? '确认合并' : attachGrey ? '关联已有灰点' : '保存知识点' }}
         </button>
       </div>
     </form>
@@ -257,23 +201,16 @@ dialog { width:min(580px,94vw); background:var(--mc-paper,white) }
 form.card { display:flex; flex-direction:column; overflow:hidden }
 .fields { flex:1 1 auto; min-height:0; overflow:auto; margin:0 -7px; padding:4px 7px }
 fieldset { border:0; padding:0; margin:0; min-width:0 }
-label, strong, summary { font-weight:550; font-size:13px; color:var(--ink) }
+label, strong { font-weight:550; font-size:13px; color:var(--ink) }
 label, strong { display:block }
-label + label, details { margin-top:12px }
-summary { cursor:pointer; color:var(--accent) }
-input:not([type=checkbox]),textarea,select { box-sizing:border-box; width:100%; min-width:0; border:1px solid var(--line);
+label + label { margin-top:12px }
+input,select { box-sizing:border-box; width:100%; min-width:0; border:1px solid var(--line);
   background:white; border-radius:7px; padding:8px 10px; font:inherit; font-size:14px; font-weight:400; color:var(--ink); outline-color:var(--accent) }
-label input:not([type=checkbox]),textarea,label select { margin-top:6px; display:block }
-textarea { resize:vertical }
-.source,.ref-row,.group,.lit { display:flex; gap:8px; align-items:center }
+label input,label select { margin-top:6px; display:block }
+.source,.group { display:flex; gap:8px; align-items:center }
 .source,.group { justify-content:space-between }
 .group { margin:14px 0 7px; border-top:1px solid var(--line); padding-top:10px }
 .group button { color:var(--accent); background:var(--pale) }
-.lit { margin:8px 0; font-weight:400 }
-.lit input { margin:0; accent-color:var(--accent) }
-.ref-row .evidence { grid-column:1 / 3; color:var(--muted); font-size:13px; background:var(--sidebar); padding-block:5px }
-.ref-row + .ref-row { margin-top:14px }
-.ref-row { display:grid; grid-template-columns:minmax(95px,1fr) 1.5fr 32px; margin:6px 0 }
 small,.source { color:var(--muted); overflow-wrap:anywhere }
 .summary { border-radius:9px; padding:12px; background:var(--sidebar); margin:12px 0; overflow-wrap:anywhere }
 .summary p { margin:5px 0 0 }

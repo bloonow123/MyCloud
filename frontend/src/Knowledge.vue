@@ -6,7 +6,7 @@ import PointDialog from './PointDialog.vue'
 import PointMap from './PointMap.vue'
 import type { Area } from './mapLayout'
 import ReferenceDialog from './ReferenceDialog.vue'
-import { bindingLabel, sameSource, type Binding, type PointState } from './points'
+import { bindingLabel, isLit, type Binding, type PointState } from './points'
 import type { Citation, Layer } from './citations'
 import type { Destination } from './searchNavigation'
 import TraceDialog from './TraceDialog.vue'
@@ -16,11 +16,11 @@ import { useVisits } from './visits'
 
 type MapTree=Pick<PageTreeState,'notes'|'byId'|'path'|'refresh'>
 const props = defineProps<{model:PointState; tree:MapTree; visible:boolean; selected?:string}>()
-const emit = defineEmits<{active:[active:boolean];back:[]; select:[id?:string]; read:[binding:Binding]; document:[hit:Destination]; repaired:[]}>()
+const emit = defineEmits<{active:[active:boolean];back:[]; select:[id?:string]; read:[binding:Binding,line?:number]; document:[hit:Destination,start?:number]}>()
 const {points,byId,version,busy,pending,retry,warning} = props.model
 const current = computed(()=>byId.value.get(props.selected ?? ''))
 const selectedAreaId = ref<string>()
-const hasPinnedIslands = computed(()=>props.tree.notes.value.some(n=>n.island))
+const {detached}=props.model
 const showList = ref(false)
 const {query,limit,hits,status,matches,local,shown} = useMapSearch(props.model,()=>props.visible)
 const map = ref<InstanceType<typeof PointMap>>()
@@ -28,24 +28,18 @@ const selectedArea = computed(()=>selectedAreaId.value ? map.value?.emptyArea(se
 const trace = ref<InstanceType<typeof TraceDialog>>()
 const tracing = ref(false)
 const layer = ref<Layer>('point')
-const preview = shallowRef<Binding>()
+const item=computed(()=>current.value?.binding)
 const excerpt = ref('')
 const excerptIssue = ref('')
 const home = computed(()=>{
   const point=current.value
   if (!point) return ''
-  const page=point.home ?? point.bindings.find(b=>b.state==='ok')?.note
+  const page=point.binding?.state==='ok' && point.binding.note
   const path=page ? props.tree.path(page) : []
-  return path.length ? path.slice(0,2).map(n=>n.title).join(' / ') :
-    point.home ? '未分类 · 归属页已移除' : '未分类'
+  return path.length ? path.slice(0,2).map(n=>n.title).join(' / ') : '岛外 · 暂无有效原文'
 })
-const snippet = computed(()=>{
-  if (layer.value!=='excerpt' || !current.value) return
-  // An explicitly chosen source must never fall back to a different one.
-  return current.value.bindings.find(b=>b.state==='ok' && (!preview.value || sameSource(b,preview.value)))
-})
+const snippet=computed(()=>layer.value==='excerpt' && item.value?.state==='ok' ? item.value : undefined)
 watch(()=>props.selected,(id)=>{
-  preview.value=undefined
   showList.value=false
   if (id) selectedAreaId.value=undefined
 })
@@ -70,10 +64,6 @@ watch([current,snippet,desktopLibrary,()=>props.visible],async ([point,binding,l
     if (!controller.signal.aborted) excerptIssue.value='无法核实当前摘录，请刷新云图。'
   }
 })
-function peek(item:Binding) {
-  preview.value=item
-  map.value?.showExcerpt()
-}
 const input = ref<HTMLInputElement>()
 const edit = ref<InstanceType<typeof PointDialog>>()
 const picker = ref<InstanceType<typeof ReferenceDialog>>()
@@ -85,7 +75,7 @@ const message = ref('')
 const rejected = ref('')
 const locked = computed(()=>busy.value || !!pending.value || !version.value || loading.value)
 const incoming = computed(()=>points.value.flatMap(point=>point.id===props.selected ? [] :
-  point.references.filter(r=>r.target===props.selected).map(r=>({id:point.id,name:point.name,context:r.context}))))
+  point.references.filter(r=>r.target===props.selected).map(link=>({id:point.id,name:point.name,link}))))
 
 const modalActive=computed(()=>editing.value || picking.value || tracing.value)
 watch(modalActive,active=>emit('active',active))
@@ -157,19 +147,15 @@ async function reconcile() {
     // A previously undelivered edit can be rejected on retry. Preserve its
     // contents for review, without giving it a fresh baseline or resending.
     if (command?.action==='put' && pending.value?.command!==command) {
-      const {name,question,lit,aliases,bindings,references,home} = command
-      rejected.value = [name,question,lit?'亮点':'灰点',...aliases,
-        home && '归属：'+(props.tree.byId.value.get(home)?.title || home),
-        ...bindings.map(b=>'原文：'+(props.tree.byId.value.get(b.note)?.title || b.note)+' · 修订 '+b.revision+
-          (b.start!==undefined ? ' · 第 '+(b.start+1)+'–'+b.end+' 行' : b.anchor ? ' · '+b.anchor : '')),
-        ...references.map(r=>(byId.value.get(r.target)?.name || r.target)+'：'+r.context+
-          (r.evidence ? ' · 出处：'+r.evidence.note+' / '+(r.evidence.anchor || '整页') : ''))].filter(Boolean).join('\n')
+      const {name,description,binding:b}=command
+      rejected.value=[name,description,b && '原文：'+(props.tree.byId.value.get(b.note)?.title || b.note)+
+        ' · 修订 '+b.revision+' · 第 '+(b.start+1)+'–'+b.end+' 行'].filter(Boolean).join('\n')
     }
   }
 }
 
 async function read(binding:Binding, citation?:Citation) {
-  const source=citation?.source ?? props.selected
+  const source=citation?.from ?? props.selected
   const selection=props.selected
   if (!source) return
   // Revalidate this exact source and optional citation, not the entire graph.
@@ -180,12 +166,12 @@ async function read(binding:Binding, citation?:Citation) {
   try {
     const checked=await desktopCall<Binding>(desktopLibrary.value,'points.read',{
       id:source,note,anchor,revision,kind,start,end,
-      citation:citation && {target:citation.link.target,context:citation.link.context},
+      citation:citation?.link,
     })
     if (request!==ticket || !props.visible || props.selected!==selection || modalActive.value) return
-    if (!sameSource(checked,binding) || checked.state!=='ok' || checked.revision!==revision ||
+    if (checked.note!==note || checked.anchor!==anchor || checked.state!=='ok' || checked.revision!==revision ||
         checked.kind!==kind || checked.start!==start || checked.end!==end) throw new Error('依据已变化，请刷新云图。')
-    emit('read',checked)
+    emit('read',checked,citation?.link.line)
   } catch(e) {
     if (request===ticket) error.value=e instanceof Error ? e.message : '无法核实来源。'
   } finally {
@@ -193,15 +179,11 @@ async function read(binding:Binding, citation?:Citation) {
   }
 }
 function follow(citation:Citation) {
-  const item=byId.value.get(citation.source)?.bindings.find(b=>sameSource(b,citation.link.evidence))
+  const item=byId.value.get(citation.from)?.binding
   if (item) void read(item,citation)
   else error.value='未找到对应原文，请刷新云图。'
 }
-function bind(add:(item:Binding)=>void) { void picker.value?.open({mode:'evidence',accept:add}) }
-function repaired() {
-  emit('repaired')
-  void reload()
-}
+function bind(add:(item:Binding)=>void,current?:Binding) { void picker.value?.open({mode:'evidence',accept:add,current}) }
 </script>
 
 <template>
@@ -209,7 +191,7 @@ function repaired() {
     <div class="top">
       <button @click="emit('back')"><ArrowLeft/>返回笔记</button>
       <div class="brandmark"><Network/>知识云图</div>
-      <span class="counts">{{ points.length }} 个知识点 · {{ points.filter(p=>p.lit).length }} 个已点亮</span>
+      <span class="counts">{{ points.length }} 个知识点 · {{ points.filter(isLit).length }} 个已点亮</span>
       <button v-if="(current || selectedArea) && showList" class="panel-toggle" @click="showList=false"><FileText/>查看详情</button>
       <button v-else-if="current || selectedArea" class="panel-toggle" @click="focus"><Search/>知识点列表</button>
       <button class="icon" aria-label="刷新云图" title="刷新云图" :disabled="loading || busy" @click="reload"><RefreshCw/></button>
@@ -225,12 +207,19 @@ function repaired() {
       <label>未提交的知识点内容，请在离开前复制留存<textarea readonly :value="rejected" rows="4" @focus="($event.target as HTMLTextAreaElement).select()"></textarea></label>
       <button @click="rejected=''">收起并清除</button>
     </div>
+    <details v-if="detached.length" class="detached">
+      <summary>{{ detached.length }} 处引用待核对 · 原文已保留，暂不连线</summary>
+      <button v-for="(link,i) of detached" :key="i"
+        @click="emit('document',{id:link.note,revision:tree.byId.value.get(link.note)?.revision},link.line)">
+        {{ tree.byId.value.get(link.note)?.title }} · 第 {{ link.line+1 }} 行　{{ model.resolve(link.from)?.name ?? '未知起点' }} → {{ model.resolve(link.target)?.name ?? '未知终点' }}
+      </button>
+    </details>
     <div class="board" :class="{ 'show-list':showList }">
       <div class="catalog">
         <label class="filter"><Search/><input ref="input" type="search" v-model="query" placeholder="搜索知识点与笔记" aria-label="查找知识点" @keydown.enter="firstMatch"></label>
         <div class="items">
           <button v-for="point in shown.slice(0,limit)" :key="point.id" :aria-current="point.id===selected" :title="point.name" :aria-label="'查看知识点：'+point.name" @click="choose(point.id)">
-            <i class="dot" :class="{on:point.lit}"/><span>{{ point.name }}</span>
+            <i class="dot" :class="{on:isLit(point)}"/><span>{{ point.name }}</span>
           </button>
           <button v-if="shown.length>limit" class="more" @click="limit+=80">更多知识点 · {{ shown.length-limit }}</button>
           <p v-if="!shown.length && !loading">{{ query?'没有匹配的知识点':'还没有知识点' }}</p>
@@ -246,58 +235,55 @@ function repaired() {
       <div class="map">
         <PointMap ref="map" :points="points" :selected="selected" :selected-area="selectedArea?.id" :tree="tree" :matches="matches"
           :local-count="local?.size || 0" @select="choose" @select-area="chooseArea" @level="layer=$event" @trace="edges=>trace?.open(edges)"/>
-        <div v-if="!points.length && !hasPinnedIslands" class="empty-map">
+        <div v-if="!points.length && !tree.notes.value.length" class="empty-map">
           <template v-if="loading || error">{{ loading?'正在读取知识点…':'暂时无法读取知识点' }}</template>
           <template v-else>
             <Network/>
             <h2>从一个问题开始</h2>
-            <p>用灰点记下疑问。想通后，绑定笔记里的解释，再亲手点亮它。</p>
+            <p>用灰点记下疑问。绑定已保存的原文后，它就会点亮。</p>
             <button :disabled="locked" @click="edit?.open()"><Plus/>记录第一个问题</button>
           </template>
         </div>
       </div>
       <div v-if="current" class="details" :key="current.id" aria-label="知识点详情">
         <div class="line">
-          <i class="dot" :class="{on:current.lit}"/>{{ current.lit?'亮点':'灰点' }}
+          <i class="dot" :class="{on:isLit(current)}"/>{{ isLit(current)?'亮点':'灰点' }}
           <button class="icon" aria-label="关闭详情" @click="choose()"><X/></button>
         </div>
         <h2>{{ current.name }}</h2>
         <p class="sub">{{ home }}</p>
-        <p v-if="current.aliases.length" class="aliases">别名：{{ current.aliases.join('、') }}</p>
-        <p v-if="current.question" class="question">{{ current.question }}</p>
+        <p v-if="current.description" class="description">{{ current.description }}</p>
         <div class="actions">
           <button :disabled="locked" @click="edit?.open(current)"><Pencil/>编辑知识点</button>
           <button :disabled="locked || points.length<2" @click="edit?.open(current,true)"><GitMerge/>合并</button>
         </div>
-        <h3>原文依据 <span>{{ current.bindings.length }}</span></h3>
-        <p v-if="!current.bindings.length" class="sub">暂无原文，可在编辑时绑定已保存的页面或片段。</p>
-        <p v-if="layer==='excerpt' && preview && !snippet" class="broken">指定的摘录已失效，请重新选择依据。</p>
-        <div v-for="item in current.bindings" :key="item.anchor || item.note" class="binding">
+        <h3>原文依据</h3>
+        <p v-if="!item" class="sub">暂无原文，可在编辑时绑定已保存的页面或片段。</p>
+        <div v-else class="binding">
           <template v-if="item.state==='ok'">
             <strong>{{ bindingLabel(item) }}</strong>
             <div class="source-actions">
               <button :aria-label="'打开原文：'+item.title" :disabled="loading" @click="read(item)">
                 <ArrowUpRight/>打开原文
               </button>
-              <button v-if="item!==snippet" @click="peek(item)">摘录</button>
+              <button v-if="!snippet" @click="map?.showExcerpt()">摘录</button>
             </div>
             <div v-if="item===snippet" class="snippet">
               <p>{{ excerpt || excerptIssue || '正在读取摘录…' }}</p>
             </div>
           </template>
           <div v-else class="broken">{{ item.title }} · {{ item.state==='deleted'?'已移入回收站':item.state==='unresolved'?'待定位':'依据缺失' }}
-            <button v-if="item.anchor && item.state!=='deleted'" @click="picker?.open({mode:'repair',id:item.note,anchor:item.anchor})">重新定位</button>
+            <button v-if="item.state!=='deleted'" @click="edit?.open(current)">重新定位</button>
           </div>
         </div>
-        <h3>引用 <span>{{ current.references.length }}</span></h3>
-        <p v-if="!current.references.length" class="sub">暂无显式引用</p>
+        <h3>引用了 <span>{{ current.references.length }}</span></h3>
+        <p v-if="!current.references.length" class="sub">在原文中插入知识引用，保存后将在这里显示。</p>
         <template v-for="(link,i) in current.references" :key="i">
-          <p v-if="link.target===current.id" class="sub">内部线索 · {{ link.context }}</p>
-          <button v-else class="source" @click="choose(link.target)"><Link2/><span>{{ byId.get(link.target)?.name }}<small>{{ link.context }}</small></span></button>
-          <button v-if="link.evidence" class="trail" @click="follow({source:current.id,link})"><FileText/>查看这条引用的出处</button>
+          <button class="source" @click="choose(link.target)"><Link2/><span>{{ byId.get(link.target)?.name }}</span></button>
+          <button class="trail" @click="follow({from:current.id,link})"><FileText/>第 {{ link.line+1 }} 行 · {{ link.embed?'嵌入':'引用' }}</button>
         </template>
         <h3 v-if="incoming.length">被引用 <span>{{ incoming.length }}</span></h3>
-        <button v-for="(item,i) in incoming" :key="i" class="source" @click="choose(item.id)"><Link2/><span>{{ item.name }}<small>{{ item.context }}</small></span></button>
+        <button v-for="(entry,i) in incoming" :key="i" class="source" @click="choose(entry.id)"><Link2/><span>{{ entry.name }}<small>第 {{ entry.link.line+1 }} 行</small></span></button>
         <div v-if="current.visits" class="stats">
           <div><Clock3/>{{ current.visits.count }} 次访问 · 约 {{ current.visits.seconds }} 秒</div>
           <small>最近访问 {{ current.visits.lastAt.slice(0,16) }}</small>
@@ -310,20 +296,22 @@ function repaired() {
         </div>
         <h2>{{ selectedArea.name }}</h2>
         <p class="sub">{{ tree.path(selectedArea.id).map(n=>n.title).join(' / ') }}</p>
-        <p class="question">这个岛还没有知识点。你可以直接在此岛新建知识点，或在对应页面中写作后从正文收为知识点。</p>
+        <p class="description">这个岛还没有知识点。打开对应页面，选取原文收为知识点即可。</p>
         <div class="actions">
-          <button :disabled="locked" @click="edit?.open(undefined,false,{home:selectedArea.id})"><Plus/>在此岛新建知识点</button>
           <button @click="openAreaPage(selectedArea)"><ArrowUpRight/>打开对应页面</button>
         </div>
       </div>
     </div>
     <TraceDialog ref="trace" :by-id="byId" @select="choose" @read="follow" @active="tracing=$event"/>
-    <PointDialog ref="edit" :model="model" :tree="tree" @active="editing=$event" @saved="saved" @bind="bind"/>
-    <ReferenceDialog ref="picker" :tree="tree" @active="picking=$event" @repaired="repaired"/>
+    <PointDialog ref="edit" :model="model" @active="editing=$event" @saved="saved" @bind="bind"/>
+    <ReferenceDialog ref="picker" :tree="tree" @active="picking=$event"/>
   </section>
 </template>
 
 <style scoped>
+.detached { color:#96471a; padding:6px 20px; background:#fff5e8; font-size:13px; overflow:auto; max-height:25vh }
+.detached summary { cursor:pointer }
+.detached button { display:block; color:inherit }
 .knowledge { display:flex; flex-direction:column; width:100%; height:100%; color:var(--ink); background:var(--mc-paper,white) }
 .top,.brandmark,.line,.actions,.filter,.banner,.stats div { display:flex; align-items:center; gap:8px }
 .top { height:52px; flex:none; border-bottom:1px solid var(--line); padding:0 14px; gap:12px }
@@ -331,7 +319,7 @@ function repaired() {
 .panel-toggle { display:none }
 .brandmark { font-size:17px; font-weight:650; margin-right:auto; padding-left:16px; border-left:1px solid var(--line) }
 .brandmark svg { color:var(--accent); width:21px; height:21px }
-.counts,.line,.stats,.sub,.aliases,small,.items p { color:var(--muted); font-size:13px; line-height:1.65 }
+.counts,.line,.stats,.sub,small,.items p { color:var(--muted); font-size:13px; line-height:1.65 }
 .banner { padding:6px 22px; color:var(--ink); background:var(--pale) }
 .banner button { color:var(--accent) }
 .rejected { padding:8px 20px; background:#fff8ee; font-size:13px; display:flex; align-items:center }
@@ -373,7 +361,7 @@ function repaired() {
 .details h3 { font-size:13px; line-height:1.6; font-weight:600; margin:21px 0 6px; padding-top:14px; border-top:1px solid var(--line) }
 .details h3 span { font-weight:400; color:var(--muted); margin-left:5px }
 .actions { margin-top:15px }
-.question { margin-top:12px; line-height:1.75 }
+.description { margin-top:12px; line-height:1.75 }
 .source { display:flex; gap:9px; width:100%; height:auto; padding:9px; justify-content:flex-start; text-align:left; white-space:normal }
 .source span { min-width:0; overflow-wrap:anywhere }
 .source svg { color:#ae402d }

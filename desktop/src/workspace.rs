@@ -1,6 +1,6 @@
 //! A workspace owns the writer lock for the lifetime of its SQLite connection.
 use crate::files::{
-    Checked, check_dirs, checked, create, digest, sync_dir, valid_id, valid_image_name,
+    Checked, check_dirs, checked, create, digest, publish_new, sync_dir, valid_id, valid_image_name,
 };
 use crate::{samples, store};
 use rusqlite::{Connection, OpenFlags, params};
@@ -13,7 +13,7 @@ use std::{
 const DB: &str = "mycloud.sqlite3";
 const LOCK: &str = ".writer";
 const APPLICATION: i64 = 0x4d434c44; // MCLD, distinct from the Web and D1 libraries.
-pub(crate) const VERSION: i64 = 8;
+pub(crate) const VERSION: i64 = 9;
 
 const SCHEMA: &str = "
     CREATE TABLE library(
@@ -29,17 +29,16 @@ const SCHEMA: &str = "
         revision INTEGER NOT NULL CHECK(revision>0), digest TEXT NOT NULL,
         parent TEXT REFERENCES notes(id) CHECK(parent IS NOT id),
         position INTEGER NOT NULL DEFAULT 1 CHECK(position>0),
-        deleted_at TEXT
+        deleted_at TEXT, content TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX children ON notes(parent,position);
     CREATE UNIQUE INDEX sibling_titles ON notes(ifnull(parent,''),title) WHERE deleted_at IS NULL;
-    CREATE TABLE assets(name TEXT PRIMARY KEY NOT NULL);
+    CREATE TABLE assets(name TEXT PRIMARY KEY NOT NULL, pending TEXT);
+    CREATE INDEX publishing_images ON assets(pending) WHERE pending IS NOT NULL;
     CREATE TABLE operations(
         request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
-        note TEXT NOT NULL REFERENCES notes(id), revision INTEGER NOT NULL CHECK(revision>0),
-        pending TEXT
-    );
-    CREATE UNIQUE INDEX one_pending ON operations((1)) WHERE pending IS NOT NULL;";
+        note TEXT NOT NULL REFERENCES notes(id), revision INTEGER NOT NULL CHECK(revision>0)
+    );";
 
 pub(crate) fn empty_schema(tx: &rusqlite::Transaction<'_>) -> Checked<()> {
     tx.pragma_update(None, "application_id", APPLICATION)?;
@@ -119,10 +118,8 @@ fn check_database(path: &Path) -> Checked<()> {
 }
 
 fn checked_files(root: &Path) -> Checked<[FileKey; 2]> {
-    let assets = root.join("notes/assets");
-    check_dirs(&assets)?;
     let lock = root.join(LOCK);
-    if !assets.is_dir() || !checked(&lock, false)? {
+    if !checked(&lock, false)? {
         return Err("工作区文件不完整，请保留现场".into());
     }
     let path = root.join(DB);
@@ -193,22 +190,20 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
     {
         return Err("工作区完整性检查未通过".into());
     }
-    db.prepare("SELECT id,title,revision,digest FROM notes LIMIT 0")?;
-    db.prepare("SELECT name FROM assets LIMIT 0")?;
-    db.prepare("SELECT request,fingerprint,note,revision,pending FROM operations LIMIT 0")?;
+    db.prepare("SELECT id,title,revision,digest,content FROM notes LIMIT 0")?;
+    db.prepare("SELECT name,pending FROM assets LIMIT 0")?;
+    db.prepare("SELECT request,fingerprint,note,revision FROM operations LIMIT 0")?;
     db.prepare(
         "SELECT request,fingerprint,action,note,tree_version,pending FROM tree_operations LIMIT 0",
     )?;
-    for (table, index) in [
-        ("operations", "one_pending"),
-        ("tree_operations", "one_tree_pending"),
-    ] {
-        if !db
-            .prepare("SELECT 1 FROM pragma_index_list(?) WHERE name=? AND [unique] AND partial")?
-            .exists([table, index])?
-        {
-            return Err("保存凭据索引不完整".into());
-        }
+    if !db
+        .prepare(
+            "SELECT 1 FROM pragma_index_list('tree_operations')
+                  WHERE name='one_tree_pending' AND [unique] AND partial",
+        )?
+        .exists([])?
+    {
+        return Err("删除凭据索引不完整".into());
     }
     // A parent reference can exist and still be part of a disconnected cycle.
     let valid: bool = db.query_row(
@@ -222,8 +217,8 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
              HAVING min(position)<>1 OR max(position)<>count(*) OR count(DISTINCT position)<>count(*))
            AND NOT EXISTS (SELECT 1 FROM operations JOIN tree_operations USING(request))
            AND tree_version=max(tree_floor,coalesce((SELECT max(tree_version) FROM tree_operations WHERE pending IS NULL),1))
-           AND (SELECT count(*) FROM operations WHERE pending IS NOT NULL)
-               + (SELECT count(*) FROM tree_operations WHERE pending IS NOT NULL) <= 1
+           AND NOT (EXISTS(SELECT 1 FROM assets WHERE pending IS NOT NULL)
+                    AND EXISTS(SELECT 1 FROM tree_operations WHERE pending IS NOT NULL))
          FROM library WHERE singleton=1",
         [],
         |r| r.get(0),
@@ -242,11 +237,27 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
     if !consistent {
         return Err("知识点版本与变更凭据不一致".into());
     }
+    // Foreign keys do not guarantee that an anchor belongs to the right
+    // page, or that a redirect terminates at an active point in one step.
+    if db
+        .prepare(
+            "SELECT 1 FROM anchors a JOIN notes n ON n.id=a.note
+             WHERE a.revision>n.revision OR (a.state='ok' AND a.revision<>n.revision)
+             UNION ALL SELECT 1 FROM points p JOIN points q ON q.id=p.merged_into
+             WHERE q.merged_into IS NOT NULL
+             UNION ALL SELECT 1 FROM points p LEFT JOIN anchors a ON a.id=p.anchor
+             WHERE (p.merged_into IS NOT NULL AND p.note IS NOT NULL)
+                OR (p.anchor IS NOT NULL AND (a.note IS NOT p.note OR a.kind<>'range'))",
+        )?
+        .exists([])?
+    {
+        return Err("知识归属、合并记录或原文定位不一致".into());
+    }
     if !db
         .prepare(
             "SELECT 1 FROM vault WHERE singleton=1 AND
          (receiving IS NULL OR (outgoing IS NULL AND base IS NOT NULL
-            AND NOT EXISTS(SELECT 1 FROM operations WHERE pending IS NOT NULL)
+            AND NOT EXISTS(SELECT 1 FROM assets WHERE pending IS NOT NULL)
             AND NOT EXISTS(SELECT 1 FROM tree_operations WHERE pending IS NOT NULL)))",
         )?
         .exists([])?
@@ -271,27 +282,11 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
             return Err("已彻底删除的图片标识无效".into());
         }
     }
-    if db
-        .prepare(
-            "SELECT 1 FROM map_islands m
-             JOIN notes n ON n.id=m.note
-             LEFT JOIN notes p ON p.id=n.parent
-             WHERE n.deleted_at IS NULL AND (
-                 (n.parent IS NOT NULL AND (p.id IS NULL OR p.deleted_at IS NOT NULL OR p.parent IS NOT NULL))
-                 OR (n.parent IS NOT NULL AND NOT EXISTS(SELECT 1 FROM map_islands mp WHERE mp.note=n.parent))
-             ) LIMIT 1",
-        )?
-        .exists([])?
-    {
-        return Err("云图岛屿记录与页面层级不一致".into());
-    }
     Ok(id)
 }
 
 fn initialize(root: &Path, examples: bool) -> Checked<()> {
-    let notes = root.join("notes");
-    fs::create_dir(&notes)?;
-    fs::create_dir(notes.join("assets"))?;
+    fs::create_dir(root.join("assets"))?;
     let part = root.join("mycloud.sqlite3.part");
     create(&part, &[])?;
     let mut db = connect(&part)?;
@@ -299,11 +294,10 @@ fn initialize(root: &Path, examples: bool) -> Checked<()> {
     empty_schema(&tx)?;
     let mut position = 0;
     let mut append = |id: &str, title: &str, text: &str| -> Checked<()> {
-        create(&notes.join(format!("{id}.md")), text.as_bytes())?;
         position += 1;
         tx.execute(
-            "INSERT INTO notes(id,title,revision,digest,position) VALUES(?,?,1,?,?)",
-            params![id, title, digest(text.as_bytes()), position],
+            "INSERT INTO notes(id,title,revision,digest,position,content) VALUES(?,?,1,?,?,?)",
+            params![id, title, digest(text.as_bytes()), position, text],
         )?;
         crate::references::reindex(&tx, id, text)
     };
@@ -313,10 +307,9 @@ fn initialize(root: &Path, examples: bool) -> Checked<()> {
     }
     append("scratch", "随手记", "")?;
     inspect(&tx)?;
-    sync_dir(&notes)?;
     tx.commit()?;
     drop(db);
-    fs::rename(part, root.join(DB))?;
+    publish_new(&part, &root.join(DB))?;
     sync_dir(root)
 }
 
@@ -363,7 +356,14 @@ impl Workspace {
     }
 
     pub fn check(&self) -> Checked<()> {
-        if checked_files(&self.root)? != self.files || identity(&self.db)? != self.id {
+        // Check the asset directory after the database header. A pre-v9
+        // workspace must be refused by version, never given a new directory.
+        let assets = self.root.join("assets");
+        check_dirs(&assets)?;
+        if !assets.is_dir()
+            || checked_files(&self.root)? != self.files
+            || identity(&self.db)? != self.id
+        {
             return Err("工作区已被替换，请重新打开".into());
         }
         Ok(())
@@ -425,12 +425,8 @@ mod tests {
                 .query_row("SELECT count(*) FROM notes", [], |r| r.get::<_, i64>(0))?,
             1
         );
-        assert!(
-            fs::read_to_string(first.join("notes/long.md"))?
-                .lines()
-                .count()
-                >= 12000
-        );
+        assert!(store::document(&ws, "long")?.1.lines().count() >= 12000);
+        assert!(!first.join("notes").exists());
         ws.reconnect()?;
         assert!(Workspace::open(&first, None).is_err());
         assert!(Workspace::create(&first, false).is_err());
@@ -461,7 +457,7 @@ mod tests {
         let dir = tempdir()?;
         let root = dir.path();
         let ws = Workspace::create(root, false)?;
-        let assets = root.join("notes/assets");
+        let assets = root.join("assets");
         assert!(Workspace::create(&assets, false).is_err());
         assert!(assets.read_dir()?.next().is_none());
         ws.check()?;
@@ -495,17 +491,17 @@ mod tests {
     }
 
     #[test]
-    fn rejected_open_preserves_external_edits() -> Checked<()> {
+    fn rejected_open_preserves_inconsistent_content() -> Checked<()> {
         let dir = tempdir()?;
         let root = dir.path();
-        drop(Workspace::create(root, false)?);
+        let ws = Workspace::create(root, false)?;
+        ws.db
+            .execute("UPDATE notes SET content='damaged' WHERE id='scratch'", [])?;
+        drop(ws);
         let path = root.join(DB);
         let previous = fs::read(&path)?;
-        let body = root.join("notes/scratch.md");
-        fs::write(&body, b"other")?;
         assert!(Workspace::open(root, None).is_err());
-        assert_eq!(fs::read(&path)?, previous);
-        assert_eq!(fs::read(&body)?, b"other");
+        assert_eq!(fs::read(path)?, previous);
         Ok(())
     }
 

@@ -1,10 +1,10 @@
-//! Tree commands share one version and receipt stream. Only section extraction
-//! publishes a new version of an existing Markdown file.
-use crate::files::{Checked, checked, create, digest, read_file, sync_dir, valid_id};
-use crate::organize::{self, Extraction, Plan, PurgePlan};
+//! The tree mutation and its receipt commit together. Only a purge that
+//! physically removes images needs a durable plan before touching files.
+use crate::files::{Checked, digest, valid_id};
+use crate::organize::{self, Extraction, PurgePlan};
 use crate::store::{Failure, request_valid};
 use crate::workspace::Workspace;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Deserializer, Serialize};
 
 #[cfg(test)]
@@ -64,10 +64,6 @@ enum Action {
         revision: i64,
         token: String,
     },
-    Island {
-        id: String,
-        pinned: bool,
-    },
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -108,21 +104,24 @@ fn close_gap(db: &Connection, id: &str) -> Checked<()> {
     Ok(())
 }
 
-fn normalize_islands(tx: &Connection) -> Checked<()> {
-    tx.execute(
-        "DELETE FROM map_islands WHERE note IN (
-            SELECT n.id FROM notes n
-            JOIN notes p ON p.id=n.parent
-            WHERE n.deleted_at IS NULL AND p.parent IS NOT NULL
-        )",
-        [],
-    )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO map_islands(note)
-         SELECT n.parent FROM map_islands m
-         JOIN notes n ON n.id=m.note
-         WHERE n.deleted_at IS NULL AND n.parent IS NOT NULL",
-        [],
+fn insert_page(
+    db: &Connection,
+    id: &str,
+    parent: Option<&str>,
+    title: &str,
+    text: &str,
+) -> Checked<()> {
+    let position = append_position(db, parent, id)?;
+    db.execute(
+        "INSERT INTO notes(id,title,revision,digest,content,parent,position) VALUES(?,?,1,?,?,?,?)",
+        params![
+            id,
+            title.trim(),
+            digest(text.as_bytes()),
+            text,
+            parent,
+            position
+        ],
     )?;
     Ok(())
 }
@@ -144,7 +143,6 @@ impl Change {
             Action::Restore { id, .. } => ("restore", id.clone()),
             Action::Extract(_) => ("extract", format!("n{}", &hash[..32])),
             Action::Purge { id, .. } => ("purge", id.clone()),
-            Action::Island { id, .. } => ("island", id.clone()),
         };
         if !valid_id(&id) {
             return Err("页面标识无效".into());
@@ -193,16 +191,6 @@ impl Change {
             }
             (Action::Delete { parent, .. }, Some((_, _, false))) => (parent.as_deref(), None),
             (Action::Purge { .. }, Some((_, _, true))) => (None, None),
-            (Action::Island { .. }, Some((parent, _, false))) => {
-                if let Some(p) = parent
-                    && !db
-                        .prepare("SELECT 1 FROM notes WHERE id=? AND parent IS NULL AND deleted_at IS NULL")?
-                        .exists([p])?
-                {
-                    return Err("只有根页面和二级页面可以在云图中创建独立岛屿".into());
-                }
-                (None, None)
-            }
             (_, None) => return Err("原页面不存在".into()),
             _ => return Err("页面回收状态已变化".into()),
         };
@@ -262,24 +250,45 @@ impl Change {
         }
     }
 
-    fn apply(&self, tx: &rusqlite::Transaction<'_>, id: &str) -> Checked<()> {
+    fn prepare<'a>(
+        &self,
+        ws: &'a Workspace,
+        receipt: &TreeReceipt,
+        hash: &str,
+    ) -> Checked<Transaction<'a>> {
+        // Extraction and purge previews read this same connection while the
+        // controller holds the only writer lock.
+        let tx = ws.db.unchecked_transaction()?;
+        let id = &receipt.id;
+        self.check_target(ws, id)?;
+        let mut pending = None;
         match &self.action {
-            Action::Create { .. } | Action::Extract(_) => {
-                return Err("建页必须先登记并发布原文".into());
+            Action::Create { parent, title } => {
+                insert_page(&tx, id, parent.as_deref(), title, "")?;
             }
-            Action::Purge { .. } => {
-                return Err("彻底删除必须先登记并清理文件".into());
+            Action::Extract(section) => {
+                let prepared = section.prepare(ws, id)?;
+                insert_page(&tx, id, Some(&section.id), &section.title, &prepared.child)?;
+                section.confirm(&tx, id, prepared)?;
+            }
+            Action::Purge {
+                revision, token, ..
+            } => {
+                let plan = organize::purge_prepare(ws, id, *revision, token, hash)?;
+                if plan.assets.is_empty() {
+                    organize::purge(&tx, id, *revision, &plan.assets)?;
+                } else {
+                    pending = Some(serde_json::to_string(&(self, plan))?);
+                }
             }
             Action::Delete { parent, .. } => {
-                close_gap(tx, id)?;
-                let pos = append_position(tx, parent.as_deref(), id)?;
-                organize::delete(tx, id, parent.as_deref(), pos)?;
-                normalize_islands(tx)?;
+                close_gap(&tx, id)?;
+                let pos = append_position(&tx, parent.as_deref(), id)?;
+                organize::delete(&tx, id, parent.as_deref(), pos)?;
             }
             Action::Restore { parent, title, .. } => {
-                let pos = append_position(tx, parent.as_deref(), id)?;
-                organize::restore(tx, id, title.trim(), parent.as_deref(), pos)?;
-                normalize_islands(tx)?;
+                let pos = append_position(&tx, parent.as_deref(), id)?;
+                organize::restore(&tx, id, title.trim(), parent.as_deref(), pos)?;
             }
             Action::Rename { title, .. } => {
                 tx.execute(
@@ -287,22 +296,10 @@ impl Change {
                     params![title.trim(), id],
                 )?;
             }
-            Action::Island { pinned, .. } => {
-                if *pinned {
-                    tx.execute("INSERT OR IGNORE INTO map_islands(note) VALUES(?)", [id])?;
-                } else {
-                    tx.execute("DELETE FROM map_islands WHERE note=?", [id])?;
-                    tx.execute(
-                        "DELETE FROM map_islands WHERE note IN (SELECT id FROM notes WHERE parent=? AND deleted_at IS NULL)",
-                        [id],
-                    )?;
-                }
-                normalize_islands(tx)?;
-            }
             Action::Move { parent, before, .. } => {
                 // Close the old gap first. For same-parent moves the destination
                 // position must be read *after* this shift.
-                close_gap(tx, id)?;
+                close_gap(&tx, id)?;
                 let pos = if let Some(target) = before {
                     let pos: i64 =
                         tx.query_row("SELECT position FROM notes WHERE id=?", [target], |r| {
@@ -315,16 +312,30 @@ impl Change {
                     )?;
                     pos
                 } else {
-                    append_position(tx, parent.as_deref(), id)?
+                    append_position(&tx, parent.as_deref(), id)?
                 };
                 tx.execute(
                     "UPDATE notes SET parent=?,position=? WHERE id=?",
                     params![parent, pos, id],
                 )?;
-                normalize_islands(tx)?;
             }
         }
-        self.advance(tx)
+        if pending.is_none() {
+            self.advance(&tx)?;
+        }
+        tx.execute(
+            "INSERT INTO tree_operations(request,fingerprint,action,note,tree_version,pending)
+             VALUES(?,?,?,?,?,?)",
+            params![
+                self.request_id,
+                hash,
+                receipt.action,
+                id,
+                receipt.tree_version,
+                pending
+            ],
+        )?;
+        Ok(tx)
     }
 
     fn advance(&self, tx: &Connection) -> Checked<()> {
@@ -334,65 +345,6 @@ impl Change {
         )? != 1
         {
             return Err("页面树已更新，无法提交本次变更".into());
-        }
-        Ok(())
-    }
-
-    fn prepare(
-        &self,
-        ws: &Workspace,
-        receipt: &TreeReceipt,
-        hash: &str,
-    ) -> Checked<Option<String>> {
-        if let Action::Purge {
-            id,
-            revision,
-            token,
-        } = &self.action
-        {
-            let plan = organize::purge_prepare(ws, id, *revision, token, hash)?;
-            return Ok(Some(serde_json::to_string(&(self, plan))?));
-        }
-        if !matches!(self.action, Action::Create { .. } | Action::Extract(_)) {
-            return Ok(None);
-        }
-        let target = ws.root.join("notes").join(format!("{}.md", receipt.id));
-        if checked(&target, false)? {
-            return Err("新页面路径已被占用".into());
-        }
-        if let Action::Extract(section) = &self.action {
-            let plan = section.prepare(ws, &receipt.id, hash)?;
-            return Ok(Some(serde_json::to_string(&(self, plan))?));
-        }
-        Ok(Some(serde_json::to_string(self)?))
-    }
-
-    fn commit(
-        &self,
-        ws: &mut Workspace,
-        receipt: &TreeReceipt,
-        hash: &str,
-        pending: Option<String>,
-    ) -> Checked<()> {
-        let tx = ws.db.transaction()?;
-        if pending.is_none() {
-            self.apply(&tx, &receipt.id)?;
-        }
-        tx.execute(
-            "INSERT INTO tree_operations(request,fingerprint,action,note,tree_version,pending)
-            VALUES(?,?,?,?,?,?)",
-            params![
-                self.request_id,
-                hash,
-                receipt.action,
-                receipt.id,
-                receipt.tree_version,
-                pending
-            ],
-        )?;
-        tx.commit()?;
-        if pending.is_some() {
-            recover(ws)?;
         }
         Ok(())
     }
@@ -438,87 +390,34 @@ impl TreeReceipt {
 }
 
 pub(crate) fn recover(ws: &mut Workspace) -> Checked<()> {
-    let row: Option<(String, String)> = ws
+    let pending: Option<String> = ws
         .db
         .query_row(
-            "SELECT action,pending FROM tree_operations WHERE pending IS NOT NULL",
+            "SELECT pending FROM tree_operations WHERE pending IS NOT NULL",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .optional()?;
-    let Some((action, json)) = row else {
-        return Ok(());
-    };
-    if action == "purge" {
-        let (request, plan): (Change, PurgePlan) = serde_json::from_str(&json)?;
-        let (receipt, hash) = request.identify(ws)?;
-        if !receipt.recorded(ws, &hash, true)? {
-            return Err("待彻底删除页面的记录无效，已保留现场".into());
-        }
-        request.check_target(ws, &receipt.id)?;
-        let Action::Purge { id, revision, .. } = &request.action else {
-            return Err("彻底删除待办类型不匹配".into());
-        };
-        return organize::purge_execute(
-            ws,
-            id,
-            *revision,
-            &hash,
-            plan,
-            &request.request_id,
-            request.base,
-        );
-    }
-    let (request, plan): (Change, Option<Plan>) = if action == "extract" {
-        let (request, plan) = serde_json::from_str(&json)?;
-        (request, Some(plan))
-    } else {
-        (serde_json::from_str(&json)?, None)
-    };
+    let Some(json) = pending else { return Ok(()) };
+    let (request, plan): (Change, PurgePlan) = serde_json::from_str(&json)?;
     let (receipt, hash) = request.identify(ws)?;
     if !receipt.recorded(ws, &hash, true)? {
-        return Err("待创建页面的记录无效，已保留现场".into());
+        return Err("待彻底删除页面的记录无效，已保留现场".into());
     }
-    request.check_target(ws, &receipt.id)?;
-    let (parent, title, child_digest, extraction) = match (&request.action, plan) {
-        (Action::Create { parent, title }, None) => {
-            let notes = ws.root.join("notes");
-            let target = notes.join(format!("{}.md", receipt.id));
-            // create_new never replaces another file. A third version stops recovery.
-            if !checked(&target, false)? {
-                create(&target, b"")?;
-            }
-            sync_dir(&notes)?;
-            read_file(&target, 0)?;
-            (parent.as_deref(), title, digest(b""), None)
-        }
-        (Action::Extract(section), Some(plan)) => {
-            let published = section.publish(ws, &receipt.id, &hash, plan)?;
-            (
-                Some(section.id.as_str()),
-                &section.title,
-                digest(published.child.as_bytes()),
-                Some((section, published)),
-            )
-        }
-        _ => return Err("建页待办类型不匹配".into()),
+    let Action::Purge { id, revision, .. } = &request.action else {
+        return Err("彻底删除待办类型不匹配".into());
     };
+    request.check_target(ws, id)?;
+    organize::remove_images(ws, id, *revision, &hash, &plan)?;
     let tx = ws.db.transaction()?;
-    let pos = append_position(&tx, parent, &receipt.id)?;
-    tx.execute(
-        "INSERT INTO notes(id,title,revision,digest,parent,position) VALUES(?,?,1,?,?,?)",
-        params![receipt.id, title.trim(), child_digest, parent, pos],
-    )?;
-    if let Some((section, published)) = extraction {
-        section.confirm(&tx, &receipt.id, published)?;
-    }
+    organize::purge(&tx, id, *revision, &plan.assets)?;
     request.advance(&tx)?;
     if tx.execute(
         "UPDATE tree_operations SET pending=NULL WHERE request=? AND pending IS NOT NULL",
         [&request.request_id],
     )? != 1
     {
-        return Err("未能确认页面创建凭据".into());
+        return Err("未能确认彻底删除凭据".into());
     }
     tx.commit()?;
     Ok(())
@@ -541,13 +440,12 @@ impl Workspace {
         {
             return Ok(receipt);
         }
-        request
-            .check_target(self, &receipt.id)
-            .map_err(Failure::rejected)?;
-        let pending = request
+        let tx = request
             .prepare(self, &receipt, &hash)
             .map_err(Failure::rejected)?;
-        if request.commit(self, &receipt, &hash, pending).is_err() {
+        if tx.commit().is_err()
+            || (matches!(request.action, Action::Purge { .. }) && recover(self).is_err())
+        {
             return self
                 .lookup_tree(&request)
                 .ok()

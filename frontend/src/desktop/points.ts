@@ -1,11 +1,12 @@
 import { computed, ref, shallowRef } from 'vue'
 import { desktopCall } from './api.ts'
-import type { KnowledgePoint, PointChange } from '../points'
+import type { KnowledgePoint, PointChange, Link } from '../points'
 
 type Command = PointChange & {requestId:string; library:string; base:number}
 type Pending = {command:Command; digest:string}
 type Receipt = {requestId:string; id:string; version:number; action:Command['action']}
-type Snapshot = {points:KnowledgePoint[]; version:number}
+type Detached = Link & {note:string;from:string}
+type Snapshot = {points:KnowledgePoint[]; version:number; redirects:Record<string,string>; detached:Detached[]}
 
 async function checksum(command:Command) {
   const bytes=new TextEncoder().encode(JSON.stringify(command))
@@ -15,7 +16,12 @@ async function checksum(command:Command) {
 export function useDesktopPoints(library:string) {
   const key='mycloud:desktop:points:'+library
   const points=shallowRef<KnowledgePoint[]>([])
+  const redirects=shallowRef<Record<string,string>>({})
+  const detached=shallowRef<Detached[]>([])
   const byId=computed(()=>new Map(points.value.map(p=>[p.id,p])))
+  function resolve(id:string) {
+    return byId.value.get(redirects.value[id] ?? id)
+  }
   const version=ref(0)
   const busy=ref(false)
   const retry=ref(false)
@@ -40,6 +46,8 @@ export function useDesktopPoints(library:string) {
     if (!Array.isArray(data.points) || !Number.isSafeInteger(data.version)) throw new Error('知识点清单无效')
     // A source edit may change bindings without advancing point_version.
     if (data.version<version.value || (request!==ticket && data.version===version.value)) return
+    redirects.value=data.redirects
+    detached.value=data.detached
     points.value=data.points
     version.value=data.version
   }
@@ -101,5 +109,5 @@ export function useDesktopPoints(library:string) {
     }
   }
 
-  return {points,byId,version,busy,retry,pending,warning,refresh,submit}
+  return {points,byId,resolve,detached,version,busy,retry,pending,warning,refresh,submit}
 }

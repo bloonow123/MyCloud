@@ -1,7 +1,8 @@
 import { invoke } from '@tauri-apps/api/core'
 import { shallowReactive, shallowRef } from 'vue'
-import { ChangeSet, type Text } from '@codemirror/state'
+import { ChangeSet, Text } from '@codemirror/state'
 import { editsOf, loadChanges, shifted, type Edit } from '../edits.ts'
+import type { Binding } from '../points'
 import type { Asset, Backlink } from '../session'
 
 export type PageId = string
@@ -166,8 +167,25 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     dirty:false, writing:false, draftSaved:false, error:warning,
     retry,recovery,
     impact:undefined as Impact|undefined,
-    edit, save, flush, discard,
+    edit, save, flush, discard, originsAt,
   })
+
+  // Offer only plausible origins while typing. The Rust save path verifies
+  // the exact edit trace and the chosen origin before any edge is published.
+  function originsAt(pos:number) {
+    const base=Text.of(saved.text.split('\n'))
+    const row=(current ?? base).lineAt(pos)
+    return (binding:Binding|null)=>{
+      if (binding?.state!=='ok' || binding.note!==id || binding.revision!==saved.revision) return false
+      if (binding.kind==='page') return true
+      if (!changes || binding.start<0 || binding.end>base.lines || binding.start>=binding.end) return false
+      const from=changes.mapPos(base.line(binding.start+1).from,1)
+      const to=changes.mapPos(base.line(binding.end).to,-1)
+      // Ranges cover whole lines. Typing at either edge of a boundary
+      // line still belongs to it; starting a new line outside does not.
+      return from<to && row.to>=from && row.from<=to
+    }
+  }
 
   // Keep CodeMirror's immutable document until a draft or Ctrl+S needs bytes.
   function edit(doc:Text, delta:ChangeSet, image?:Asset) {

@@ -111,11 +111,11 @@ test('map: hovering a direct point at the direction layer keeps the unrelated ci
   await p.evaluate(()=>{
     const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
     const points=['A','B','C','D'].map(id=>({
-      id,name:id,lit:false,home:'a',question:'',aliases:[],visits:null,bindings:[],
-      references:id==='A' || id==='C' ? [{target:id==='A'?'B':'D',context:'引用'}] : [],
+      id,name:id,description:'',visits:null,binding:{note:'a',kind:'page',anchor:null,state:'ok',start:0,end:1,revision:1,title:'甲'},
+      references:id==='A' || id==='C' ? [{target:id==='A'?'B':'D',line:0,embed:false}] : [],
     }))
     ipc.invoke=async(cmd,args)=>cmd==='knowledge' && args.op==='points.list'
-      ? {library:'test',version:1,points} : invoke(cmd,args)
+      ? {library:'test',version:1,points,redirects:{},detached:[]} : invoke(cmd,args)
   })
   await click('新建知识库')
   await click('知识云图')

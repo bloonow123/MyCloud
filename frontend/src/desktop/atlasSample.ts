@@ -55,15 +55,17 @@ export function atlasSample() {
     const [key,name]=group.sections[section]
     const note=group.id+'/'+key
     const lit=i%17!==0
-    const evidence=lit ? {note,anchor:null} : null
     const next=String((i+1)%count)
-    const references:Link[]=[{target:next,context:'相邻概念',evidence}]
-    if (i%3===0) references.push({target:String((i+40)%count),context:'跨组对照',evidence})
-    if (i%7===0) references.push({target:next,context:'另一处说明',evidence})
+    const references:Link[]=[]
+    if (lit) {
+      references.push({target:next,line:0,embed:false})
+      if (i%3===0) references.push({target:String((i+40)%count),line:1,embed:false})
+      if (i%7===0) references.push({target:next,line:2,embed:true})
+    }
     return {
-      id:String(i),name:name+' · '+(i+1),home:group.id,lit,question:lit?'':'如何理解「'+name+'」？',
-      aliases:[],visits:null,references,
-      bindings:evidence?[{...evidence,kind:'page',start:0,end:1,revision:1,state:'ok',title:'示例 · '+name}]:[],
+      id:String(i),name:name+' · '+(i+1),description:lit?'':'如何理解「'+name+'」？',
+      visits:null,references,
+      binding:lit?{note,anchor:null,kind:'page',start:0,end:1,revision:1,state:'ok',title:'示例 · '+name}:null,
     }
   })
   return {points,tree,excerpts}

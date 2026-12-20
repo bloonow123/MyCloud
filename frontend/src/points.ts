@@ -1,36 +1,41 @@
 export type Binding = {
   note:string; anchor:string|null; title:string; revision:number
-  kind:'page'|'section'|'element'|'range'; start:number; end:number
+  kind:'page'|'range'; start:number; end:number
   state:'ok'|'deleted'|'missing'|'unresolved'
 }
-export type EvidenceKey = Pick<Binding,'note'|'anchor'>
-export type Link = {target:string; context:string; evidence?:EvidenceKey|null}
-
-export function sameSource(item:EvidenceKey,key?:EvidenceKey|null) {
-  return item.note===key?.note && item.anchor===key.anchor
-}
+export type Link = {target:string; line:number; embed:boolean}
 
 export function bindingLabel(item:Binding) {
   return item.title+' · '+(item.anchor ? '第 '+(item.start+1)+'–'+item.end+' 行' : '整页')
 }
 export type KnowledgePoint = {
-  id:string; name:string; aliases:string[]; question:string; lit:boolean; home?:string|null
-  bindings:Binding[]; references:Link[]
+  id:string; name:string; description:string
+  binding:Binding|null; references:Link[]
   visits:{firstAt:string; lastAt:string; count:number; seconds:number}|null
 }
-type Evidence = Pick<Binding,'note'|'anchor'|'revision'> & Partial<Pick<Binding,'kind'|'start'|'end'>>
+export type PointDraft = Pick<KnowledgePoint,'id'|'name'|'description'|'binding'>
 export type PointChange =
-  | Omit<KnowledgePoint,'visits'|'bindings'> & {action:'put'; bindings:Evidence[]}
+  | Omit<PointDraft,'binding'> & {action:'put'; binding:Omit<Binding,'title'|'state'>|null}
   | {action:'merge'; id:string; target:string; token:string}
 
+export function putPoint({id,name,description,binding}:PointDraft):PointChange {
+  const evidence=binding && {note:binding.note,anchor:binding.anchor,revision:binding.revision,
+    kind:binding.kind,start:binding.start,end:binding.end}
+  return {action:'put',id,name:name.trim(),description:description.trim(),binding:evidence}
+}
+
 export type MergePreview = {
-  version:number; id:string; target:string; token:string; home:string|null
-  incoming:number; outgoing:number; aliases:string[]; bindings:number; collapsed:string[]
+  version:number; id:string; target:string; token:string; binding:Binding|null
+  incoming:number; outgoing:number; description:string; droppedBinding:boolean
+}
+
+export function isLit(point:KnowledgePoint) {
+  return point.binding?.state==='ok'
 }
 
 export function matchesPoint(point:KnowledgePoint,query:string) {
-  const q = query.trim().toLowerCase()
-  return !q || [point.name,point.question,...point.aliases].some(value=>value.toLowerCase().includes(q))
+  const q=query.trim().toLowerCase()
+  return !q || [point.name,point.description].some(value=>value.toLowerCase().includes(q))
 }
 
 export type PointState = ReturnType<typeof import('./desktop/points').useDesktopPoints>

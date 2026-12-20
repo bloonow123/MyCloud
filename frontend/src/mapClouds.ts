@@ -72,7 +72,7 @@ export function shorelines(layout:Layout) {
   })
   const directByRegion=new Map<string,Position[]>()
   for (const dot of layout.dots.values()) {
-    if (dot.group!==null) continue
+    if (dot.group!==null || dot.region===null) continue
     let list=directByRegion.get(dot.region)
     if (!list) directByRegion.set(dot.region,list=[])
     list.push(dot)
@@ -110,7 +110,7 @@ function brush(ring:Position[], phase:number, size:number) {
 export function clouds(shores:Shore[], colors:Map<string,string>) {
   return shores.map(({area,rim,inner,phase})=>{
     if (!colors.has(area.region)) {
-      colors.set(area.region,area.region==='@unassigned'?'#819394':washes[colors.size%washes.length])
+      colors.set(area.region,washes[colors.size%washes.length])
     }
     const size=Math.min(area.right-area.left,area.bottom-area.top)
     const outer=brush(rim,phase,size)

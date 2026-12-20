@@ -22,7 +22,7 @@ type Status={
 }
 type Remote={repo:string;branch:string}
 type Command=
-  | {action:'status'|'sync'|'backup'|'autoBackup'|'disable'|'verify'|'restore'}
+  | {action:'status'|'sync'|'backup'|'export'|'autoBackup'|'disable'|'verify'|'restore'}
   | {action:'automatic';enabled:boolean}
   | {action:'apply';commit:string}
   | ({action:'connect'|'join'} & Remote)
@@ -42,7 +42,7 @@ type Host={
 }
 
 const actions={
-  status:'读取设置',backup:'备份中',autoBackup:'自动备份',verify:'核验备份',restore:'恢复到新库',
+  status:'读取设置',backup:'备份中',export:'导出 Markdown 中',autoBackup:'自动备份',verify:'核验备份',restore:'恢复到新库',
   automatic:'保存设置',disable:'停用同步',connect:'连接 GitHub',join:'接入新库',sync:'同步中',
   apply:'接收变更',history:'读取历史',recover:'恢复历史版本',
 }

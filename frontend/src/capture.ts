@@ -27,15 +27,14 @@ export function resolveCapture(
       kind, start, end,
       state: 'ok',
     }
-    return { name, home: null, bindings: [binding] }
+    return { name, binding }
   }
   if (!range) {
     if (normalized.trim()) return bind('page', 0, lines.length)
     return {
       name: title,
-      home: source.id,
-      bindings: [],
-      notice: '该页尚无正文，已预填学科归属，可先保存为灰点，写完后再补充原文依据。',
+      binding: null,
+      notice: '该页尚无正文，可先记录灰点，写完后再绑定原文。',
     }
   }
 
@@ -54,12 +53,12 @@ export function resolveCapture(
   const section = source.choices.find(
     (c) => c.kind === 'section' && s === c.start && (e === c.start + 1 || e === c.end),
   )
-  if (section) return bind('section', section.start, section.end, cleanName(section.label, title))
+  if (section) return bind('range', section.start, section.end, cleanName(section.label, title))
 
   const element = source.choices.find(
     (c) => c.kind === 'element' && s >= c.start && e <= c.end,
   )
-  if (element) return bind('element', element.start, element.end)
+  if (element) return bind('range', element.start, element.end)
 
   let start = s
   let end = e
@@ -72,7 +71,7 @@ export function resolveCapture(
   const expandedSection = source.choices.find(
     (c) => c.kind === 'section' && start === c.start && end === c.end,
   )
-  if (expandedSection) return bind('section', start, end, cleanName(expandedSection.label, title))
+  if (expandedSection) return bind('range', start, end, cleanName(expandedSection.label, title))
 
   const headingMatch = /^ {0,3}#{1,6}\s+(.+?)\s*$/.exec(lines[start])
   const suggestedName = headingMatch ? cleanName(headingMatch[1].replace(/\s+#+$/, ''), title) : title

@@ -7,13 +7,14 @@ import {
 import type { Tool } from '../editor'
 
 defineProps<{treeBlocked:boolean; hasSelection?:boolean}>()
-defineEmits<{run:[tool:Tool]; image:[]; reference:[]; collect:[]; child:[]; copy:[]; backlinks:[]}>()
+defineEmits<{run:[tool:Tool]; image:[]; reference:[]; cite:[]; collect:[]; child:[]; copy:[]; backlinks:[]}>()
 
 type Command = [Tool, string, typeof Bold]
 const format:Command[] = [
   ['h1','一级标题',Heading1], ['h2','二级标题',Heading2], ['bold','加粗',Bold],
-  ['italic','斜体',Italic], ['quote','引用块',Quote], ['list','列表',List],
+  ['italic','斜体',Italic],
 ]
+const secondary:Command[] = [['quote','引用块',Quote], ['list','列表',List]]
 const insert:Command[] = [['block','代码块',Braces], ['math','公式',Sigma], ['table','表格',Table2]]
 </script>
 
@@ -23,6 +24,8 @@ const insert:Command[] = [['block','代码块',Braces], ['math','公式',Sigma],
     <button class="icon" aria-label="重做" title="重做 (Ctrl+Shift+Z)" @click="$emit('run','redo')"><Redo2/></button>
     <span class="split"></span>
     <button v-for="[tool,label,icon] in format" :key="tool" class="icon" :title="label" :aria-label="label"
+      @click="$emit('run',tool)"><component :is="icon"/></button>
+    <button v-for="[tool,label,icon] in secondary" :key="tool" class="icon blocks" :title="label" :aria-label="label"
       @click="$emit('run',tool)"><component :is="icon"/></button>
     <span class="split"></span>
     <div class="blocks">
@@ -34,7 +37,7 @@ const insert:Command[] = [['block','代码块',Braces], ['math','公式',Sigma],
       <Plus/>插入<ChevronDown/>
       <QMenu auto-close no-refocus :offset="[0,4]">
         <div class="insert-menu">
-          <button v-for="[tool,label,icon] in insert" :key="tool" @click="$emit('run',tool)">
+          <button v-for="[tool,label,icon] in [...secondary,...insert]" :key="tool" @click="$emit('run',tool)">
             <component :is="icon"/>{{ label }}
           </button>
           <button @click="$emit('image')"><ImagePlus/>插入图片</button>
@@ -42,7 +45,8 @@ const insert:Command[] = [['block','代码块',Braces], ['math','公式',Sigma],
       </QMenu>
     </button>
     <span class="split"></span>
-    <button class="reference" aria-label="插入引用" title="插入引用（输入 [[）" @click="$emit('reference')"><Link2/>引用</button>
+    <button class="icon" aria-label="插入引用" title="页面链接或嵌入（输入 [[）" @click="$emit('reference')"><Link2/></button>
+    <button class="reference" aria-label="引用知识" title="引用知识 (Ctrl+Alt+K)" @click="$emit('cite')">引用知识</button>
     <button class="collect" aria-label="收为知识点" :title="hasSelection ? '将选中内容收为知识点' : '将整页收为知识点'" @click="$emit('collect')">
       <Network/><span>收为知识点</span>
     </button>
@@ -73,12 +77,12 @@ const insert:Command[] = [['block','代码块',Braces], ['math','公式',Sigma],
 .compact { display:none; padding-inline:7px; gap:4px }
 .insert-menu { display:grid; min-width:126px; padding:5px }
 .insert-menu button { justify-content:flex-start; gap:10px; font-size:13px }
-@container (max-width:740px) {
+@container (max-width:785px) {
   .tools { padding-inline:10px; gap:1px }
   .tools .split { margin-inline:3px }
   .tools .collect { padding-inline:6px }
   .tools .collect span { display:none }
-  .blocks { display:none }
+  .tools .blocks { display:none }
   .compact { display:inline-flex }
 }
 </style>

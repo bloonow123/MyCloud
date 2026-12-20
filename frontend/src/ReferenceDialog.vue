@@ -12,7 +12,7 @@ type Source = { id:string; revision:number; choices:Choice[]; text:string }
 type Anchor = { id:string; anchor:string; revision:number; start:number; end:number; state:string }
 type Intent = { mode:'insert'; accept:(markdown:string,embed:boolean)=>void } | { mode:'copy'; id:string; start:number; end:number; revision:number }
   | { mode:'repair'; id:string; anchor:string }
-  | { mode:'evidence'; accept:(binding:Binding)=>void }
+  | { mode:'evidence'; current?:Binding; accept:(binding:Binding)=>void }
 const props = defineProps<{tree:Pick<PageTreeState,'notes'|'byId'|'path'>}>()
 const emit = defineEmits<{active:[value:boolean]; registered:[]; repaired:[]; copied:[]}>()
 const modal = ref<HTMLDialogElement>()
@@ -42,6 +42,13 @@ const {list,selected,resetSelection,revealSelection,onKey} = usePickerKeys(pages
   if (row) void choose(row.id)
 })
 watch(filter,resetSelection)
+// Clipboard denial happens after registering the anchor. Reuse that exact
+// entry on retry; a different range needs its own anchor.
+watch([first,last,choice,kind],()=>{
+  if (!clipboard.value) return
+  clipboard.value=''
+  anchorId=crypto.randomUUID().replaceAll('-','')
+})
 const lines = computed(() => page.value?.text.split('\n') ?? [])
 const title = computed(()=>props.tree.byId.value.get(page.value?.id || '')?.title || '')
 const options = computed(()=>page.value?.choices.filter(c=>c.kind===kind.value) ?? [])
@@ -78,7 +85,8 @@ async function open(value:Intent) {
   await nextTick()
   modal.value!.showModal()
   emit('active',true)
-  if (value.mode==='insert' || value.mode==='evidence') input.value?.focus()
+  if (value.mode==='evidence' && value.current && props.tree.byId.value.has(value.current.note)) await choose(value.current.note)
+  else if (value.mode==='insert' || value.mode==='evidence') input.value?.focus()
   else await choose(value.id)
 }
 defineExpose({open})
@@ -112,9 +120,11 @@ async function choose(id:string) {
     const mode = intent.value
     if (mode.mode==='copy' && data.revision!==mode.revision) throw new Error('来源已更新，请重新打开后再选择。')
     page.value = data
-    first.value = mode.mode==='copy' ? mode.start+1 : 1
-    last.value = mode.mode==='copy' ? mode.end : 1
-    kind.value = mode.mode==='insert' || mode.mode==='evidence' ? 'page' : 'range'
+    const previous=mode.mode==='copy' ? mode :
+      mode.mode==='evidence' && mode.current?.note===id && mode.current.anchor ? mode.current : undefined
+    first.value=(previous?.start ?? 0)+1
+    last.value=previous?.end ?? 1
+    kind.value=previous || mode.mode==='repair' ? 'range' : 'page'
     choice.value = 0
     anchorId = crypto.randomUUID().replaceAll('-','')
   } catch(e) {
@@ -140,13 +150,13 @@ async function confirm() {
       if (!lines.value.slice(span.start,span.end).some(line=>line.trim())) throw new Error('空白内容不能作为依据。')
       // Do not create orphan anchors if the point form is cancelled.
       operation.accept({note:source.id,title:title.value,revision:source.revision,
-        anchor:kind.value==='page' ? null : anchorId,kind:kind.value,start:span.start,end:span.end,state:'ok'})
+        anchor:kind.value==='page' ? null : anchorId,kind:kind.value==='page' ? 'page' : 'range',start:span.start,end:span.end,state:'ok'})
       dismiss()
       return
     }
     let anchor: string | undefined
-    if (kind.value!=='page') {
-      anchor = repair ? operation.anchor : anchorId
+    if (kind.value!=='page') anchor = repair ? operation.anchor : anchorId
+    if (anchor && !clipboard.value) {
       const data = await desktopCall<Anchor>(desktopLibrary.value,'anchors',{
         id:source.id, base:source.revision, kind:kind.value, start:span.start, end:span.end, anchor, repair,
       })
@@ -206,8 +216,8 @@ async function confirm() {
           <strong>{{ title }}</strong><small>已保存 · 修订 {{ page.revision }}</small>
         </div>
         <div v-if="intent.mode==='insert' || intent.mode==='copy'" class="modes">
-          <button type="button" :aria-pressed="!embed" @click="embed=false"><Link2/>跳转链接</button>
-          <button type="button" :aria-pressed="embed" @click="embed=true"><PanelsTopLeft/>动态嵌入</button>
+          <button type="button" :aria-pressed="!embed" :disabled="!!clipboard" @click="embed=false"><Link2/>跳转链接</button>
+          <button type="button" :aria-pressed="embed" :disabled="!!clipboard" @click="embed=true"><PanelsTopLeft/>动态嵌入</button>
         </div>
         <p v-else-if="intent.mode==='repair'">重新定位将更新共用此锚点的所有引用，请核对来源范围。</p>
         <small v-if="intent.mode==='insert' || intent.mode==='copy'" class="hint">{{ embed ? '在笔记内显示内容，随来源保存而更新。' : '即时编辑时，Ctrl + 点击链接可跳转到原文。' }}</small>

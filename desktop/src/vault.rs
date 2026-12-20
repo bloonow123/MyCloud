@@ -644,6 +644,36 @@ fn execute(
             Ok(json!({}))
         })?,
         "backup" | "autoBackup" => backup(desktop, id, home, request.action == "autoBackup")?,
+        "export" => {
+            let Some(parent) = choose("选择导出位置，将新建独立的 Markdown 目录")?
+            else {
+                return Ok(cancelled);
+            };
+            check_dirs(&parent)?;
+            for dir in parent.ancestors() {
+                if dir.join("mycloud.sqlite3").try_exists()?
+                    || dir.join(".writer").try_exists()?
+                    || dir.join("manifest.json").try_exists()?
+                    || dir
+                        .extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("backups"))
+                {
+                    return Err("请在知识库和备份目录之外导出".into());
+                }
+            }
+            let stage = temporary(&parent, ".mycloud-export-")?;
+            current(desktop, id, |ws| {
+                let name = format!(
+                    "MyCloud-Markdown-{}",
+                    timestamp(ws)?.replace([' ', ':', '.'], "-")
+                );
+                let count = crate::markdown_export::write(ws, stage.path())?;
+                publish(stage, &parent.join(&name))?;
+                Ok(
+                    json!({"message":format!("已导出 {count} 篇文章至 {name}，打开 README.md 阅读。")}),
+                )
+            })?
+        }
         "restore" | "verify" => {
             let Some(source) = choose("选择含 manifest.json 的本地快照目录")? else {
                 return Ok(cancelled);

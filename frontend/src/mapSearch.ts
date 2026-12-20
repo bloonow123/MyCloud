@@ -18,8 +18,9 @@ export function useMapSearch(model:PointState, visible:()=>boolean) {
     if (!local.value || !hits.value.length) return local.value
     const ids=new Set(local.value)
     for (const point of model.points.value) {
-      if (point.bindings.some(b=>b.state==='ok' && hits.value.some(hit=>
-        hit.id===b.note && hit.revision===b.revision && hit.line>b.start && hit.line<=b.end))) ids.add(point.id)
+      const b=point.binding
+      if (b?.state==='ok' && hits.value.some(hit=>
+        hit.id===b.note && hit.revision===b.revision && hit.line>b.start && hit.line<=b.end)) ids.add(point.id)
     }
     return ids
   })

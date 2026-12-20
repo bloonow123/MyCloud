@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Action, Desktop};
+use std::{fs, path::PathBuf};
 use tempfile::tempdir;
 
 const REQUEST: &str = "7c519a80-f53e-4275-831f-d2c61db73aaa";
@@ -54,50 +55,53 @@ fn lost_confirmation_and_late_replay_do_not_republish() {
     assert_eq!(ws.read("scratch").unwrap().text, "下一版");
 }
 
-fn accept_illustrated(ws: &Workspace) -> String {
+fn accept_illustrated(ws: &mut Workspace) -> Checked<(PathBuf, PathBuf)> {
     let request = illustrated(ws);
-    let verified = request.validate(&ws.id).unwrap();
-    let plan = ws.prepare(&request, &verified).unwrap();
-    let batch = plan.batch.clone();
-    ws.accept(&request, &verified, plan).unwrap();
-    batch
+    let verified = request.validate(&ws.id)?;
+    ws.prepare(&request, &verified)?.commit()?;
+    let name = &request.assets[0].name;
+    let batch: String =
+        ws.db
+            .query_row("SELECT pending FROM assets WHERE name=?", [name], |r| {
+                r.get(0)
+            })?;
+    let assets = ws.root.join("assets");
+    Ok((assets.join(format!(".{batch}-{name}")), assets.join(name)))
 }
 
 #[test]
-fn old_workspace_is_rejected_before_publishing_pending_save() -> Checked<()> {
-    for version in [5, 7] {
-        let dir = tempdir()?;
-        let root = dir.path().join("old");
-        fs::create_dir(&root)?;
-        let ws = Workspace::create(&root, false)?;
-        let batch = accept_illustrated(&ws);
-        let request = illustrated(&ws);
-        // Leave the entire pending plan usable: the format gate alone must stop it.
-        ws.db.pragma_update(None, "user_version", version)?;
-        drop(ws);
-        let path = root.join("mycloud.sqlite3");
-        let before = fs::read(&path)?;
-        let notes = root.join("notes");
-        let assets = notes.join("assets");
-        let name = &request.assets[0].name;
-        let error = Workspace::open(&root, None)
-            .err()
-            .expect("old format accepted");
-        assert!(error.to_string().contains("新建知识库"));
-        assert!(Workspace::create(&root, false).is_err());
-        assert_eq!(fs::read(path)?, before);
-        assert_eq!(fs::read(notes.join("scratch.md"))?, b"");
-        assert_eq!(
-            fs::read_to_string(notes.join(format!(".{batch}-scratch.md")))?,
-            request.text
-        );
-        assert_eq!(
-            fs::read(assets.join(format!(".{batch}-{name}")))?,
-            b"GIF89a-test"
-        );
-        assert!(!assets.join(name).exists());
-        assert!(!dir.path().join("old.backups").exists());
-    }
+fn old_workspace_is_rejected_before_file_recovery() -> Checked<()> {
+    let dir = tempdir()?;
+    let root = dir.path().join("old");
+    fs::create_dir(&root)?;
+    let mut ws = Workspace::create(&root, false)?;
+    let (stage, target) = accept_illustrated(&mut ws)?;
+    ws.db.pragma_update(None, "user_version", 8)?;
+    drop(ws);
+    let path = root.join("mycloud.sqlite3");
+    // A v8 workspace has no top-level assets directory. The format error
+    // must come first, without repairing the layout or resuming work.
+    let notes = root.join("notes");
+    fs::create_dir(&notes)?;
+    fs::rename(root.join("assets"), notes.join("assets"))?;
+    let before = fs::read(&path)?;
+    let error = Workspace::open(&root, None)
+        .err()
+        .expect("old format accepted");
+    assert!(error.to_string().contains("新建知识库"));
+    assert!(Workspace::create(&root, false).is_err());
+    assert_eq!(fs::read(path)?, before);
+    assert_eq!(
+        fs::read(notes.join("assets").join(stage.file_name().unwrap()))?,
+        b"GIF89a-test"
+    );
+    assert!(
+        !notes
+            .join("assets")
+            .join(target.file_name().unwrap())
+            .exists()
+    );
+    assert!(!root.join("assets").exists());
     Ok(())
 }
 
@@ -115,134 +119,135 @@ fn a_pasted_image_inside_a_code_block_is_not_silently_dropped() {
 }
 
 #[test]
-fn interrupted_publication_resumes_before_image_after_image_and_after_markdown() {
-    for phase in 0..3 {
-        let dir = tempdir().unwrap();
-        let ws = Workspace::create(dir.path(), false).unwrap();
-        let batch = accept_illustrated(&ws);
+fn unpublished_images_do_not_change_the_page_before_commit() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), false)?;
+    let request = illustrated(&ws);
+    let verified = request.validate(&ws.id)?;
+    let target = ws.root.join("assets").join(&request.assets[0].name);
+    let tx = ws.prepare(&request, &verified)?;
+    assert_eq!(document_at(&tx, "scratch")?.1, request.text);
+    tx.rollback()?;
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    assert!(ws.lookup(&request)?.is_none());
+    assert_eq!(document(&ws, "scratch")?, (1, String::new()));
+    assert!(!registered(&ws, &request.assets[0].name)?);
+    assert!(!target.exists());
+    ws.save(request).unwrap();
+    assert_eq!(fs::read(target)?, b"GIF89a-test");
+    Ok(())
+}
+
+#[test]
+fn committed_images_resume_before_and_after_file_publish() -> Checked<()> {
+    for moved in [false, true] {
+        let dir = tempdir()?;
+        let mut ws = Workspace::create(dir.path(), false)?;
+        let (stage, target) = accept_illustrated(&mut ws)?;
         let request = illustrated(&ws);
-        let notes = dir.path().join("notes");
-        let images = notes.join("assets");
-        let name = &request.assets[0].name;
-        if phase >= 1 {
-            fs::rename(images.join(format!(".{batch}-{name}")), images.join(name)).unwrap();
-        }
-        if phase == 2 {
-            fs::rename(
-                notes.join(format!(".{batch}-scratch.md")),
-                notes.join("scratch.md"),
-            )
-            .unwrap();
+        assert_eq!(document(&ws, "scratch")?, (2, request.text.clone()));
+        if moved {
+            fs::rename(&stage, &target)?;
         }
         drop(ws);
         for _ in 0..2 {
-            let mut ws = Workspace::open(dir.path(), None).unwrap();
-            assert_eq!(ws.lookup(&request).unwrap().unwrap().revision, 2);
-            let note = ws.read("scratch").unwrap();
-            assert_eq!(note.revision, 2);
+            let mut ws = Workspace::open(dir.path(), None)?;
+            assert_eq!(ws.lookup(&request)?.unwrap().revision, 2);
+            let note = ws.read("scratch")?;
             assert_eq!(note.text, request.text);
-            assert_eq!(note.assets[0].name, *name);
+            assert_eq!(note.assets[0].name, request.assets[0].name);
+            assert!(!stage.exists());
+            assert!(target.exists());
+            assert!(
+                !ws.db
+                    .prepare("SELECT 1 FROM assets WHERE pending IS NOT NULL")?
+                    .exists([])?
+            );
+            assert_eq!(ws.save(illustrated(&ws)).unwrap().revision, 2);
         }
     }
+    Ok(())
 }
 
 #[test]
-fn third_version_or_missing_dependency_never_publishes() {
-    for damage in ["markdown", "image", "intent"] {
-        let dir = tempdir().unwrap();
-        let ws = Workspace::create(dir.path(), false).unwrap();
-        let batch = accept_illustrated(&ws);
-        let original = dir.path().join("notes/scratch.md");
-        let images = dir.path().join("notes/assets");
-        let name = &illustrated(&ws).assets[0].name;
+fn damaged_missing_or_occupied_image_never_acknowledges_or_clobbers() -> Checked<()> {
+    for damage in ["occupied", "staged", "missing", "batch", "published"] {
+        let dir = tempdir()?;
+        let mut ws = Workspace::create(dir.path(), false)?;
+        let (stage, target) = accept_illustrated(&mut ws)?;
+        let request = illustrated(&ws);
         match damage {
-            "markdown" => fs::write(&original, b"external").unwrap(),
-            "image" => fs::remove_file(images.join(format!(".{batch}-{name}"))).unwrap(),
-            _ => {
+            "occupied" => fs::write(&target, b"foreign")?,
+            "staged" => fs::write(&stage, b"other")?,
+            "missing" => fs::remove_file(&stage)?,
+            "batch" => {
                 ws.db
-                    .execute("UPDATE operations SET fingerprint='damaged'", [])
-                    .unwrap();
+                    .execute("UPDATE assets SET pending='../outside'", [])?;
+            }
+            _ => {
+                fs::rename(&stage, &target)?;
+                fs::write(&target, b"changed after publication")?;
             }
         }
-        let before = fs::read(&original).unwrap();
+        let originals = (fs::read(&stage).ok(), fs::read(&target).ok());
+        assert!(ws.lookup(&request).is_err());
         drop(ws);
         assert!(Workspace::open(dir.path(), None).is_err());
-        assert_eq!(fs::read(&original).unwrap(), before);
-        assert!(!images.join(name).exists());
+        assert_eq!((fs::read(&stage).ok(), fs::read(&target).ok()), originals);
     }
+    Ok(())
 }
 
 #[test]
-fn pending_reference_plan_recovers_once_and_rejects_altered_coordinates() {
-    for phase in ["accepted", "published", "corrupt"] {
-        let dir = tempdir().unwrap();
-        let mut ws = Workspace::create(dir.path(), false).unwrap();
-        ws.save(edit(&ws, "原文")).unwrap();
-        let anchor = "b".repeat(32);
-        let target = serde_json::json!({"id":"scratch","anchor":anchor,"base":2,
-                                     "kind":"range","start":0,"end":1});
-        references::query(&ws, "anchors", &target).unwrap();
-        let mut req = edit(&ws, "标题\n原文");
-        req.request_id = SECOND.into();
-        req.base = 2;
-        req.edits = Some(
-            serde_json::from_value(serde_json::json!([
-                {"from":0,"to":0,"insert":"标题\n"}
-            ]))
-            .unwrap(),
-        );
-        let verified = req.validate(&ws.id).unwrap();
-        let plan = ws.prepare(&req, &verified).unwrap();
-        let notes = dir.path().join("notes");
-        let stage = notes.join(format!(".{}-scratch.md", plan.batch));
-        let original = notes.join("scratch.md");
-        ws.accept(&req, &verified, plan).unwrap();
-        match phase {
-            "published" => fs::rename(stage, &original).unwrap(),
-            "corrupt" => {
-                ws.db.execute(
-                    "UPDATE operations SET pending=json_set(pending,'$.anchors[0][2]',0) WHERE request=?",
-                    [SECOND],
-                ).unwrap();
-            }
-            _ => {}
-        }
-        drop(ws);
-        if phase == "corrupt" {
-            assert!(Workspace::open(dir.path(), None).is_err());
-            assert_eq!(fs::read_to_string(original).unwrap(), "原文");
-            continue;
-        }
-        let mut ws = Workspace::open(dir.path(), None).unwrap();
-        assert_eq!(ws.save(req).unwrap().revision, 3);
-        let preview = references::query(&ws, "preview", &target).unwrap();
-        assert_eq!(preview["start"], 1);
-        assert_eq!(preview["parts"][0]["text"], "原文");
-    }
+fn text_and_reference_updates_are_atomic_and_replay_once() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), false)?;
+    ws.save(edit(&ws, "原文")).unwrap();
+    let target = serde_json::json!({"id":"scratch","anchor":"b".repeat(32),"revision":2,
+                                    "kind":"range","start":0,"end":1});
+    references::query(&ws, "anchors", &target)?;
+    let mut req = edit(&ws, "标题\n原文");
+    req.request_id = SECOND.into();
+    req.base = 2;
+    req.edits = Some(serde_json::from_value(serde_json::json!([
+        {"from":0,"to":0,"insert":"标题\n"}
+    ]))?);
+    let verified = req.validate(&ws.id)?;
+    ws.prepare(&req, &verified)?.rollback()?;
+    assert_eq!(ws.read("scratch")?.text, "原文");
+    assert!(ws.lookup(&req)?.is_none());
+    assert_eq!(references::query(&ws, "preview", &target)?["start"], 0);
+    ws.prepare(&req, &verified)?.commit()?;
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    assert_eq!(ws.save(req).unwrap().revision, 3);
+    let preview = references::query(&ws, "preview", &target)?;
+    assert_eq!(preview["start"], 1);
+    assert_eq!(preview["parts"][0]["text"], "原文");
+    Ok(())
 }
 
 #[test]
-fn loose_images_are_not_library_assets_and_paths_cannot_escape() {
-    let dir = tempdir().unwrap();
-    let mut ws = Workspace::create(dir.path(), false).unwrap();
+fn loose_images_are_not_library_assets_and_paths_cannot_escape() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), false)?;
     let request = illustrated(&ws);
-    let notes = dir.path().join("notes");
-    fs::write(
-        notes.join("assets").join(&request.assets[0].name),
-        b"GIF89a-test",
-    )
-    .unwrap();
+    let image = ws.root.join("assets").join(&request.assets[0].name);
+    fs::write(&image, b"GIF89a-test")?;
     assert!(ws.save(edit(&ws, &request.text)).is_err());
     assert!(ws.save(request).is_err());
     assert!(ws.read("../outside").is_err());
     let mut change = edit(&ws, "新稿");
     change.id = "../outside".into();
     assert_eq!(ws.save(change).unwrap_err().kind, "rejected");
-    assert_eq!(ws.read("scratch").unwrap().revision, 1);
-    let other = dir.path().join("outside");
-    fs::hard_link(notes.join("scratch.md"), &other).unwrap();
-    assert!(ws.save(edit(&ws, "新内容")).is_err());
-    assert!(fs::read(other).unwrap().is_empty());
+    assert_eq!(ws.read("scratch")?.revision, 1);
+    let outside = tempdir()?;
+    let alias = outside.path().join("outside");
+    fs::hard_link(&image, &alias)?;
+    assert!(ws.save(illustrated(&ws)).is_err());
+    assert_eq!(fs::read(alias)?, b"GIF89a-test");
+    Ok(())
 }
 
 #[test]

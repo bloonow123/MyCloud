@@ -26,7 +26,6 @@ const LIMIT: u64 = 64 * 1024 * 1024;
 const MAX_VERSION: i64 = 9_007_199_254_740_991;
 
 // All identifiers used to construct SQL are fixed here, not in the archive.
-// Keep the owner's ordering within each point (the first binding affects layout).
 struct Table {
     file: &'static str,
     name: &'static str,
@@ -56,26 +55,8 @@ const TABLES: &[Table] = &[
     Table {
         file: "points.json",
         name: "points",
-        columns: "id,name,question,lit,home,merged_into",
-        order: "rowid",
-    },
-    Table {
-        file: "aliases.json",
-        name: "point_aliases",
-        columns: "point,alias",
-        order: "point,rowid",
-    },
-    Table {
-        file: "bindings.json",
-        name: "point_bindings",
-        columns: "point,note,anchor",
-        order: "point,rowid",
-    },
-    Table {
-        file: "citations.json",
-        name: "point_references",
-        columns: "source,target,context,note,anchor",
-        order: "source,rowid",
+        columns: "id,name,description,note,anchor,merged_into",
+        order: "id",
     },
     Table {
         file: "visits.json",
@@ -94,12 +75,6 @@ const TABLES: &[Table] = &[
         name: "purged_assets",
         columns: "note,name",
         order: "note,name",
-    },
-    Table {
-        file: "islands.json",
-        name: "map_islands",
-        columns: "note",
-        order: "note",
     },
 ];
 
@@ -184,18 +159,18 @@ fn field(table: &str, column: &str, raw: ValueRef<'_>) -> Checked<Value> {
         ValueRef::Text(bytes) => {
             let text = std::str::from_utf8(bytes)?;
             let legal = match (table, column) {
-                ("notes", "id")
-                | ("purged_notes", "id")
-                | ("map_islands" | "purged_assets", "note") => valid_id(text),
+                ("notes", "id") | ("purged_notes", "id") | ("purged_assets", "note") => {
+                    valid_id(text)
+                }
                 ("assets" | "purged_assets", "name") => valid_image_name(text),
                 ("points", "id") => store::request_valid(text),
                 ("anchors", "id") => hex_id(text),
                 ("notes", "title") | ("points", "name") => text.chars().count() <= 120,
-                (_, "question" | "alias" | "context") => text.chars().count() <= 500,
+                ("points", "description") => text.chars().count() <= 500,
                 _ => true,
             };
             if !legal
-                || (column != "question" && text.is_empty())
+                || (column != "description" && text.is_empty())
                 || text.trim() != text
                 || text.chars().any(char::is_control)
             {
@@ -263,7 +238,7 @@ fn quiet(ws: &Workspace) -> Checked<()> {
     if ws
         .db
         .prepare(
-            "SELECT 1 FROM operations WHERE pending IS NOT NULL
+            "SELECT 1 FROM assets WHERE pending IS NOT NULL
                      UNION ALL SELECT 1 FROM tree_operations WHERE pending IS NOT NULL",
         )?
         .exists([])?
@@ -275,28 +250,9 @@ fn quiet(ws: &Workspace) -> Checked<()> {
 
 fn check_metadata(db: &Connection) -> Checked<()> {
     workspace::inspect(db)?;
-    // A merged point keeps its identity but must no longer own live edges.
-    // Missing/deleted evidence is retained; only a wrong identity is invalid.
     if db.prepare(
         "SELECT 1 FROM notes WHERE deleted_at IS NOT NULL AND
             strftime('%Y-%m-%d %H:%M:%f',deleted_at) IS NOT deleted_at
-        UNION ALL SELECT 1 FROM anchors a JOIN notes n ON a.note=n.id
-            WHERE a.revision>n.revision OR (a.state='ok' AND a.revision<>n.revision)
-        UNION ALL SELECT 1 FROM points p JOIN points q ON q.id=p.merged_into
-            WHERE q.merged_into IS NOT NULL
-        UNION ALL SELECT 1 FROM points p WHERE p.lit=1 AND p.merged_into IS NULL
-            AND NOT EXISTS(SELECT 1 FROM point_bindings b WHERE b.point=p.id)
-        UNION ALL SELECT 1 FROM point_aliases a JOIN points p ON p.id=a.point
-            WHERE p.merged_into IS NOT NULL OR p.name=a.alias
-        UNION ALL SELECT 1 FROM point_bindings b JOIN points p ON p.id=b.point
-            LEFT JOIN anchors a ON a.id=b.anchor
-            WHERE p.merged_into IS NOT NULL OR (b.anchor IS NOT NULL AND a.note IS NOT b.note)
-        UNION ALL SELECT 1 FROM point_references r
-            JOIN points p ON p.id=r.source JOIN points q ON q.id=r.target
-            WHERE p.merged_into IS NOT NULL OR q.merged_into IS NOT NULL OR
-            (r.note IS NOT NULL AND NOT EXISTS(
-                SELECT 1 FROM point_bindings b
-                WHERE b.point=r.source AND b.note=r.note AND b.anchor IS r.anchor))
         UNION ALL SELECT 1 FROM visits v WHERE
             v.kind NOT IN ('point','page')
             OR (v.kind='page' AND NOT EXISTS(SELECT 1 FROM notes n WHERE n.id=v.subject))
@@ -344,24 +300,20 @@ pub fn snapshot(ws: &Workspace, lineage: &str) -> Checked<Info> {
 }
 
 // Only a known, unpublished staging name can be skipped in a live library.
-fn temporary(name: &str, assets: bool) -> bool {
+fn temporary(name: &str) -> bool {
     if let Some(nonce) = name.strip_prefix(".mycloud-receive-") {
         return nonce.len() == 16 && nonce.bytes().all(|c| c.is_ascii_alphanumeric());
     }
     let Some((batch, leaf)) = name.strip_prefix('.').and_then(|s| s.split_once('-')) else {
         return false;
     };
-    hex_id(batch)
-        && if assets {
-            valid_image_name(leaf)
-        } else {
-            leaf.strip_suffix(".md").is_some_and(valid_id)
-        }
+    hex_id(batch) && valid_image_name(leaf)
 }
 
-fn inventory(path: &Path, mut expected: BTreeSet<String>, live: bool, assets: bool) -> Checked<()> {
+fn inventory(path: &Path, mut expected: BTreeSet<String>, live: bool) -> Checked<()> {
     if !checked(path, true)? {
-        if !live && assets && expected.is_empty() {
+        // Git cannot represent an empty directory.
+        if !live && expected.is_empty() {
             return Ok(());
         }
         return Err("缺少快照文件目录".into());
@@ -372,11 +324,8 @@ fn inventory(path: &Path, mut expected: BTreeSet<String>, live: bool, assets: bo
             .file_name()
             .into_string()
             .map_err(|_| "存在无法识别的文件名")?;
-        if live && !assets && name == "assets" {
-            continue;
-        }
         if !checked(&entry.path(), false)?
-            || !(expected.remove(&name) || (live && temporary(&name, assets)))
+            || !(expected.remove(&name) || (live && temporary(&name)))
         {
             return Err("存在未登记的正文或图片，无法确认快照完整".into());
         }
@@ -387,21 +336,15 @@ fn inventory(path: &Path, mut expected: BTreeSet<String>, live: bool, assets: bo
     Ok(())
 }
 
-// The same pass is used for export, offline verification and materialization.
-// Never hold more than one payload in memory, even for image-heavy collections.
+// The snapshot has a text file per page for Git. Only images live outside
+// SQLite in a working library. Check and copy each image independently.
 fn payloads(
     db: &Connection,
     root: &Path,
     live: bool,
     mut write: impl FnMut(&Path, &[u8]) -> Checked<()>,
 ) -> Checked<()> {
-    let notes = root.join("notes");
-    let assets = if live {
-        notes.join("assets")
-    } else {
-        root.join("assets")
-    };
-    check_dirs(&notes)?;
+    let assets = root.join("assets");
     check_dirs(&assets)?;
     let mut sizes = BTreeMap::new();
     let mut names = db.prepare("SELECT name FROM assets ORDER BY name")?;
@@ -411,16 +354,14 @@ fn payloads(
             return Err("图片标识无效".into());
         }
         let bytes = store::read_image(&assets.join(&name), &name)?;
-        let folder = if live { "assets" } else { "notes/assets" };
-        write(&Path::new(folder).join(&name), &bytes)?;
+        write(&Path::new("assets").join(&name), &bytes)?;
         sizes.insert(name, bytes.len());
     }
-    inventory(&assets, sizes.keys().cloned().collect(), live, true)?;
-    let mut ids = BTreeSet::new();
+    inventory(&assets, sizes.keys().cloned().collect(), live)?;
     let mut stmt = db.prepare("SELECT id FROM notes ORDER BY id")?;
     for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
         let id = id?;
-        let (_, text) = store::document_at(db, root, &id)?;
+        let (_, text) = store::document_at(db, &id)?;
         let mut size = text.len();
         for name in images(&text)? {
             store::count_image(
@@ -429,11 +370,37 @@ fn payloads(
             )?;
         }
         references::verify_ranges(db, &id, &text)?;
-        let file = format!("{id}.md");
-        write(&Path::new("notes").join(&file), text.as_bytes())?;
-        ids.insert(file);
+        if live {
+            write(
+                &Path::new("notes").join(format!("{id}.md")),
+                text.as_bytes(),
+            )?;
+        }
     }
-    inventory(&notes, ids, live, false)
+    Ok(())
+}
+
+fn import_bodies(tx: &Transaction<'_>, src: &Path) -> Checked<()> {
+    let dir = src.join("notes");
+    check_dirs(&dir)?;
+    let mut ids = BTreeSet::new();
+    let mut rows = tx.prepare("SELECT id,digest FROM notes")?;
+    let mut put = tx.prepare("UPDATE notes SET content=? WHERE id=?")?;
+    for row in rows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, hash) = row?;
+        if !valid_id(&id) {
+            return Err("快照页面 ID 无效".into());
+        }
+        let name = format!("{id}.md");
+        let bytes = read_file(&dir.join(&name), TEXT_LIMIT)?;
+        if digest(&bytes) != hash {
+            return Err("快照正文与登记摘要不符".into());
+        }
+        put.execute(params![std::str::from_utf8(&bytes)?, id])?;
+        ids.insert(name);
+    }
+    inventory(&dir, ids, false)?;
+    references::rebuild(tx)
 }
 
 pub fn export(ws: &Workspace, dest: &Path, lineage: &str) -> Checked<Info> {
@@ -478,10 +445,16 @@ pub(crate) fn export_with(
     manifest.state.info(&ws.db)
 }
 
-/// Load only authoritative metadata. The receiving transaction checks the
+/// Import the authoritative records and rebuild both link indexes. The receiving transaction checks the
 /// result against its original verified snapshot before accepting the change.
 pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
     check_dirs(src)?;
+    let bytes = read_file(&src.join(MANIFEST), file_limit(MANIFEST).unwrap())?;
+    let m: Manifest = serde_json::from_slice(&bytes)?;
+    let state = m.state;
+    if state.schema != workspace::VERSION {
+        return Err("快照版本不受支持，请使用当前版本生成的备份或同步分支".into());
+    }
     for entry in src.read_dir()? {
         let entry = entry?;
         let name = entry
@@ -494,12 +467,6 @@ pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
         {
             return Err("快照含未登记文件或目录".into());
         }
-    }
-    let bytes = read_file(&src.join(MANIFEST), file_limit(MANIFEST).unwrap())?;
-    let m: Manifest = serde_json::from_slice(&bytes)?;
-    let state = m.state;
-    if state.schema != workspace::VERSION {
-        return Err("快照版本不受支持，请使用当前版本生成的备份或同步分支".into());
     }
     if state.format != 1
         || !hex_id(&state.lineage)
@@ -521,6 +488,7 @@ pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
         let hash = state.tables.get(table.file).ok_or("快照缺少元数据表")?;
         table.insert(tx, src, hash)?;
     }
+    import_bodies(tx, src)?;
     tx.execute("UPDATE library SET tree_version=?1,tree_floor=?1,point_version=?2,point_floor=?2 WHERE singleton=1",
         params![state.tree_version,state.point_version])?;
     check_metadata(tx)?;
@@ -528,7 +496,8 @@ pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
 }
 
 pub(crate) fn verified(src: &Path) -> Checked<(Connection, Info)> {
-    let mut db = Connection::open_in_memory()?;
+    // Let SQLite spill large collections to a private temporary database.
+    let mut db = Connection::open("")?;
     db.execute_batch("PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON")?;
     let tx = db.transaction()?;
     workspace::empty_schema(&tx)?;
@@ -553,14 +522,11 @@ pub fn materialize(src: &Path, empty: &Path) -> Checked<Workspace> {
     }
     let (db, info) = verified(src)?;
     create(&empty.join(".writer"), b"")?;
-    let notes = empty.join("notes");
-    fs::create_dir(&notes)?;
-    fs::create_dir(notes.join("assets"))?;
+    fs::create_dir(empty.join("assets"))?;
     payloads(&db, src, false, |relative, bytes| {
         create(&empty.join(relative), bytes)
     })?;
-    sync_dir(&notes.join("assets"))?;
-    sync_dir(&notes)?;
+    sync_dir(&empty.join("assets"))?;
     let part = tempfile::NamedTempFile::new_in(empty)?;
     let mut out = Connection::open_with_flags(
         part.path(),

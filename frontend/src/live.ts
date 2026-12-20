@@ -4,7 +4,7 @@ import { isolateHistory } from '@codemirror/commands'
 import { syntaxTree } from '@codemirror/language'
 import { GFM, parser, type MarkdownConfig } from '@lezer/markdown'
 import katex from 'katex'
-import { Embed, type EmbedActions, type OpenPage } from './embeds'
+import { Embed, type EmbedActions, type OpenPage, type PointNavigation } from './embeds'
 import './live.css'
 
 import { desktopCall, desktopLibrary } from './desktop/api'
@@ -177,11 +177,27 @@ const marks: Record<string, string> = {
 }
 
 const pageURL = /^([a-z][a-z0-9_-]{0,63})\.md(?:#mc-([a-f0-9]{32}))?$/
+const pointURL = /^mc:([a-f0-9-]{36})\/([a-f0-9-]{36})$/
+
+class PointLabel extends WidgetType {
+  constructor(readonly id:string,readonly label:string,readonly muted:boolean) { super() }
+  eq(other:PointLabel) { return this.id===other.id && this.label===other.label && this.muted===other.muted }
+  toDOM() {
+    const text=document.createElement('span')
+    text.className='mc-link mc-point'+(this.muted?' mc-grey':'')
+    text.dataset.pointId=this.id
+    text.textContent=this.label
+    text.title='Ctrl / ⌘ + 点击打开知识点'
+    return text
+  }
+  ignoreEvent() { return false }
+}
+
 const excerptParser = parser.configure([GFM,mathSyntax])
 
 // Reuse the same Markdown grammar without creating nested editors. Only
 // backend-provided embed nodes may expand; unknown HTML stays literal text.
-function renderExcerpt(root:HTMLElement, text:string, open:OpenPage) {
+function renderExcerpt(root:HTMLElement, text:string, open:OpenPage, points:PointNavigation) {
   const block = document.createElement('div')
   block.className = 'mc-embed-text'
   root.append(block)
@@ -202,13 +218,13 @@ function renderExcerpt(root:HTMLElement, text:string, open:OpenPage) {
       if (!url || !start || !end) return parent.append(raw())
       const path = text.slice(url.from,url.to)
       const label = text.slice(start.to,end.from).replace(/\\(.)/g,'$1')
-      const page = pageURL.exec(path)
-      if (name === 'Link' && page) {
+      const page = pageURL.exec(path), target=pointURL.exec(path)?.[2]
+      if (name === 'Link' && (page || target)) {
         const link = document.createElement('button')
         link.type = 'button'
         link.className = 'mc-link'
-        link.textContent = label
-        link.onclick = ()=>open(page[1],page[2])
+        link.textContent = target ? points.resolve(target)?.name ?? label : label
+        link.onclick = ()=>target ? points.open(target) : open(page![1],page![2])
         return parent.append(link)
       }
       const image = name === 'Image' && imagePath.exec(path)
@@ -293,14 +309,29 @@ function decorate(state: EditorState, span: Span, imageData: LookupImage, action
         // Lezer also emits Link for unmatched reference labels such as [0, 1].
         const url = ref.node.getChild('URL')
         if (!url) return
-        const page = pageURL.exec(doc.sliceString(url.from, url.to))
-        const row = doc.lineAt(from)
-        if (page && to <= row.to && /^ {0,3}$/.test(doc.sliceString(row.from,from))
+        const path=doc.sliceString(url.from,url.to)
+        const page=pageURL.exec(path)
+        const target=pointURL.exec(path)?.[2]
+        const point=target && actions.points.resolve(target)
+        const binding=point && point.binding?.state==='ok' ? point.binding : null
+        const row=doc.lineAt(from)
+        if ((page || binding) && to <= row.to && /^ {0,3}$/.test(doc.sliceString(row.from,from))
             && /^[ \t]*$/.test(doc.sliceString(to,row.to))
             && doc.sliceString(url.to,to)===' "mc:embed")'
             && !selection.ranges.some(r=>r.from < row.to && r.to > row.from)) {
-          const widget = new Embed(row.text,page[1],page[2] || null,actions)
+          const widget = new Embed(row.text,page ? page[1] : binding!.note,
+            page ? page[2] || null : binding!.anchor,actions,point || undefined)
           ranges.push(Decoration.replace({widget,block:true}).range(row.from,row.to))
+          return false
+        }
+        if (target) {
+          if (point && !active(from,to)) {
+            const widget=new PointLabel(point.id,point.name,!binding)
+            ranges.push(Decoration.replace({widget}).range(from,to))
+          } else {
+            const attributes={'data-point-id':target,title:point ? point.name+' · Ctrl / ⌘ + 点击打开' : '知识待核对'}
+            ranges.push(Decoration.mark({class:'mc-link mc-point',attributes}).range(from,to))
+          }
           return false
         }
         const attributes = page ? { 'data-page-id':page[1], 'data-anchor':page[2] || '', title:'Ctrl / ⌘ + 点击打开页面' } : undefined
@@ -458,9 +489,13 @@ function buffered(state: EditorState, { from, to }: Span) {
   }
 }
 
+export function refreshPointLinks(view:EditorView) {
+  view.dispatch({effects:windowChange.of(view.viewport)})
+}
+
 export function liveMarkdown(imageData: LookupImage, openPage:OpenPage, repair:EmbedActions['repair'],
-                            warn:EmbedActions['warn'], confirm:EmbedActions['confirm']): Extension {
-  const actions:EmbedActions = {open:openPage,repair,warn,confirm,render:renderExcerpt}
+                            warn:EmbedActions['warn'], confirm:EmbedActions['confirm'], points:PointNavigation): Extension {
+  const actions:EmbedActions = {open:openPage,points,repair,warn,confirm,render:renderExcerpt}
   const navigation = EditorView.domEventHandlers({
     beforeinput(event, view) {
       // Native multiline insertText can reconstruct the whole contenteditable
@@ -473,10 +508,11 @@ export function liveMarkdown(imageData: LookupImage, openPage:OpenPage, repair:E
     },
     mousedown(event, view) {
       if (event.button !== 0 || !(event.ctrlKey || event.metaKey) || view.compositionStarted) return false
-      const link = (event.target as Element).closest<HTMLElement>('.mc-link[data-page-id]')
+      const link = (event.target as Element).closest<HTMLElement>('.mc-link[data-page-id], .mc-link[data-point-id]')
       if (!link) return false
       event.preventDefault()
-      openPage(link.dataset.pageId!,link.dataset.anchor || undefined)
+      if (link.dataset.pointId) points.open(link.dataset.pointId)
+      else openPage(link.dataset.pageId!,link.dataset.anchor || undefined)
       return true
     },
   })

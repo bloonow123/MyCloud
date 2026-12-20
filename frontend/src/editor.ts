@@ -10,13 +10,22 @@ import { imageTypes, liveCursor, liveMarkdown, mathSyntax, paragraphSpacing } fr
 import { searchHighlight } from './searchNavigation'
 import type { DocumentState } from './desktop/document'
 import type { Asset } from './session'
+import type { PointNavigation } from './embeds'
 
 export type Tool = 'undo'|'redo'|'find'|'h1'|'h2'|'bold'|'italic'|'code'|'quote'|'list'|'math'|'link'|'table'|'block'
 export type Heading = { text: string, level: number, line: number }
 
-export function pageLink(id: string, title: string, anchor?: string, embed = false) {
+function link(title:string,url:string,embed:boolean) {
   const label = title.replace(/[\\[\]`*_~<>&$|]/g, '\\$&')
-  return `[${label}](${id}.md${anchor ? '#mc-'+anchor : ''}${embed ? ' "mc:embed"' : ''})`
+  return `[${label}](${url}${embed ? ' "mc:embed"' : ''})`
+}
+
+export function pageLink(id: string, title: string, anchor?: string, embed = false) {
+  return link(title,id+'.md'+(anchor ? '#mc-'+anchor : ''),embed)
+}
+
+export function pointLink(from:string,to:string,title:string,embed:boolean) {
+  return link(title,'mc:'+from+'/'+to,embed)
 }
 
 export function outline(text: string) {
@@ -111,12 +120,12 @@ function format(view: EditorView, action: Tool) {
 export function createEditor(parent: HTMLElement, s: EditorDocument, paragraphGap:number,
     changed: (view: EditorView, textChanged: boolean) => void, warn: (msg: string) => void,
     openPage: (id:string, anchor?:string) => void, repair: (id:string, anchor:string) => void,
-    pickReference: () => void, confirm:(message:string)=>Promise<boolean>) {
+    pickReference: () => void, confirm:(message:string)=>Promise<boolean>, points:PointNavigation) {
   const mode = new Compartment()
   const spacing = new Compartment()
   let inserted: Asset | undefined
   const live = liveMarkdown(name => inserted?.name === name ? inserted.data : s.assets.find(a => a.name === name)?.data,
-    openPage, repair, warn, confirm)
+    openPage, repair, warn, confirm, points)
   const display = (raw: boolean) => raw ? [lineNumbers(), EditorView.editorAttributes.of({class:'raw'})] : live
   let destroyed = false
 
@@ -205,6 +214,18 @@ export function createEditor(parent: HTMLElement, s: EditorDocument, paragraphGa
   }
   return {
     view, insertImage,
+    canCite() {
+      const at=view.state.selection.main.head
+      const tree=syntaxTree(view.state)
+      if (at>tree.length) return false
+      for (let node=tree.resolveInner(at,-1);node.parent;node=node.parent) {
+        if (node.name==='FencedCode' || node.name==='CodeBlock' || node.name==='UnclosedMath') return false
+        // Inside a link, comment, or inline literal, Markdown can swallow the
+        // new marker. At the right edge it is safe to append a separate link.
+        if (at<node.to && /Code|Math|Image|Link|URL|HTML|Comment|Autolink/.test(node.name)) return false
+      }
+      return true
+    },
     measure(gap:number) {
       if (gap!==paragraphGap) {
         paragraphGap=gap

@@ -78,10 +78,7 @@ fn order_and_move_preserve_the_subtree_and_its_published_markdown() -> Checked<(
     assert_eq!(siblings(&ws, Some(&child)), ["孙"]);
     assert!(ws.pages()?.iter().any(|p| p.id == grandchild));
     assert_eq!(ws.pages()?.iter().find(|p| p.id == b).unwrap().revision, 2);
-    assert_eq!(
-        fs::read(dir.path().join("notes").join(format!("{b}.md")))?,
-        "正文\r\n".as_bytes()
-    );
+    assert_eq!(crate::store::document(&ws, &b)?.1, "正文\r\n");
     Ok(())
 }
 
@@ -117,7 +114,7 @@ fn invalid_mutations_do_not_advance_the_version_or_leave_files() -> Checked<()> 
     assert!(ws.change_tree(foreign).is_err());
     assert_eq!(ws.tree_version()?, old);
     assert_eq!(serde_json::to_value(ws.pages()?)?, rows);
-    assert_eq!(dir.path().join("notes").read_dir()?.count(), 5);
+    assert!(!dir.path().join("notes").exists());
     Ok(())
 }
 
@@ -168,62 +165,30 @@ fn lost_receipt_is_reused_and_request_ids_cannot_cross_write_types() -> Checked<
 }
 
 #[test]
-fn creation_recovers_on_both_sides_of_file_publication_or_stops_on_unexpected_bytes() -> Checked<()>
-{
-    for phase in ["occupied", "accepted", "published", "external", "corrupt"] {
-        let dir = tempdir()?;
-        let mut ws = Workspace::create(dir.path(), false)?;
-        let change = command(
-            &ws,
-            1,
-            json!({"action":"create","parent":"scratch","title":"下页"}),
-        );
-        let (receipt, hash) = change.identify(&ws)?;
-        let path = dir.path().join("notes").join(format!("{}.md", receipt.id));
-        if phase == "occupied" {
-            create(&path, b"")?;
-            assert!(ws.change_tree(change).is_err());
-            assert_eq!(ws.tree_version()?, 1);
-            assert!(fs::read(path)?.is_empty());
-            continue;
-        }
-        ws.db.execute(
-            "INSERT INTO tree_operations(request,fingerprint,action,note,tree_version,pending)
-            VALUES(?,?,'create',?,2,?)",
-            params![
-                receipt.request_id,
-                hash,
-                receipt.id,
-                serde_json::to_string(&change)?
-            ],
-        )?;
-        match phase {
-            "published" => create(&path, b"")?,
-            "external" => create(&path, b"do not overwrite")?,
-            "corrupt" => {
-                ws.db
-                    .execute("UPDATE tree_operations SET fingerprint='bad'", [])?;
-            }
-            _ => {}
-        }
-        drop(ws);
-        if phase == "external" || phase == "corrupt" {
-            assert!(Workspace::open(dir.path(), None).is_err());
-            if phase == "external" {
-                assert_eq!(fs::read(path)?, b"do not overwrite");
-            } else {
-                assert!(!path.exists());
-            }
-            continue;
-        }
-        for _ in 0..2 {
-            let mut ws = Workspace::open(dir.path(), None)?;
-            assert_eq!(ws.tree_version()?, 2);
-            assert_eq!(siblings(&ws, Some("scratch")), ["下页"]);
-            assert_eq!(ws.lookup_tree(&change)?.as_ref(), Some(&receipt));
-            assert!(fs::read(&path)?.is_empty());
-        }
-    }
+fn creation_rolls_back_as_one_unit_then_reuses_the_original_receipt() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), false)?;
+    let change = command(
+        &ws,
+        1,
+        json!({"action":"create","parent":"scratch","title":"下页"}),
+    );
+    let (receipt, hash) = change.identify(&ws)?;
+    change.prepare(&ws, &receipt, &hash)?.rollback()?;
+    assert_eq!(ws.tree_version()?, 1);
+    assert!(siblings(&ws, Some("scratch")).is_empty());
+    assert!(ws.lookup_tree(&change)?.is_none());
+    change.prepare(&ws, &receipt, &hash)?.commit()?;
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    assert_eq!(ws.tree_version()?, 2);
+    assert_eq!(siblings(&ws, Some("scratch")), ["下页"]);
+    assert_eq!(ws.lookup_tree(&change)?.as_ref(), Some(&receipt));
+    assert_eq!(
+        crate::store::document(&ws, &receipt.id)?,
+        (1, String::new())
+    );
+    assert!(!dir.path().join("notes").exists());
     Ok(())
 }
 
@@ -323,81 +288,50 @@ fn extraction(ws: &mut Workspace) -> Checked<Change> {
 }
 
 #[test]
-fn extraction_preserves_line_endings_and_resumes_at_both_publish_boundaries() -> Checked<()> {
-    for phase in ["normal", "intent", "child", "both", "external", "corrupt"] {
-        let dir = tempdir()?;
-        let mut ws = Workspace::create(dir.path(), false)?;
-        let notes = dir.path().join("notes");
-        let source = notes.join("scratch.md");
-        let target = add(&mut ws, 1, None, "目标");
-        let text = format!("前言📝\r\n# 章节\n[入口]({target}.md)\r\n\r\n# 下一章\n说明");
-        change_text(&mut ws, 2, "scratch", &text)?;
-        let change = extraction(&mut ws)?;
-        let (receipt, hash) = change.identify(&ws)?;
-        let child = notes.join(format!("{}.md", receipt.id));
-        if phase == "normal" {
-            let replay = serde_json::to_value(&change)?;
-            assert_eq!(ws.change_tree(change).unwrap(), receipt);
-            assert_eq!(
-                ws.change_tree(serde_json::from_value(replay)?).unwrap(),
-                receipt
-            );
-        } else {
-            let pending = change.prepare(&ws, &receipt, &hash)?.unwrap();
-            let mut data: Value = serde_json::from_str(&pending)?;
-            if phase == "corrupt" {
-                data[1]["mapping"] = json!([["unexpected"]]);
-            }
-            ws.db.execute(
-                "INSERT INTO tree_operations VALUES(?,?,'extract',?,?,?)",
-                params![
-                    receipt.request_id,
-                    hash,
-                    receipt.id,
-                    receipt.tree_version,
-                    data.to_string()
-                ],
-            )?;
-            let batch = data[1]["batch"].as_str().unwrap();
-            if matches!(phase, "child" | "both") {
-                fs::rename(notes.join(format!(".{batch}-{}.md", receipt.id)), &child)?;
-            }
-            if phase == "both" {
-                fs::rename(notes.join(format!(".{batch}-scratch.md")), &source)?;
-            }
-            if phase == "external" {
-                fs::write(&source, b"other")?;
-            }
-        }
-        drop(ws);
-        if matches!(phase, "external" | "corrupt") {
-            assert!(Workspace::open(dir.path(), None).is_err());
-            assert!(!child.exists());
-            if phase == "external" {
-                assert_eq!(fs::read(&source)?, b"other");
-            } else {
-                assert_eq!(fs::read_to_string(&source)?, text);
-            }
-            continue;
-        }
-        let ws = Workspace::open(dir.path(), None)?;
-        assert_eq!(ws.tree_version()?, 3);
-        assert_eq!(siblings(&ws, Some("scratch")), ["子[一]"]);
-        assert_eq!(
-            fs::read_to_string(&child)?,
-            format!("# 章节\n[入口]({target}.md)")
-        );
-        assert_eq!(
-            fs::read_to_string(&source)?,
-            format!(
-                "前言📝\r\n[子\\[一\\]]({}.md)\r\n\r\n# 下一章\n说明",
-                receipt.id
-            )
-        );
-        let links = crate::references::backlinks(&ws.db, &target)?;
-        assert_eq!(links[0]["id"], receipt.id);
-        assert_eq!(links[0]["line"], 1);
-    }
+fn extraction_preserves_line_endings_and_commits_both_pages_with_the_receipt() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), false)?;
+    let target = add(&mut ws, 1, None, "目标");
+    let text = format!("前言📝\r\n# 章节\n[入口]({target}.md)\r\n\r\n# 下一章\n说明");
+    change_text(&mut ws, 2, "scratch", &text)?;
+    let change = extraction(&mut ws)?;
+    let (receipt, hash) = change.identify(&ws)?;
+    let tx = change.prepare(&ws, &receipt, &hash)?;
+    assert_eq!(
+        crate::store::document_at(&tx, &receipt.id)?.1,
+        format!("# 章节\n[入口]({target}.md)")
+    );
+    tx.rollback()?;
+    assert_eq!(crate::store::document(&ws, "scratch")?.1, text);
+    assert!(crate::store::document(&ws, &receipt.id).is_err());
+    assert_eq!(ws.tree_version()?, 2);
+    assert!(ws.lookup_tree(&change)?.is_none());
+    let links = crate::references::backlinks(&ws.db, &target)?;
+    assert_eq!(links[0]["id"], "scratch");
+    let replay = serde_json::to_value(&change)?;
+    assert_eq!(ws.change_tree(change).unwrap(), receipt);
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    assert_eq!(
+        ws.change_tree(serde_json::from_value(replay)?).unwrap(),
+        receipt
+    );
+    assert_eq!(ws.tree_version()?, 3);
+    assert_eq!(siblings(&ws, Some("scratch")), ["子[一]"]);
+    assert_eq!(
+        crate::store::document(&ws, &receipt.id)?.1,
+        format!("# 章节\n[入口]({target}.md)")
+    );
+    assert_eq!(
+        crate::store::document(&ws, "scratch")?.1,
+        format!(
+            "前言📝\r\n[子\\[一\\]]({}.md)\r\n\r\n# 下一章\n说明",
+            receipt.id
+        )
+    );
+    let links = crate::references::backlinks(&ws.db, &target)?;
+    assert_eq!(links[0]["id"], receipt.id);
+    assert_eq!(links[0]["line"], 1);
     Ok(())
 }
 
@@ -416,11 +350,63 @@ fn a_new_anchor_stops_an_older_section_confirmation_before_publication() -> Chec
     )?;
     assert!(ws.change_tree(change).is_err());
     assert_eq!(ws.tree_version()?, 1);
-    assert_eq!(
-        fs::read_to_string(dir.path().join("notes/scratch.md"))?,
-        original
-    );
+    assert_eq!(crate::store::document(&ws, "scratch")?.1, original);
     assert_eq!(ws.pages()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn extracting_a_section_does_not_move_a_knowledge_reference_outside_its_origin() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path(), false)?;
+    let origin = Uuid::from_u128(10).to_string();
+    let end = Uuid::from_u128(11).to_string();
+    change_text(&mut ws, 1, "scratch", "前言\n# 章节\n说明")?;
+    let library = ws.id.clone();
+    for (key, id, name, binding) in [
+        (
+            2,
+            &origin,
+            "起点",
+            json!({"note":"scratch","anchor":null,"revision":2}),
+        ),
+        (3, &end, "终点", Value::Null),
+    ] {
+        crate::points::query(
+            &mut ws,
+            "points.change",
+            &json!({
+                "library":library,"action":"put","base":key-1,"id":id,
+                "requestId":Uuid::from_u128(key).to_string(),"name":name,
+                "description":"","binding":binding
+            }),
+        )?;
+    }
+    let link = format!("[终点](mc:{origin}/{end})");
+    let text = format!("前言\n# 章节\n{link}");
+    change_text(&mut ws, 5, "scratch", &text)?;
+    let error = extraction(&mut ws)
+        .err()
+        .expect("citation cannot silently move to another page");
+    assert!(error.to_string().contains("引用起点"));
+    assert_eq!(crate::store::document(&ws, "scratch")?.1, text);
+    assert_eq!(ws.tree_version()?, 1);
+
+    // The same citation after the section stays on the parent, with a new line number.
+    change_text(
+        &mut ws,
+        6,
+        "scratch",
+        &format!("前言\n# 章节\n说明\n# 结语\n{link}"),
+    )?;
+    let command = extraction(&mut ws)?;
+    ws.change_tree(command).unwrap();
+    let line: i64 = ws.db.query_row(
+        "SELECT line FROM point_references WHERE note='scratch' AND from_id=? AND to_id=?",
+        params![origin, end],
+        |r| r.get(0),
+    )?;
+    assert_eq!(line, 3);
     Ok(())
 }
 
@@ -457,7 +443,7 @@ fn extraction_reuses_registered_images_but_not_out_of_section_definitions() -> C
         crate::store::document(&ws, &child)?.1,
         format!("# 章节\n{inline}")
     );
-    assert_eq!(fs::read_dir(dir.path().join("notes/assets"))?.count(), 1);
+    assert_eq!(fs::read_dir(dir.path().join("assets"))?.count(), 1);
     assert!(ws.read(&child).is_ok());
     assert!(ws.read("scratch").is_ok());
     Ok(())
@@ -507,52 +493,16 @@ fn purge_removes_files_orphan_assets_and_blocks_point_dependencies() -> Checked<
         &json!({"kind":"page","id":victim,"source":Uuid::from_u128(6).to_string(),"sequence":1,"elapsedMs":1500}),
     )?;
 
-    // Active point bound to victim, plus a merged point whose tombstone home points to victim.
-    let p_active = Uuid::from_u128(70).to_string();
-    let p_merged = Uuid::from_u128(71).to_string();
-    let p_target = Uuid::from_u128(72).to_string();
+    let active = Uuid::from_u128(70).to_string();
     let lib = ws.id.clone();
     crate::points::query(
         &mut ws,
         "points.change",
         &json!({
-            "library":lib,"action":"put","base":1,"id":p_active,"requestId":Uuid::from_u128(7).to_string(),
-            "name":"依赖点","question":"","lit":true,"home":victim,"aliases":[],
-            "bindings":[{"note":victim,"anchor":null,"revision":2}],"references":[]
+            "library":lib,"action":"put","base":1,"id":active,"requestId":Uuid::from_u128(7).to_string(),
+            "name":"依赖点","description":"","binding":{"note":victim,"anchor":null,"revision":2}
         }),
     )?;
-    crate::points::query(
-        &mut ws,
-        "points.change",
-        &json!({
-            "library":lib,"action":"put","base":2,"id":p_merged,"requestId":Uuid::from_u128(8).to_string(),
-            "name":"将合并点","question":"","lit":false,"home":victim,"aliases":[],
-            "bindings":[],"references":[]
-        }),
-    )?;
-    crate::points::query(
-        &mut ws,
-        "points.change",
-        &json!({
-            "library":lib,"action":"put","base":3,"id":p_target,"requestId":Uuid::from_u128(9).to_string(),
-            "name":"目标点","question":"","lit":false,"home":keeper,"aliases":[],
-            "bindings":[],"references":[]
-        }),
-    )?;
-    let merge_info = crate::points::query(
-        &mut ws,
-        "points.preview",
-        &json!({"id":p_merged,"target":p_target}),
-    )?;
-    crate::points::query(
-        &mut ws,
-        "points.change",
-        &json!({
-            "library":lib,"action":"merge","base":4,"id":p_merged,"requestId":Uuid::from_u128(10).to_string(),
-            "target":p_target,"token":merge_info["token"]
-        }),
-    )?;
-
     // Trash child first (so its trashed parent points to victim), then trash victim.
     let del_child = removal(&mut ws, &child, None)?;
     ws.change_tree(command(&ws, 11, del_child)).unwrap();
@@ -562,7 +512,7 @@ fn purge_removes_files_orphan_assets_and_blocks_point_dependencies() -> Checked<
     // Blocked while active point depends on victim.
     let preview = organize::query(&mut ws, "organize.purge", &json!({"id":victim}))?;
     assert!(preview["blocked"].is_string());
-    assert_eq!(preview["blockingPoints"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["blockingPoints"].as_array().unwrap().len(), 1);
     assert_eq!(preview["backlinks"].as_array().unwrap().len(), 1);
     assert_eq!(preview["orphanAssets"], 1);
     let blocked_req = command(
@@ -572,14 +522,13 @@ fn purge_removes_files_orphan_assets_and_blocks_point_dependencies() -> Checked<
     );
     assert!(ws.change_tree(blocked_req).is_err());
 
-    // Unbind active point from victim; merged tombstone still holds home=victim.
+    // The knowledge identity survives as an unbound point.
     crate::points::query(
         &mut ws,
         "points.change",
         &json!({
-            "library":lib,"action":"put","base":5,"id":p_active,"requestId":Uuid::from_u128(14).to_string(),
-            "name":"依赖点","question":"","lit":false,"home":keeper,"aliases":[],
-            "bindings":[],"references":[]
+            "library":lib,"action":"put","base":2,"id":active,"requestId":Uuid::from_u128(14).to_string(),
+            "name":"依赖点","description":"","binding":null
         }),
     )?;
     let ready = organize::query(&mut ws, "organize.purge", &json!({"id":victim}))?;
@@ -595,14 +544,9 @@ fn purge_removes_files_orphan_assets_and_blocks_point_dependencies() -> Checked<
     );
 
     // Files and metadata cleaned up; shared image and trashed child preserved.
-    assert!(
-        !dir.path()
-            .join("notes")
-            .join(format!("{victim}.md"))
-            .exists()
-    );
-    assert!(!dir.path().join("notes/assets").join(&only_img).exists());
-    assert!(dir.path().join("notes/assets").join(&shared_img).exists());
+    assert!(crate::store::document(&ws, &victim).is_err());
+    assert!(!dir.path().join("assets").join(&only_img).exists());
+    assert!(dir.path().join("assets").join(&shared_img).exists());
     assert!(
         ws.db
             .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
@@ -656,32 +600,7 @@ fn purge_removes_files_orphan_assets_and_blocks_point_dependencies() -> Checked<
         let del = removal(&mut ws, id, None)?;
         ws.change_tree(command(&ws, k * 2, del)).unwrap();
         let req = purge_command(&mut ws, k * 2 + 1, id)?;
-        // Unbind p_active & p_target home before purging keeper.
-        if id == keeper {
-            let lib = ws.id.clone();
-            crate::points::query(
-                &mut ws,
-                "points.change",
-                &json!({
-                    "library":lib,"action":"put","base":6,"id":p_active,"requestId":Uuid::from_u128(50).to_string(),
-                    "name":"依赖点","question":"","lit":false,"home":null,"aliases":[],
-                    "bindings":[],"references":[]
-                }),
-            )?;
-            crate::points::query(
-                &mut ws,
-                "points.change",
-                &json!({
-                    "library":lib,"action":"put","base":7,"id":p_target,"requestId":Uuid::from_u128(51).to_string(),
-                    "name":"目标点","question":"","lit":false,"home":null,"aliases":[],
-                    "bindings":[],"references":[]
-                }),
-            )?;
-            let req = purge_command(&mut ws, k * 2 + 1, id)?;
-            ws.change_tree(req).unwrap();
-        } else {
-            ws.change_tree(req).unwrap();
-        }
+        ws.change_tree(req).unwrap();
     }
     drop(ws);
     let mut ws = Workspace::open(dir.path(), None)?;
@@ -697,10 +616,10 @@ fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Check
     use base64::{Engine, engine::general_purpose::STANDARD};
     for phase in [
         "accepted",
-        "md_removed",
         "asset_removed",
         "external",
         "external_image",
+        "hardlink",
         "corrupt",
     ] {
         let dir = tempdir()?;
@@ -718,50 +637,43 @@ fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Check
         ws.change_tree(command(&ws, 3, del)).unwrap();
         let req = purge_command(&mut ws, 4, &victim)?;
         let (receipt, hash) = req.identify(&ws)?;
-        let pending = req.prepare(&ws, &receipt, &hash)?.unwrap();
-        let mut data: Value = serde_json::from_str(&pending)?;
-        if phase == "corrupt" {
-            data[1]["seal"] = json!("bad");
-        }
-        ws.db.execute(
-            "INSERT INTO tree_operations(request,fingerprint,action,note,tree_version,pending)
-            VALUES(?,?,'purge',?,?,?)",
-            params![
-                receipt.request_id,
-                hash,
-                receipt.id,
-                receipt.tree_version,
-                data.to_string()
-            ],
-        )?;
-        let md = dir.path().join("notes").join(format!("{victim}.md"));
-        let img = dir.path().join("notes/assets").join(&image);
+        req.prepare(&ws, &receipt, &hash)?.commit()?;
+        let img = dir.path().join("assets").join(&image);
+        let outside = tempdir()?;
+        let alias = outside.path().join("untouched.gif");
         match phase {
-            "md_removed" => fs::remove_file(&md)?,
-            "asset_removed" => {
-                fs::remove_file(&md)?;
-                fs::remove_file(&img)?;
+            "hardlink" => fs::hard_link(&img, &alias)?,
+            "asset_removed" => fs::remove_file(&img)?,
+            "external" => {
+                ws.db.execute(
+                    "UPDATE notes SET content='edited externally' WHERE id=?",
+                    [&victim],
+                )?;
             }
-            "external" => fs::write(&md, b"edited externally")?,
             "external_image" => fs::write(&img, b"changed image")?,
+            "corrupt" => {
+                ws.db.execute("UPDATE tree_operations SET pending=json_set(pending,'$[1].seal','bad') WHERE request=?",[&receipt.request_id])?;
+            }
             _ => {}
         }
         drop(ws);
-        if matches!(phase, "external" | "external_image" | "corrupt") {
+        if matches!(
+            phase,
+            "external" | "external_image" | "hardlink" | "corrupt"
+        ) {
             assert!(Workspace::open(dir.path(), None).is_err(), "{phase}");
-            assert!(md.exists());
             assert!(img.exists());
-            if phase == "external" {
-                assert_eq!(fs::read(&md)?, b"edited externally");
-            } else if phase == "external_image" {
+            if phase == "hardlink" {
+                assert_eq!(fs::read(&alias)?, bytes);
+            }
+            if phase == "external_image" {
                 assert_eq!(fs::read(&img)?, b"changed image");
-                assert_eq!(fs::read_to_string(&md)?, format!("![图](assets/{image})"));
             }
             continue;
         }
         for _ in 0..2 {
             let mut ws = Workspace::open(dir.path(), None)?;
-            assert!(!md.exists());
+            assert!(crate::store::document(&ws, &victim).is_err());
             assert!(!img.exists());
             assert!(
                 ws.db
@@ -776,131 +688,5 @@ fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Check
             assert_eq!(ws.lookup_tree(&req)?.as_ref(), Some(&receipt));
         }
     }
-    Ok(())
-}
-
-#[test]
-fn islands_pin_unpin_follow_hierarchy_moves_trash_restore_and_purge() -> Checked<()> {
-    let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
-    let root_a = add(&mut ws, 1, None, "数学");
-    let root_b = add(&mut ws, 2, None, "计算机");
-    let child_a = add(&mut ws, 3, Some(&root_a), "数值分析");
-    let grand = add(&mut ws, 4, Some(&child_a), "浮点数");
-
-    let is_island = |ws: &Workspace, id: &str| -> bool {
-        ws.pages()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == id)
-            .unwrap()
-            .island
-    };
-
-    // Depth-3 page cannot be pinned as an island.
-    assert!(
-        ws.change_tree(command(
-            &ws,
-            10,
-            json!({"action":"island","id":grand,"pinned":true})
-        ))
-        .is_err()
-    );
-
-    // Pinning depth-2 page auto-pins its depth-1 parent, and replay is idempotent.
-    let pin_req = command(
-        &ws,
-        11,
-        json!({"action":"island","id":child_a,"pinned":true}),
-    );
-    let pin_replay = serde_json::to_value(&pin_req)?;
-    let receipt = ws.change_tree(pin_req).unwrap();
-    assert_eq!(
-        ws.change_tree(serde_json::from_value(pin_replay)?).unwrap(),
-        receipt
-    );
-    assert!(is_island(&ws, &root_a));
-    assert!(is_island(&ws, &child_a));
-    assert!(!is_island(&ws, &root_b));
-
-    // Moving pinned root_a under root_b makes root_a depth-2 (auto-pins root_b) and clears now-depth-3 child_a.
-    ws.change_tree(command(
-        &ws,
-        12,
-        json!({"action":"move","id":root_a,"parent":root_b,"before":null}),
-    ))
-    .unwrap();
-    assert!(is_island(&ws, &root_b));
-    assert!(is_island(&ws, &root_a));
-    assert!(!is_island(&ws, &child_a));
-
-    // Moving pinned root_a back to root keeps it pinned as a mother island; unpinning root_b clears nothing else.
-    ws.change_tree(command(
-        &ws,
-        13,
-        json!({"action":"move","id":root_a,"parent":null,"before":null}),
-    ))
-    .unwrap();
-    assert!(is_island(&ws, &root_a));
-    assert!(is_island(&ws, &root_b));
-
-    // Pin child_a again, then unpin root_a -> clears root_a AND its active pinned child_a.
-    ws.change_tree(command(
-        &ws,
-        14,
-        json!({"action":"island","id":child_a,"pinned":true}),
-    ))
-    .unwrap();
-    assert!(is_island(&ws, &child_a));
-    ws.change_tree(command(
-        &ws,
-        15,
-        json!({"action":"island","id":root_a,"pinned":false}),
-    ))
-    .unwrap();
-    assert!(!is_island(&ws, &root_a));
-    assert!(!is_island(&ws, &child_a));
-
-    // Pin root_b, move to trash, restore to depth 2 under root_a -> restored as island and auto-pins root_a.
-    let del_b = removal(&mut ws, &root_b, None)?;
-    ws.change_tree(command(&ws, 16, del_b)).unwrap();
-    ws.change_tree(command(
-        &ws,
-        17,
-        json!({"action":"restore","id":root_b,"title":"计算机","parent":root_a}),
-    ))
-    .unwrap();
-    assert!(is_island(&ws, &root_b));
-    assert!(is_island(&ws, &root_a));
-
-    // Move pinned root_b to trash again and restore to depth 3 under child_a -> clears its island flag.
-    let del_b2 = removal(&mut ws, &root_b, None)?;
-    ws.change_tree(command(&ws, 18, del_b2)).unwrap();
-    ws.change_tree(command(
-        &ws,
-        19,
-        json!({"action":"restore","id":root_b,"title":"计算机","parent":child_a}),
-    ))
-    .unwrap();
-    assert!(!is_island(&ws, &root_b));
-
-    // Pinning and purging a page clears map_islands cleanly without FK errors.
-    ws.change_tree(command(
-        &ws,
-        20,
-        json!({"action":"island","id":"scratch","pinned":true}),
-    ))
-    .unwrap();
-    let del_s = removal(&mut ws, "scratch", None)?;
-    ws.change_tree(command(&ws, 21, del_s)).unwrap();
-    let purge_s = purge_command(&mut ws, 22, "scratch")?;
-    ws.change_tree(purge_s).unwrap();
-    assert!(
-        !ws.db
-            .prepare("SELECT 1 FROM map_islands WHERE note='scratch'")?
-            .exists([])?
-    );
-    drop(ws);
-    Workspace::open(dir.path(), None)?;
     Ok(())
 }

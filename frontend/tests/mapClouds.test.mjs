@@ -6,7 +6,7 @@ import { shorelines } from '../src/mapClouds.ts'
 function sample(sizes) {
   const tree={path:note=>note.split('/').map(id=>({id,title:id}))}
   const points=sizes.flatMap((count,i)=>Array.from({length:count},(_,j)=>({
-    id:i+'-'+j,home:'science/group'+i,bindings:[],references:[],
+    id:i+'-'+j,binding:{note:'science/group'+i,state:'ok'},references:[],
   })))
   return layoutPoints(points,tree)
 }
@@ -68,11 +68,11 @@ test('clouds: each subdomain stays mostly within its parent, including small out
   }
 })
 
-test('clouds: mother islands enclose root-direct points and pinned empty islands produce valid shorelines',()=>{
+test('clouds: mother islands enclose root-direct points and empty islands produce valid shorelines',()=>{
   const pages=[
-    {id:'physics',title:'物理',parent:null,position:1,revision:1,island:true},
-    {id:'mechanics',title:'力学',parent:'physics',position:1,revision:1,island:true},
-    {id:'emptyRoot',title:'空白领域',parent:null,position:2,revision:1,island:true},
+    {id:'physics',title:'物理',parent:null,position:1,revision:1},
+    {id:'mechanics',title:'力学',parent:'physics',position:1,revision:1},
+    {id:'emptyRoot',title:'空白领域',parent:null,position:2,revision:1},
   ]
   const byId=new Map(pages.map(p=>[p.id,p]))
   const tree={
@@ -85,9 +85,9 @@ test('clouds: mother islands enclose root-direct points and pinned empty islands
     },
   }
   const points=[
-    {id:'root1',home:'physics',bindings:[],references:[]},
-    {id:'root2',home:'physics',bindings:[],references:[]},
-    {id:'sub1',home:'mechanics',bindings:[],references:[]},
+    {id:'root1',binding:{note:'physics',state:'ok'},references:[]},
+    {id:'root2',binding:{note:'physics',state:'ok'},references:[]},
+    {id:'sub1',binding:{note:'mechanics',state:'ok'},references:[]},
   ]
   const layout=layoutPoints(points,tree)
   const result=shorelines(layout)

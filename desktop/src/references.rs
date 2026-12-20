@@ -6,16 +6,14 @@ use crate::files::{Checked, digest, valid_id, valid_image_name};
 use crate::{points, store, workspace::Workspace};
 use anchors::valid_anchor;
 pub(crate) use anchors::{
-    Edit, apply, bind, binding, choices, extraction, lf, restore, search_sections, verify_ranges,
+    BindingPage, Edit, apply, bind, binding, choices, extraction, lf, restore, search_sections,
+    verify_ranges,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[cfg(test)]
 #[path = "references_tests.rs"]
@@ -36,6 +34,13 @@ pub(crate) const SCHEMA: &str = "
     );
     CREATE INDEX outbound ON note_links(source);
     CREATE INDEX inbound ON note_links(target);
+    CREATE TABLE point_references(
+        note TEXT NOT NULL REFERENCES notes(id),
+        from_id TEXT NOT NULL, to_id TEXT NOT NULL, line INTEGER NOT NULL, embed INTEGER NOT NULL
+    );
+    CREATE INDEX by_page ON point_references(note);
+    CREATE INDEX by_origin ON point_references(from_id);
+    CREATE INDEX by_destination ON point_references(to_id);
     CREATE TABLE link_index(
         source TEXT PRIMARY KEY NOT NULL REFERENCES notes(id),
         digest TEXT NOT NULL, total INTEGER NOT NULL
@@ -51,7 +56,7 @@ pub(crate) fn active(db: &Connection, id: &str) -> Checked<i64> {
     .ok_or_else(|| "找不到这篇笔记，或页面已移入回收站".into())
 }
 
-fn target(url: &str) -> Option<(&str, Option<&str>)> {
+pub(crate) fn target(url: &str) -> Option<(&str, Option<&str>)> {
     let (page, anchor) = match url.split_once("#mc-") {
         Some((page, key)) if valid_anchor(key) => (page, Some(key)),
         Some(_) => return None,
@@ -69,16 +74,47 @@ struct Link {
     line: usize,
 }
 
-fn markdown(text: &str) -> impl Iterator<Item = (Event<'_>, std::ops::Range<usize>)> {
+pub(crate) fn markdown(text: &str) -> impl Iterator<Item = (Event<'_>, std::ops::Range<usize>)> {
     let options = Options::ENABLE_MATH | Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
     Parser::new_ext(text, options).into_offset_iter()
 }
 
-fn occurrences(text: &str) -> Vec<Link> {
-    if !text.contains(".md") {
-        return vec![];
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Citation {
+    pub from: String,
+    pub target: String,
+    pub line: usize,
+    pub embed: bool,
+}
+
+struct Occurrences {
+    pages: Vec<Link>,
+    citations: Vec<Citation>,
+}
+
+pub(crate) fn embedded(text: &str, range: &std::ops::Range<usize>, title: &str) -> bool {
+    title == "mc:embed"
+        && text[range.clone()].ends_with(" \"mc:embed\")")
+        && matches!(
+            text[..range.start].rsplit('\n').next(),
+            Some("" | " " | "  " | "   ")
+        )
+        && text[range.end..]
+            .split('\n')
+            .next()
+            .is_some_and(|s| s.trim().is_empty())
+}
+
+// Parse actual inline links in the full document. Looking at a line in
+// isolation would incorrectly count sample syntax inside a code fence.
+fn occurrences(text: &str) -> Occurrences {
+    let mut links = Occurrences {
+        pages: vec![],
+        citations: vec![],
+    };
+    if !text.contains(".md") && !text.contains("mc:") {
+        return links;
     }
-    let mut result = vec![];
     let mut line = 0;
     let mut previous = 0;
     for (event, range) in markdown(text) {
@@ -91,37 +127,41 @@ fn occurrences(text: &str) -> Vec<Link> {
         else {
             continue;
         };
-        let Some((id, anchor)) = target(&dest_url) else {
-            continue;
-        };
-        let raw = &text[range.clone()];
-        if raw.contains('\n') {
+        if text[range.clone()].contains('\n') {
             continue;
         }
         line += text[previous..range.start].matches('\n').count();
         previous = range.start;
-        let embed = title.as_ref() == "mc:embed"
-            && raw.ends_with(" \"mc:embed\")")
-            && matches!(
-                text[..range.start].rsplit('\n').next(),
-                Some("" | " " | "  " | "   ")
-            )
-            && text[range.end..]
-                .split('\n')
-                .next()
-                .is_some_and(|s| s.trim().is_empty());
-        result.push(Link {
-            note: id.to_owned(),
-            anchor: anchor.map(str::to_owned),
-            embed,
-            line,
-        })
+        let embed = embedded(text, &range, &title);
+        if let Some((id, anchor)) = target(&dest_url) {
+            links.pages.push(Link {
+                note: id.to_owned(),
+                anchor: anchor.map(str::to_owned),
+                embed,
+                line,
+            });
+        } else if let Some((from, to)) = points::parse_target(&dest_url) {
+            links.citations.push(Citation {
+                from: from.to_owned(),
+                target: to.to_owned(),
+                line,
+                embed,
+            });
+        }
     }
-    result
+    links
+}
+
+pub(crate) fn citations(text: &str) -> Vec<Citation> {
+    if !text.contains("mc:") {
+        return vec![];
+    }
+    occurrences(&lf(text)).citations
 }
 
 pub(crate) fn links(text: &str) -> Vec<Value> {
     occurrences(&lf(text))
+        .pages
         .into_iter()
         .map(|l| {
             json!({
@@ -133,49 +173,61 @@ pub(crate) fn links(text: &str) -> Vec<Value> {
 
 pub(crate) fn reindex(db: &Connection, id: &str, text: &str) -> Checked<()> {
     db.execute("DELETE FROM note_links WHERE source=?", [id])?;
+    db.execute("DELETE FROM point_references WHERE note=?", [id])?;
     let links = occurrences(&lf(text));
-    let mut insert =
-        db.prepare("INSERT INTO note_links(source,target,line,anchor,embed) VALUES(?,?,?,?,?)")?;
-    for link in &links {
+    let mut insert = db.prepare_cached(
+        "INSERT INTO note_links(source,target,line,anchor,embed) VALUES(?,?,?,?,?)",
+    )?;
+    for link in &links.pages {
         insert.execute(params![id, link.note, link.line, link.anchor, link.embed])?;
+    }
+    let mut cite = db.prepare_cached(
+        "INSERT INTO point_references(note,from_id,to_id,line,embed) VALUES(?,?,?,?,?)",
+    )?;
+    for item in &links.citations {
+        cite.execute(params![id, item.from, item.target, item.line, item.embed])?;
     }
     db.execute(
         "INSERT OR REPLACE INTO link_index(source,digest,total) VALUES(?,?,?)",
-        params![id, digest(text.as_bytes()), links.len()],
+        params![
+            id,
+            digest(text.as_bytes()),
+            links.pages.len() + links.citations.len()
+        ],
     )?;
     Ok(())
 }
 
-pub(crate) fn rebuild(db: &Connection, root: &Path) -> Checked<()> {
+pub(crate) fn rebuild(db: &Connection) -> Checked<()> {
     let mut notes = db.prepare("SELECT id FROM notes")?;
     for row in notes.query_map([], |r| r.get::<_, String>(0))? {
         let id = row?;
-        let (_, text) = store::document_at(db, root, &id)?;
+        let (_, text) = store::document_at(db, &id)?;
         reindex(db, &id, &text)?;
     }
     Ok(())
 }
 
 pub(crate) fn stale(db: &Connection) -> Checked<bool> {
-    // An empty, newly created file has no links and needs no index row.
-    // Reject stale or partial projections rather than reporting zero impact.
+    // A new empty page needs no index row. Count both projections before
+    // trusting a negative result (e.g. "no references to this page").
     Ok(db
         .prepare(
             "SELECT 1 FROM notes n LEFT JOIN link_index x ON x.source=n.id
         WHERE n.digest<>coalesce(x.digest,?) OR
-        coalesce(x.total,0)<>(SELECT count(*) FROM note_links l WHERE l.source=n.id)",
+        coalesce(x.total,0)<>(SELECT count(*) FROM note_links l WHERE l.source=n.id)
+                            +(SELECT count(*) FROM point_references r WHERE r.note=n.id)",
         )?
         .exists([digest(b"")])?)
 }
 
-// On open the caller already has the verified source. Checking row contents
-// here catches substitutions that the cheaper digest/count guard cannot see.
 pub(crate) fn projection_matches(db: &Connection, id: &str, text: &str) -> Checked<bool> {
+    let expected = occurrences(&lf(text));
     let mut stmt = db.prepare_cached(
         "SELECT target,line,anchor,embed FROM note_links WHERE source=? ORDER BY rowid",
     )?;
     let mut rows = stmt.query([id])?;
-    for link in occurrences(&lf(text)) {
+    for link in expected.pages {
         let Some(row) = rows.next()? else {
             return Ok(false);
         };
@@ -187,9 +239,27 @@ pub(crate) fn projection_matches(db: &Connection, id: &str, text: &str) -> Check
             return Ok(false);
         }
     }
+    if rows.next()?.is_some() {
+        return Ok(false);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT from_id,to_id,line,embed FROM point_references WHERE note=? ORDER BY rowid",
+    )?;
+    let mut rows = stmt.query([id])?;
+    for item in expected.citations {
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        if row.get::<_, String>(0)? != item.from
+            || row.get::<_, String>(1)? != item.target
+            || row.get::<_, usize>(2)? != item.line
+            || row.get::<_, bool>(3)? != item.embed
+        {
+            return Ok(false);
+        }
+    }
     Ok(rows.next()?.is_none())
 }
-
 pub(crate) fn incoming_any(db: &Connection, id: &str) -> Checked<Vec<Value>> {
     if stale(db)? {
         return Err("反链索引不完整，请先重建索引".into());
@@ -223,7 +293,7 @@ fn check_new_links(db: &Connection, old: &str, new: &str, damaged: &BTreeSet<&st
     // Moving an existing broken link is allowed, adding another copy isn't.
     let mut counts = BTreeMap::<_, i64>::new();
     for (text, step) in [(old, -1), (new, 1)] {
-        for mut link in occurrences(&lf(text)) {
+        for mut link in occurrences(&lf(text)).pages {
             link.line = 0;
             *counts.entry(link).or_default() += step;
         }
@@ -253,6 +323,160 @@ fn check_new_links(db: &Connection, old: &str, new: &str, damaged: &BTreeSet<&st
     Ok(())
 }
 
+// A new knowledge reference needs an existing end point (including a
+// grey one) and one explicit origin which covers this occurrence in the
+// *new* document. Invalid old entries may be kept for manual repair.
+fn check_citations(
+    db: &Connection,
+    id: &str,
+    old: &str,
+    new: &str,
+    changes: &mut [Value],
+) -> Checked<BTreeSet<String>> {
+    let mut displaced = BTreeSet::new();
+    if !new.contains("mc:") {
+        return Ok(displaced);
+    }
+    let current = citations(new);
+    if current.is_empty() {
+        return Ok(displaced);
+    }
+    let mut previous = BTreeMap::<_, Vec<usize>>::new();
+    for link in citations(old) {
+        previous
+            .entry((link.from, link.target, link.embed))
+            .or_default()
+            .push(link.line);
+    }
+    let mut groups = BTreeMap::<_, Vec<usize>>::new();
+    for link in current {
+        groups
+            .entry((link.from, link.target, link.embed))
+            .or_default()
+            .push(link.line);
+    }
+    let lines = lf(new);
+    let lines: Vec<_> = lines.split('\n').collect();
+    let mut source = db.prepare(
+        "SELECT p.anchor,a.start,a.end,a.state
+         FROM points f JOIN points p ON p.id=coalesce(f.merged_into,f.id)
+         LEFT JOIN anchors a ON a.id=p.anchor AND a.note=p.note
+         WHERE f.id=? AND p.note=?",
+    )?;
+    let updated: HashMap<_, _> = changes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c[0].as_str().map(|s| (s.to_owned(), i)))
+        .collect();
+    struct Check {
+        from: String,
+        occurrences: Vec<usize>,
+        increased: bool,
+        was_invalid: usize,
+        new_embeds: usize,
+    }
+    let mut by_anchor = BTreeMap::<usize, Vec<Check>>::new();
+    for ((from, to, embed), occurrences) in groups {
+        let before = previous
+            .remove(&(from.clone(), to.clone(), embed))
+            .unwrap_or_default();
+        let added = occurrences.len().saturating_sub(before.len());
+        if added > 0 && points::resolve(db, &to)?.is_none() {
+            return Err("新增知识引用的终点不存在，请重新选择".into());
+        }
+        let Some((anchor, start, end, state)) = source
+            .query_row(params![from, id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<usize>>(1)?,
+                    r.get::<_, Option<usize>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .optional()?
+        else {
+            if added > 0 {
+                return Err("新增知识引用不在起点原文内，请重新选择起点或移除引用".into());
+            }
+            continue;
+        };
+        let Some(anchor) = anchor else { continue }; // whole page
+        let Some(&at) = updated.get(&anchor) else {
+            if added > 0 {
+                return Err("知识引用起点待定位，请先重新绑定原文".into());
+            }
+            continue;
+        };
+        let was_invalid = before
+            .iter()
+            .filter(|line| {
+                state.as_deref() != Some("ok")
+                    || !(start.unwrap_or(0)..end.unwrap_or(0)).contains(*line)
+            })
+            .count();
+        by_anchor.entry(at).or_default().push(Check {
+            from,
+            occurrences,
+            increased: added > 0,
+            was_invalid,
+            new_embeds: if embed { added } else { 0 },
+        });
+    }
+    for (at, mut checks) in by_anchor {
+        let item = &mut changes[at];
+        let (mut left, mut right) = (
+            item[2].as_u64().ok_or("知识定位无效")? as usize,
+            item[3].as_u64().ok_or("知识定位无效")? as usize,
+        );
+        let ok = item[1] == "ok";
+        // Consume new standalone embeds outward in document order, not by
+        // destination ID. Never cross unrelated text or another origin.
+        if ok {
+            let mut adjacent = BTreeMap::new();
+            for (i, check) in checks.iter().enumerate() {
+                if check.new_embeds > 0 {
+                    adjacent.extend(check.occurrences.iter().map(|&line| (line, i)));
+                }
+            }
+            for (&line, &i) in adjacent.range(right..) {
+                if checks[i].new_embeds == 0
+                    || lines[right..line].iter().any(|s| !s.trim().is_empty())
+                {
+                    break;
+                }
+                right = line + 1;
+                checks[i].new_embeds -= 1;
+            }
+            for (&line, &i) in adjacent.range(..left).rev() {
+                if checks[i].new_embeds == 0
+                    || lines[line + 1..left].iter().any(|s| !s.trim().is_empty())
+                {
+                    break;
+                }
+                left = line;
+                checks[i].new_embeds -= 1;
+            }
+            item[2] = json!(left);
+            item[3] = json!(right);
+        }
+        for check in checks {
+            let invalid = check
+                .occurrences
+                .iter()
+                .filter(|line| !ok || !(left..right).contains(*line))
+                .count();
+            if invalid > check.was_invalid && check.increased {
+                return Err("新增知识引用不在起点原文内，请重新选择起点或移除引用".into());
+            }
+            if invalid > check.was_invalid
+                && let Some(key) = points::resolve(db, &check.from)?
+            {
+                displaced.insert(key);
+            }
+        }
+    }
+    Ok(displaced)
+}
 pub(crate) fn save_plan(
     db: &Connection,
     id: &str,
@@ -261,7 +485,8 @@ pub(crate) fn save_plan(
     edits: Option<&[Edit]>,
     confirmation: Option<&str>,
 ) -> Checked<Value> {
-    let changes = anchors::plan(db, id, old, new, edits)?;
+    let mut changes = anchors::plan(db, id, old, new, edits)?;
+    let displaced = check_citations(db, id, old, new, &mut changes)?;
     let damaged: BTreeSet<_> = changes
         .iter()
         .filter(|item| item[1] != "ok")
@@ -269,12 +494,14 @@ pub(crate) fn save_plan(
         .collect();
     check_new_links(db, old, new, &damaged)?;
     let cleared = !old.trim().is_empty() && new.trim().is_empty();
-    if cleared || !damaged.is_empty() {
+    if cleared || !damaged.is_empty() || !displaced.is_empty() {
         let items: Vec<_> = backlinks(db, id)?
             .into_iter()
             .filter(|item| {
-                if item["home"] == true {
-                    return false;
+                if item["point"] == true
+                    && item["id"].as_str().is_some_and(|p| displaced.contains(p))
+                {
+                    return true;
                 }
                 match item["anchor"].as_str() {
                     Some(key) => damaged.contains(key),
@@ -317,17 +544,7 @@ fn image(ws: &Workspace, name: &str) -> Checked<Vec<u8>> {
     if !valid_image_name(name) || !store::registered(ws, name)? {
         return Err("图片不属于当前库".into());
     }
-    store::read_image(&ws.root.join("notes/assets").join(name), name)
-}
-
-struct Expansion<'a> {
-    ws: &'a Workspace,
-    path: Vec<(String, Option<String>)>,
-    nodes: usize,
-    remaining: usize,
-    checked: BTreeSet<String>,
-    text: String,
-    expected: Vec<ImageUse>,
+    store::read_image(&ws.root.join("assets").join(name), name)
 }
 
 // Keep each byte offset, not just the set of files: losing one of two
@@ -357,182 +574,138 @@ pub(crate) fn image_uses(text: &str) -> Vec<ImageUse> {
     uses
 }
 
-impl Expansion<'_> {
-    fn expand(&mut self, id: &str, anchor: Option<&str>) -> Checked<Value> {
-        let mut source = json!({"id":id,"title":id,"anchor":anchor,"start":null,"end":null,
-                              "state":"ok","parts":[],"token":null});
-        let key = (id.to_owned(), anchor.map(str::to_owned));
-        self.nodes += 1;
-        if self.path.len() >= 8 || self.nodes > 64 {
-            source["state"] = json!("limit");
-        } else if self.path.contains(&key) {
-            source["state"] = json!("cycle");
-        } else {
-            self.path.push(key);
-            self.populate(id, anchor, &mut source)?;
-            self.path.pop();
-        }
-        Ok(source)
-    }
-
-    fn populate(&mut self, id: &str, anchor: Option<&str>, source: &mut Value) -> Checked<()> {
-        let db = &self.ws.db;
-        if !db
-            .prepare("SELECT 1 FROM notes WHERE id=? AND deleted_at IS NULL")?
-            .exists([id])?
-        {
-            source["state"] = json!("missing");
-            return Ok(());
-        }
-        let Ok((_, text)) = store::document(self.ws, id) else {
-            source["state"] = json!("incomplete");
-            return Ok(());
-        };
-        let text = lf(&text);
-        let position = binding(db, id, anchor, &text)?;
-        source["title"] = position["title"].clone();
-        source["revision"] = position["revision"].clone();
-        if position["state"] != "ok" {
-            source["state"] = if anchor.is_some() {
-                position["state"].clone()
-            } else {
-                json!("incomplete")
-            };
-            return Ok(());
-        }
-        let start = position["start"].as_u64().ok_or("缺少定位起点")? as usize;
-        let end = position["end"].as_u64().ok_or("缺少定位终点")? as usize;
-        source["start"] = json!(start);
-        source["end"] = json!(end);
-        let mut breaks = text.match_indices('\n');
-        let low = if start == 0 {
-            0
-        } else {
-            breaks.nth(start - 1).ok_or("范围超出正文")?.0 + 1
-        };
-        let high = breaks.nth(end - start - 1).map_or(text.len(), |(i, _)| i);
-        let body = &text[low..high];
-        let Some(remaining) = self.remaining.checked_sub(body.chars().count()) else {
-            self.remaining = 0;
-            source["state"] = json!("limit");
-            return Ok(());
-        };
-        self.remaining = remaining;
-        if body.trim().is_empty() {
-            source["state"] = json!("incomplete");
-            return Ok(());
-        }
-        let mut images = image_uses(&text);
-        if body.len() != text.len() {
-            images.retain_mut(|(at, _)| {
-                if !(low..high).contains(at) {
-                    return false;
-                }
-                *at -= low;
-                true
-            });
-            // Definitions outside the excerpt are not part of the copy.
-            if images != image_uses(body) {
-                source["state"] = json!("incomplete");
-            }
-        }
-        if images.iter().any(|(_, name)| {
-            name.as_ref().is_none_or(|name| {
-                self.checked.insert(name.clone()) && image(self.ws, name).is_err()
-            })
-        }) {
-            source["state"] = json!("incomplete")
-        }
-        let mut images = images.into_iter().peekable();
-        let mut parts = vec![];
-        let mut cursor = 0;
-        // Parse the entire revision; an excerpt may start inside a comment.
-        let starts: Vec<_> = std::iter::once(0)
-            .chain(body.match_indices('\n').map(|(i, _)| i + 1))
-            .collect();
-        for link in occurrences(&text)
-            .into_iter()
-            .filter(|l| l.embed && start <= l.line && l.line < end)
-        {
-            let line = link.line - start;
-            let at = starts[line];
-            self.append(&mut parts, &body[cursor..at], cursor, &mut images);
-            // Only replace the link line itself, preserving both separators.
-            cursor = starts.get(line + 1).map_or(body.len(), |next| next - 1);
-            if images.peek().is_some_and(|(pos, _)| *pos < cursor) {
-                source["state"] = json!("incomplete");
-                return Ok(());
-            }
-            let child = self.expand(&link.note, link.anchor.as_deref())?;
-            if child["state"] != "ok" {
-                source["state"] = json!("incomplete")
-            }
-            parts.push(json!({"embed":child}));
-            if self.nodes > 64 || (self.remaining == 0 && cursor < body.len()) {
-                source["state"] = json!("incomplete");
-                source["parts"] = Value::Array(parts);
-                return Ok(());
-            }
-        }
-        self.append(&mut parts, &body[cursor..], cursor, &mut images);
-        source["parts"] = Value::Array(parts);
-        Ok(())
-    }
-
-    // Translate source offsets as chunks and nested expansions are assembled.
-    fn append(
-        &mut self,
-        parts: &mut Vec<Value>,
-        chunk: &str,
-        start: usize,
-        images: &mut std::iter::Peekable<impl Iterator<Item = ImageUse>>,
-    ) {
-        if chunk.is_empty() {
-            return;
-        }
-        while let Some((at, name)) = images.next_if(|(at, _)| *at < start + chunk.len()) {
-            self.expected.push((self.text.len() + (at - start), name));
-        }
-        self.text.push_str(chunk);
-        parts.push(json!({"text":chunk}));
-    }
-}
-
+// Embed exactly one source. Nested entries remain links; neither preview nor
+// conversion recursively reads their Markdown or expands a citation cycle.
 fn preview(ws: &Workspace, id: &str, args: &Value, detach: bool) -> Checked<Value> {
     let anchor = match &args["anchor"] {
         Value::Null => None,
         Value::String(key) if valid_anchor(key) => Some(key.as_str()),
         _ => return Err("锚点标识无效".into()),
     };
-    let mut expansion = Expansion {
-        ws,
-        path: vec![],
-        nodes: 0,
-        remaining: 512_000,
-        checked: BTreeSet::new(),
-        text: String::new(),
-        expected: Vec::new(),
-    };
-    let mut node = expansion.expand(id, anchor)?;
-    let text = expansion.text;
-    if node["state"] == "ok" {
-        if occurrences(&text).iter().any(|link| link.embed)
-            || image_uses(&text) != expansion.expected
-        {
-            node["state"] = json!("incomplete")
-        } else {
-            node["token"] = json!(digest(&serde_json::to_vec(&(&ws.id, &node))?));
+    let db = &ws.db;
+    let mut source = json!({"id":id,"title":id,"anchor":anchor,"start":null,"end":null,
+        "state":"missing","parts":[],"token":null});
+    let mut detached = None;
+    if db
+        .prepare("SELECT 1 FROM notes WHERE id=? AND deleted_at IS NULL")?
+        .exists([id])?
+    {
+        let (_, text) = store::document(ws, id)?;
+        let text = lf(&text);
+        let pos = binding(db, id, anchor, &text)?;
+        for k in ["title", "revision", "state", "start", "end"] {
+            source[k] = pos[k].clone();
+        }
+        if pos["state"] == "ok" {
+            let start = pos["start"].as_u64().ok_or("缺少定位起点")? as usize;
+            let end = pos["end"].as_u64().ok_or("缺少定位终点")? as usize;
+            let mut breaks = text.match_indices('\n');
+            let low = if start == 0 {
+                0
+            } else {
+                breaks.nth(start - 1).ok_or("范围超出正文")?.0 + 1
+            };
+            let high = breaks.nth(end - start - 1).map_or(text.len(), |(i, _)| i);
+            let body = &text[low..high];
+            if body.chars().count() > 512_000 {
+                source["state"] = json!("limit");
+            } else {
+                source["parts"] = json!([{"text":body}]);
+                let mut images = image_uses(&text);
+                images.retain_mut(|(at, _)| {
+                    if !(low..high).contains(at) {
+                        return false;
+                    }
+                    *at -= low;
+                    true
+                });
+                let mut checked = BTreeSet::new();
+                let incomplete = images != image_uses(body)
+                    || images.iter().any(|(_, name)| {
+                        name.as_ref().is_none_or(|name| {
+                            checked.insert(name.clone()) && image(ws, name).is_err()
+                        })
+                    });
+                if !incomplete
+                    && let Ok(converted) = standalone(db, body)
+                    && image_uses(&converted)
+                        .into_iter()
+                        .map(|(_, name)| name)
+                        .eq(images.into_iter().map(|(_, name)| name))
+                {
+                    source["token"] =
+                        json!(digest(&serde_json::to_vec(&(&ws.id, &source, &converted))?));
+                    detached = Some(converted);
+                } else {
+                    source["state"] = json!("incomplete")
+                }
+            }
+        } else if anchor.is_none() {
+            source["state"] = json!("incomplete");
         }
     }
     if !detach {
-        return Ok(node);
+        return Ok(source);
     }
-    if node["token"].is_null() || node["token"] != args["token"] {
+    if source["token"].is_null() || source["token"] != args["token"] {
         return Err("预览不完整或来源已变化，请重新核对".into());
     }
-    Ok(json!({"text":text}))
+    Ok(json!({"text":detached.ok_or("缺少转写内容")?}))
 }
 
+// A point's origin belongs to the source, not the page receiving the copy.
+// Convert managed citations to ordinary page links where possible; without
+// an active, resolved page keep their readable label as text.
+fn standalone(db: &Connection, body: &str) -> Checked<String> {
+    let mut out = String::new();
+    let mut copied = 0;
+    for (event, range) in markdown(body) {
+        let Event::Start(Tag::Link {
+            link_type: LinkType::Inline,
+            dest_url,
+            title,
+            ..
+        }) = event
+        else {
+            continue;
+        };
+        let raw = &body[range.clone()];
+        if raw.contains('\n') {
+            continue;
+        }
+        let page = target(&dest_url);
+        let knowledge = points::parse_target(&dest_url);
+        if knowledge.is_none() && !(page.is_some() && embedded(body, &range, &title)) {
+            continue;
+        }
+        let (label, _) = raw.rsplit_once("](").ok_or("引用文字格式无效")?;
+        out.push_str(&body[copied..range.start]);
+        let mut href = page.map(|_| dest_url.to_string());
+        if let Some((_, target)) = knowledge {
+            href=db.query_row(
+                "SELECT p.note,p.anchor FROM points t JOIN points p ON p.id=coalesce(t.merged_into,t.id)
+                 JOIN notes n ON n.id=p.note LEFT JOIN anchors a ON a.id=p.anchor
+                 WHERE t.id=? AND n.deleted_at IS NULL
+                 AND (p.anchor IS NULL OR (a.note=p.note AND a.state='ok' AND a.revision=n.revision))",
+                [target],|r|{
+                    let note:String=r.get(0)?;
+                    let anchor:Option<String>=r.get(1)?;
+                    Ok(match anchor{Some(key)=>format!("{note}.md#mc-{key}"),None=>format!("{note}.md")})
+                }).optional()?
+        }
+        if let Some(url) = href {
+            out.push_str(&format!("{label}]({url})"))
+        } else {
+            out.push_str(label.strip_prefix('[').ok_or("引用文字格式无效")?)
+        }
+        copied = range.end;
+    }
+    out.push_str(&body[copied..]);
+    if !citations(&out).is_empty() || occurrences(&out).pages.iter().any(|l| l.embed) {
+        return Err("引用内存在无法转写的入口".into());
+    }
+    Ok(out)
+}
 pub fn query(ws: &Workspace, op: &str, args: &Value) -> Checked<Value> {
     if op == "image" {
         let name = args["name"].as_str().ok_or("请指定受管图片")?;

@@ -3,10 +3,10 @@
 use crate::{
     archive::{self, Info},
     files::{
-        Checked, IMAGE_LIMIT, TEXT_LIMIT, check_dirs, check_image, checked, digest, read_file,
-        sync_dir, valid_id, valid_image_name,
+        Checked, IMAGE_LIMIT, check_dirs, check_image, checked, read_file, sync_dir, valid_id,
+        valid_image_name,
     },
-    references,
+    store,
     workspace::{self, Workspace},
 };
 use rusqlite::{Connection, params};
@@ -237,87 +237,38 @@ fn pages(db: &Connection) -> Checked<HashMap<String, (i64, String)>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-enum FileChange {
-    Write {
-        name: String,
-        image: bool,
-        old: Option<String>,
-        new: String,
-    },
-    Delete {
-        name: String,
-        image: bool,
-        expected: String,
-    },
+enum ImageChange {
+    Write(String),
+    Delete(String),
 }
 
-impl FileChange {
+impl ImageChange {
     fn apply(&self, ws: &Workspace, src: &Path) -> Checked<()> {
+        let parent = ws.root.join("assets");
+        check_dirs(&parent)?;
         match self {
-            FileChange::Write {
-                name,
-                image,
-                old,
-                new,
-            } => {
-                let (input, parent, limit) = if *image {
-                    (
-                        src.join("assets"),
-                        ws.root.join("notes/assets"),
-                        IMAGE_LIMIT,
-                    )
-                } else {
-                    (src.join("notes"), ws.root.join("notes"), TEXT_LIMIT)
-                };
-                check_dirs(&parent)?;
+            Self::Write(name) => {
+                let input = src.join("assets");
                 check_dirs(&input)?;
-                let bytes = read_file(&input.join(name), limit)?;
-                if digest(&bytes) != *new {
-                    return Err("接收暂存文件已改变".into());
-                }
-                let target = parent.join(name);
+                let bytes = store::read_image(&input.join(name), name)?;
                 let mut part = Builder::new()
                     .prefix(".mycloud-receive-")
                     .rand_bytes(16)
                     .tempfile_in(&parent)?;
                 part.write_all(&bytes)?;
                 part.as_file().sync_all()?;
-                if let Some(old) = old {
-                    if digest(&read_file(&target, limit)?) != *old {
-                        return Err("原文已变化，未覆盖".into());
-                    }
-                    part.persist(&target).map_err(|e| e.error)?;
-                } else {
-                    part.persist_noclobber(&target).map_err(|e| e.error)?;
-                }
-                sync_dir(&parent)?;
-                Ok(())
+                part.persist_noclobber(parent.join(name))
+                    .map_err(|e| e.error)?;
             }
-            FileChange::Delete {
-                name,
-                image,
-                expected,
-            } => {
-                let (parent, limit) = if *image {
-                    (ws.root.join("notes/assets"), IMAGE_LIMIT)
-                } else {
-                    (ws.root.join("notes"), TEXT_LIMIT)
-                };
-                check_dirs(&parent)?;
-                let target = parent.join(name);
-                if checked(&target, false)? {
-                    let bytes = read_file(&target, limit)?;
-                    if *image {
-                        check_image(name, &bytes)?;
-                    } else if digest(&bytes) != *expected {
-                        return Err("原文已变化，未覆盖".into());
-                    }
-                    fs::remove_file(&target)?;
-                    sync_dir(&parent)?;
+            Self::Delete(name) => {
+                let path = parent.join(name);
+                if checked(&path, false)? {
+                    store::read_image(&path, name)?;
+                    fs::remove_file(path)?;
                 }
-                Ok(())
             }
         }
+        sync_dir(&parent)
     }
 }
 
@@ -362,7 +313,7 @@ pub(crate) fn check_totals(next: &Connection, base: &Checkpoint) -> Checked<()> 
 
 // An interrupted publish may expose a mixture of expected old and new bytes.
 // Never accept a third version, an unregistered collision, or a missing original.
-fn plan(ws: &Workspace, next: &Connection, resuming: bool) -> Checked<Vec<FileChange>> {
+fn plan(ws: &Workspace, next: &Connection, resuming: bool) -> Checked<Vec<ImageChange>> {
     let old = versions(&ws.db)?;
     let new = versions(next)?;
     if old.0 > new.0 || old.1 > new.1 {
@@ -425,14 +376,10 @@ fn plan(ws: &Workspace, next: &Connection, resuming: bool) -> Checked<Vec<FileCh
         if !valid_image_name(name) {
             return Err("附件名无效".into());
         }
-        let path = ws.root.join("notes/assets").join(name);
+        let path = ws.root.join("assets").join(name);
         if checked(&path, false)? {
             check_image(name, &read_file(&path, IMAGE_LIMIT)?)?;
-            changes.push(FileChange::Delete {
-                image: true,
-                expected: name[..64].to_owned(),
-                name: name.clone(),
-            });
+            changes.push(ImageChange::Delete(name.clone()));
         } else if !resuming {
             return Err("本机附件丢失，接收已暂停".into());
         }
@@ -441,18 +388,13 @@ fn plan(ws: &Workspace, next: &Connection, resuming: bool) -> Checked<Vec<FileCh
         if !valid_image_name(&name) {
             return Err("附件名无效".into());
         }
-        let path = ws.root.join("notes/assets").join(&name);
+        let path = ws.root.join("assets").join(&name);
         if existing.contains(&name) || resuming && checked(&path, false)? {
             check_image(&name, &read_file(&path, IMAGE_LIMIT)?)?;
         } else if checked(&path, false)? {
             return Err("新附件路径已被占用".into());
         } else {
-            changes.push(FileChange::Write {
-                image: true,
-                new: name[..64].to_owned(),
-                name,
-                old: None,
-            });
+            changes.push(ImageChange::Write(name));
         }
     }
     let mut old = pages(&ws.db)?;
@@ -460,55 +402,23 @@ fn plan(ws: &Workspace, next: &Connection, resuming: bool) -> Checked<Vec<FileCh
         if !valid_id(&id) {
             return Err("页面标识无效".into());
         }
-        let name = format!("{id}.md");
-        let path = ws.root.join("notes").join(&name);
-        let previous = old.remove(&id);
-        if let Some((rev, hash)) = &previous
-            && (*rev > revision || *rev == revision && hash != &new)
+        if let Some((rev, hash)) = old.remove(&id)
+            && (rev > revision || rev == revision && hash != new)
         {
             return Err("远端修订回退或同一修订正文不同".into());
         }
-        let previous = previous.map(|(_, hash)| hash);
-        if checked(&path, false)? {
-            let actual = digest(&read_file(&path, TEXT_LIMIT)?);
-            if actual == new && (resuming || previous.as_ref() == Some(&new)) {
-                continue;
-            }
-            if Some(&actual) != previous.as_ref() {
-                return Err("发现外部改动，未覆盖本机文件".into());
-            }
-        } else if previous.is_some() {
-            return Err("本机原文丢失，接收已暂停".into());
-        }
-        changes.push(FileChange::Write {
-            name,
-            image: false,
-            old: previous,
-            new,
-        });
     }
-    for (id, (_, previous)) in old {
-        if !remote_purged.contains(&id) {
-            return Err("远端缺少本机页面，不能按删除处理".into());
-        }
-        if !valid_id(&id) {
-            return Err("页面标识无效".into());
-        }
-        let name = format!("{id}.md");
-        let path = ws.root.join("notes").join(&name);
-        if checked(&path, false)? {
-            let actual = digest(&read_file(&path, TEXT_LIMIT)?);
-            if actual != previous {
-                return Err("发现外部改动，未覆盖本机文件".into());
-            }
-            changes.push(FileChange::Delete {
-                name,
-                image: false,
-                expected: previous,
-            });
-        } else if !resuming {
-            return Err("本机原文丢失，接收已暂停".into());
-        }
+    if old.keys().any(|id| !remote_purged.contains(id)) {
+        return Err("远端缺少本机页面，不能按删除处理".into());
+    }
+    // Never overwrite an externally changed SQLite body, even if the
+    // registered metadata still agrees with the common checkpoint.
+    for id in ws
+        .db
+        .prepare("SELECT id FROM notes")?
+        .query_map([], |r| r.get::<_, String>(0))?
+    {
+        store::document_at(&ws.db, &id?)?;
     }
     Ok(changes)
 }
@@ -543,22 +453,18 @@ pub fn resume(ws: &mut Workspace) -> Checked<()> {
     // Deferral permits replacing the projections referenced by those receipts.
     tx.execute_batch(
         "PRAGMA defer_foreign_keys=ON;
-        DELETE FROM point_references; DELETE FROM point_aliases; DELETE FROM point_bindings;
+        DELETE FROM point_references;
         DELETE FROM points; DELETE FROM note_links; DELETE FROM link_index;
         DELETE FROM anchors; DELETE FROM notes; DELETE FROM assets; DELETE FROM visits;
-        DELETE FROM purged_assets; DELETE FROM purged_notes; DELETE FROM map_islands;",
+        DELETE FROM purged_assets; DELETE FROM purged_notes;",
     )?;
     for id in &incoming_purged {
-        tx.execute(
-            "DELETE FROM operations WHERE note=? AND pending IS NULL",
-            [id],
-        )?;
+        tx.execute("DELETE FROM operations WHERE note=?", [id])?;
     }
     if archive::import(&tx, &root)? != info {
         return Err("接收中元数据已变化".into());
     }
     add_delta(&tx, &base, &extra)?;
-    references::rebuild(&tx, &ws.root)?;
     next.confirm(&tx)?;
     tx.execute("UPDATE vault SET receiving=NULL WHERE singleton=1", [])?;
     if workspace::inspect(&tx)? != ws.id {

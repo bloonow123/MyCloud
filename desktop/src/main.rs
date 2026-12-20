@@ -5,6 +5,7 @@ mod discovery;
 mod files;
 #[cfg(windows)]
 mod fonts;
+mod markdown_export;
 mod organize;
 mod points;
 mod references;
@@ -159,7 +160,7 @@ fn knowledge(
         "search" | "rebuild" => {
             if op == "rebuild" {
                 let tx = ws.db.transaction().map_err(|_| "无法准备重建")?;
-                references::rebuild(&tx, &ws.root).map_err(store::describe)?;
+                references::rebuild(&tx).map_err(store::describe)?;
                 tx.commit().map_err(|_| "未能确认反链重建结果")?;
             }
             let index = ws.index.clone();

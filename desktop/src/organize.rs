@@ -1,18 +1,12 @@
-//! Trash is metadata only. Extraction is the only tree operation that updates
-//! two documents; both files are checked before publishing either one.
-use crate::files::{
-    Checked, TEXT_LIMIT, checked, create, digest, images, read_file, sync_dir, valid_image_name,
-};
+//! Trash and extraction mutate SQLite alone. Only purging an exclusive
+//! image crosses the filesystem boundary and needs restartable publication.
+use crate::files::{Checked, TEXT_LIMIT, checked, digest, images, sync_dir, valid_image_name};
 use crate::workspace::Workspace;
 use crate::{points, references, store};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeSet,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeSet, fs};
 
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE purged_notes(
@@ -24,14 +18,11 @@ pub(crate) const SCHEMA: &str = "
         name TEXT NOT NULL,
         PRIMARY KEY(note,name)
     );
-    CREATE TABLE map_islands(
-        note TEXT PRIMARY KEY NOT NULL REFERENCES notes(id)
-    );
     CREATE TABLE tree_operations(
         request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
-        action TEXT NOT NULL CHECK(action IN ('create','rename','move','delete','restore','extract','purge','island')),
+        action TEXT NOT NULL CHECK(action IN ('create','rename','move','delete','restore','extract','purge')),
         note TEXT NOT NULL, tree_version INTEGER NOT NULL UNIQUE, pending TEXT
-        CHECK(pending IS NULL OR action IN ('create','extract','purge'))
+        CHECK(pending IS NULL OR action='purge')
     );
     CREATE UNIQUE INDEX one_tree_pending ON tree_operations((1)) WHERE pending IS NOT NULL;";
 
@@ -172,7 +163,7 @@ fn check_assets(ws: &Workspace, text: &str) -> Checked<()> {
         if !store::registered(ws, &name)? {
             return Err("原页引用了未登记的图片".into());
         }
-        let data = store::read_image(&ws.root.join("notes/assets").join(&name), &name)?;
+        let data = store::read_image(&ws.root.join("assets").join(&name), &name)?;
         store::count_image(&mut size, data.len())?;
     }
     Ok(())
@@ -199,7 +190,7 @@ pub(crate) fn restore(
     references::restore(db, id, revision)
 }
 
-const PURGE_BLOCKED: &str = "仍有知识点依赖此页，请先在知识云图中调整其依据或归属后再彻底删除";
+const PURGE_BLOCKED: &str = "仍有知识点依赖此页，请先在知识云图中调整原文定位后再彻底删除";
 
 fn other_note_images(ws: &Workspace, exclude: &str) -> Checked<BTreeSet<String>> {
     let mut used = BTreeSet::new();
@@ -239,7 +230,7 @@ fn purge_info(ws: &Workspace, id: &str) -> Checked<(Value, String, Vec<String>)>
     let mut orphan_assets = Vec::new();
     if !candidates.is_empty() {
         let used_elsewhere = other_note_images(ws, id)?;
-        let assets_dir = ws.root.join("notes/assets");
+        let assets_dir = ws.root.join("assets");
         for name in candidates {
             if !used_elsewhere.contains(&name) {
                 store::read_image(&assets_dir.join(&name), &name)?;
@@ -276,7 +267,7 @@ fn purge_info(ws: &Workspace, id: &str) -> Checked<(Value, String, Vec<String>)>
 #[serde(deny_unknown_fields)]
 pub(crate) struct PurgePlan {
     digest: String,
-    assets: Vec<String>,
+    pub assets: Vec<String>,
     seal: String,
 }
 
@@ -300,13 +291,6 @@ pub(crate) fn purge_prepare(
     if let Some(reason) = info["blocked"].as_str() {
         return Err(reason.into());
     }
-    if ws
-        .db
-        .prepare("SELECT 1 FROM operations WHERE pending IS NOT NULL")?
-        .exists([])?
-    {
-        return Err("请先完成未决正文保存再彻底删除".into());
-    }
     let mut plan = PurgePlan {
         digest: file_digest,
         assets,
@@ -316,14 +300,12 @@ pub(crate) fn purge_prepare(
     Ok(plan)
 }
 
-pub(crate) fn purge_execute(
-    ws: &mut Workspace,
+pub(crate) fn remove_images(
+    ws: &Workspace,
     id: &str,
     revision: i64,
     hash: &str,
-    plan: PurgePlan,
-    request_id: &str,
-    base: i64,
+    plan: &PurgePlan,
 ) -> Checked<()> {
     if plan.seal != plan.seal(hash, id, revision)? {
         return Err("未完成的彻底删除记录校验失败，已保留现场".into());
@@ -337,17 +319,11 @@ pub(crate) fn purge_execute(
     if !matches_row {
         return Err("未完成的彻底删除与页面不符，已保留现场".into());
     }
-    let still_referenced = ws
-        .db
-        .prepare(
-            "SELECT 1 FROM points WHERE home=?1 AND merged_into IS NULL
-             UNION ALL SELECT 1 FROM point_bindings b JOIN points p ON p.id=b.point
-               WHERE b.note=?1 AND p.merged_into IS NULL
-             UNION ALL SELECT 1 FROM point_references r JOIN points p ON p.id=r.source
-               WHERE r.note=?1 AND p.merged_into IS NULL",
-        )?
-        .exists([id])?;
-    if still_referenced {
+    let (_, text) = store::document(ws, id)?;
+    if plan.assets.is_empty() {
+        return Err("彻底删除待办范围无效，已保留现场".into());
+    }
+    if !points::backlinks(&ws.db, id)?.is_empty() {
         return Err("仍有知识点依赖此页，已停止彻底删除并保留现场".into());
     }
     if ws
@@ -359,62 +335,46 @@ pub(crate) fn purge_execute(
     }
     // An accepted purge can resume much later. Check every remaining dependency
     // before deleting anything, then recheck each file at the point of removal.
-    let notes_dir = ws.root.join("notes");
-    let assets_dir = notes_dir.join("assets");
+    let assets_dir = ws.root.join("assets");
+    let used_elsewhere = other_note_images(ws, id)?;
+    let own = images(&text)?;
     let mut remaining = Vec::new();
-    if !plan.assets.is_empty() {
-        let used_elsewhere = other_note_images(ws, id)?;
-        for name in &plan.assets {
-            if !valid_image_name(name)
-                || !store::registered(ws, name)?
-                || used_elsewhere.contains(name)
-            {
-                return Err("待清理附件状态不符，已停止彻底删除并保留现场".into());
-            }
-            let img_path = assets_dir.join(name);
-            if checked(&img_path, false)? {
-                store::read_image(&img_path, name)?;
-                remaining.push((img_path, name));
-            }
+    for name in &plan.assets {
+        if !valid_image_name(name)
+            || !own.contains(name)
+            || !store::registered(ws, name)?
+            || used_elsewhere.contains(name)
+        {
+            return Err("待清理附件状态不符，已停止彻底删除并保留现场".into());
+        }
+        let path = assets_dir.join(name);
+        if checked(&path, false)? {
+            store::read_image(&path, name)?;
+            remaining.push((path, name));
         }
     }
-    let md_path = notes_dir.join(format!("{id}.md"));
-    if checked(&md_path, false)? {
-        let bytes = read_file(&md_path, TEXT_LIMIT)?;
-        if digest(&bytes) != plan.digest {
-            return Err("页面原文出现外部改动，已停止彻底删除并保留现场".into());
-        }
-        fs::remove_file(&md_path)?;
-    }
-    sync_dir(&notes_dir)?;
+    ws.check()?;
     for (path, name) in remaining {
         store::read_image(&path, name)?;
         fs::remove_file(path)?;
     }
-    if !plan.assets.is_empty() {
-        sync_dir(&assets_dir)?;
-    }
-    let tx = ws.db.transaction()?;
+    sync_dir(&assets_dir)
+}
+
+pub(crate) fn purge(tx: &Connection, id: &str, revision: i64, assets: &[String]) -> Checked<()> {
     tx.execute(
         "UPDATE notes SET parent=NULL WHERE parent=? AND deleted_at IS NOT NULL",
         [id],
     )?;
-    tx.execute(
-        "UPDATE points SET home=NULL WHERE home=? AND merged_into IS NOT NULL",
-        [id],
-    )?;
+    tx.execute("DELETE FROM point_references WHERE note=?", [id])?;
     tx.execute("DELETE FROM note_links WHERE source=?", [id])?;
     tx.execute("DELETE FROM link_index WHERE source=?", [id])?;
     tx.execute("DELETE FROM anchors WHERE note=?", [id])?;
-    tx.execute(
-        "DELETE FROM operations WHERE note=? AND pending IS NULL",
-        [id],
-    )?;
+    tx.execute("DELETE FROM operations WHERE note=?", [id])?;
     tx.execute("DELETE FROM visits WHERE kind='page' AND subject=?", [id])?;
-    tx.execute("DELETE FROM map_islands WHERE note=?", [id])?;
     if tx.execute(
-        "DELETE FROM notes WHERE id=? AND deleted_at IS NOT NULL AND revision=? AND digest=?",
-        params![id, revision, plan.digest],
+        "DELETE FROM notes WHERE id=? AND deleted_at IS NOT NULL AND revision=?",
+        params![id, revision],
     )? != 1
     {
         return Err("未能核对彻底删除的页面".into());
@@ -423,7 +383,7 @@ pub(crate) fn purge_execute(
         "INSERT INTO purged_notes(id,purged_at) VALUES(?,strftime('%Y-%m-%d %H:%M:%f','now','+8 hours'))",
         [id],
     )?;
-    for name in &plan.assets {
+    for name in assets {
         if tx.execute("DELETE FROM assets WHERE name=?", [name])? != 1 {
             return Err("未能核对彻底删除的图片".into());
         }
@@ -432,21 +392,6 @@ pub(crate) fn purge_execute(
             params![id, name],
         )?;
     }
-    if tx.execute(
-        "UPDATE library SET tree_version=tree_version+1 WHERE singleton=1 AND tree_version=?",
-        [base],
-    )? != 1
-    {
-        return Err("页面树已更新，无法提交本次变更".into());
-    }
-    if tx.execute(
-        "UPDATE tree_operations SET pending=NULL WHERE request=? AND pending IS NOT NULL",
-        [request_id],
-    )? != 1
-    {
-        return Err("未能确认彻底删除凭据".into());
-    }
-    tx.commit()?;
     Ok(())
 }
 
@@ -460,10 +405,10 @@ pub(crate) struct Extraction {
     token: String,
 }
 
-struct Prepared {
+pub(crate) struct Prepared {
     info: Value,
     original: String,
-    child: String,
+    pub child: String,
     updated: String,
     mapping: Value,
 }
@@ -577,6 +522,18 @@ fn check_links(
     child_id: &str,
     lines: std::ops::Range<usize>,
 ) -> Checked<Vec<Value>> {
+    let mut citations = references::citations(original);
+    for citation in &mut citations {
+        if lines.contains(&citation.line) {
+            return Err("章节含知识引用，提取会改变引用起点所属页面，请先调整引用。".into());
+        }
+        if citation.line >= lines.end {
+            citation.line -= lines.len() - 1;
+        }
+    }
+    if !references::citations(child).is_empty() || references::citations(updated) != citations {
+        return Err("章节边界会改变知识引用，请先检查原文。".into());
+    }
     let mut moved = Vec::new();
     let mut retained = Vec::new();
     let mut targets = Vec::new();
@@ -654,192 +611,30 @@ fn complete(preview: &Value, id: &str) -> bool {
         })
 }
 
-// Only the two staged Markdown files contain user text. A sealed plan outlives
-// either rename, so recovery never has to guess the previous source from disk.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Plan {
-    batch: String,
-    original: String,
-    updated: String,
-    child: String,
-    mapping: Value,
-    seal: String,
-}
-
-impl Plan {
-    fn seal(&self, hash: &str) -> Checked<String> {
-        checksum((
-            hash,
-            &self.batch,
-            &self.original,
-            &self.updated,
-            &self.child,
-            &self.mapping,
-        ))
-    }
-}
-
-pub(crate) struct Published {
-    pub child: String,
-    updated: String,
-    plan: Plan,
-}
-
 impl Extraction {
-    pub(crate) fn prepare(&self, ws: &Workspace, child_id: &str, hash: &str) -> Checked<Plan> {
+    pub(crate) fn prepare(&self, ws: &Workspace, child_id: &str) -> Checked<Prepared> {
         let prepared = extract(ws, &self.id, self.start, &self.title, child_id)?;
         if prepared.info["revision"] != self.revision || prepared.info["token"] != self.token {
             return Err("原页或引用影响已变化，请重新核对".into());
         }
-        let batch: String = ws
-            .db
-            .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
-        let notes = ws.root.join("notes");
-        create(
-            &notes.join(format!(".{batch}-{child_id}.md")),
-            prepared.child.as_bytes(),
-        )?;
-        create(
-            &notes.join(format!(".{batch}-{}.md", self.id)),
-            prepared.updated.as_bytes(),
-        )?;
-        sync_dir(&notes)?;
-        let mut plan = Plan {
-            batch,
-            original: prepared.original,
-            updated: digest(prepared.updated.as_bytes()),
-            child: digest(prepared.child.as_bytes()),
-            mapping: prepared.mapping,
-            seal: String::new(),
-        };
-        plan.seal = plan.seal(hash)?;
-        let child = Publication::inspect(&notes, child_id, &plan.batch, &plan.child, None)?;
-        let source = Publication::inspect(
-            &notes,
-            &self.id,
-            &plan.batch,
-            &plan.updated,
-            Some(&plan.original),
-        )?;
-        if child.staged.is_none() || source.staged.is_none() {
-            return Err("提取目标已被外部修改，操作未受理".into());
-        }
-        Ok(plan)
-    }
-
-    pub(crate) fn publish(
-        &self,
-        ws: &Workspace,
-        child_id: &str,
-        hash: &str,
-        plan: Plan,
-    ) -> Checked<Published> {
-        let mut source = ws.db.prepare(
-            "SELECT 1 FROM notes WHERE id=? AND revision=? AND digest=? AND deleted_at IS NULL",
-        )?;
-        if plan.batch.len() != 32
-            || !plan.batch.bytes().all(|c| c.is_ascii_hexdigit())
-            || plan.seal != plan.seal(hash)?
-            || !source.exists(params![self.id, self.revision, plan.original])?
-        {
-            return Err("未完成的提取与页面不符，已保留现场".into());
-        }
-        let notes = ws.root.join("notes");
-        let child = Publication::inspect(&notes, child_id, &plan.batch, &plan.child, None)?;
-        let source = Publication::inspect(
-            &notes,
-            &self.id,
-            &plan.batch,
-            &plan.updated,
-            Some(&plan.original),
-        )?;
-        check_assets(ws, &child.text)?;
-        check_assets(ws, &source.text)?;
-        let child = child.publish(&notes, &plan.child)?;
-        let updated = source.publish(&notes, &plan.updated)?;
-        Ok(Published {
-            child,
-            updated,
-            plan,
-        })
+        Ok(prepared)
     }
 
     pub(crate) fn confirm(
         &self,
         db: &Connection,
         child_id: &str,
-        outputs: Published,
+        outputs: Prepared,
     ) -> Checked<()> {
         if db.execute(
-            "UPDATE notes SET digest=?,revision=revision+1 WHERE id=? AND revision=? AND digest=?",
-            params![
-                outputs.plan.updated,
-                self.id,
-                self.revision,
-                outputs.plan.original
-            ],
+            "UPDATE notes SET content=?,digest=?,revision=revision+1 WHERE id=? AND revision=? AND digest=?",
+            params![outputs.updated,digest(outputs.updated.as_bytes()),self.id,self.revision,outputs.original],
         )? != 1
         {
             return Err("未能核对提取前的页面".into());
         }
-        references::apply(db, &self.id, self.revision + 1, &outputs.plan.mapping)?;
+        references::apply(db, &self.id, self.revision + 1, &outputs.mapping)?;
         references::reindex(db, &self.id, &outputs.updated)?;
         references::reindex(db, child_id, &outputs.child)
-    }
-}
-
-struct Publication {
-    target: PathBuf,
-    staged: Option<PathBuf>,
-    text: String,
-}
-
-impl Publication {
-    fn inspect(
-        dir: &Path,
-        id: &str,
-        batch: &str,
-        expected: &str,
-        old: Option<&str>,
-    ) -> Checked<Self> {
-        let target = dir.join(format!("{id}.md"));
-        if checked(&target, false)? {
-            let bytes = read_file(&target, TEXT_LIMIT)?;
-            let hash = digest(&bytes);
-            if hash == expected {
-                return Ok(Self {
-                    target,
-                    staged: None,
-                    text: String::from_utf8(bytes)?,
-                });
-            }
-            if old != Some(hash.as_str()) {
-                return Err("提取目标出现第三种内容，已停止并保留现场".into());
-            }
-        } else if old.is_some() {
-            return Err("提取原页已丢失，已停止并保留现场".into());
-        }
-        let stage = dir.join(format!(".{batch}-{id}.md"));
-        let bytes = read_file(&stage, TEXT_LIMIT)?;
-        if digest(&bytes) != expected {
-            return Err("提取暂存内容校验失败，已保留现场".into());
-        }
-        Ok(Self {
-            target,
-            staged: Some(stage),
-            text: String::from_utf8(bytes)?,
-        })
-    }
-
-    fn publish(self, dir: &Path, expected: &str) -> Checked<String> {
-        if let Some(stage) = self.staged {
-            fs::rename(stage, &self.target)?;
-        }
-        sync_dir(dir)?;
-        if digest(&read_file(&self.target, TEXT_LIMIT)?) != expected {
-            return Err("发布后未能核实文件，已保留现场".into());
-        }
-        Ok(self.text)
     }
 }

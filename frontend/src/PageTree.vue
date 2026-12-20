@@ -3,7 +3,7 @@ import { computed, nextTick, onDeactivated, onUnmounted, reactive, ref, shallowR
 import { QMenu } from 'quasar'
 import {
   ArrowDown, ArrowUp, ChevronDown, ChevronRight, Ellipsis, FileText,
-  FolderInput, FolderOpen, MapPin, Network, Plus, RefreshCw, SquarePen, FileOutput, Trash2,
+  FolderInput, FolderOpen, Network, Plus, RefreshCw, SquarePen, FileOutput, Trash2,
 } from '@lucide/vue'
 
 import type { Page } from './tree'
@@ -22,7 +22,6 @@ const emit = defineEmits<{
   move: [id: string]
   moveTo: [id: string, parent: string | null, before: string | null]
   reorder: [id: string, direction: -1 | 1]
-  island: [id: string, pinned: boolean]
   collect: [id: string]
   organize: [mode:'extract'|'delete', id:string]
 }>()
@@ -348,15 +347,6 @@ onUnmounted(cancelDrag)
               <button :disabled="first" @click="emit('reorder', page.id, -1)"><ArrowUp/>上移</button>
               <button :disabled="last" @click="emit('reorder', page.id, 1)"><ArrowDown/>下移</button>
               <template v-if="allowOrganize">
-                <template v-if="depth <= 1">
-                  <button :aria-describedby="page.island ? 'unpin-hint' : undefined" @click="emit('island', page.id, !page.island)">
-                    <MapPin/>{{ page.island ? '取消固定' : '固定为云图' }}{{ depth === 0 ? '母岛' : '子岛' }}
-                  </button>
-                  <small v-if="page.island" id="unpin-hint">
-                    <template v-if="depth === 0 && children.get(page.id)?.some(child => child.island)">同时取消直属子岛的固定。<br></template>
-                    不会删除知识点或正文。
-                  </small>
-                </template>
                 <button @click="emit('collect', page.id)"><Network/>收为知识点</button>
                 <button @click="emit('organize','extract',page.id)"><FileOutput/>提取章节</button>
                 <button class="remove" @click="emit('organize','delete',page.id)"><Trash2/>删除页面</button>
@@ -427,7 +417,6 @@ nav.dragging .node-tools { opacity:0 !important; pointer-events:none !important 
 .page-menu { display:grid; padding:5px; min-width:140px; color:#39475e }
 .page-menu button { justify-content:flex-start; font-size:13px; gap:10px }
 .page-menu svg { width:15px; color:var(--muted) }
-.page-menu small { padding:0 10px 5px; line-height:1.5; color:var(--muted) }
 .page-menu button:nth-child(3) { margin-top:5px }
 .page-menu .remove { color:#b03636; margin-top:4px }
 .page-menu .remove svg { color:inherit }

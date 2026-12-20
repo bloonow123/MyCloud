@@ -2,7 +2,7 @@ import type { Layout } from './mapLayout'
 import type { Link } from './points'
 
 export type Layer = 'region'|'group'|'point'|'excerpt'
-export type Citation = {source:string; link:Link}
+export type Citation = {from:string; link:Link}
 export type Connection = {
   from:string; to:string; fromName:string; toName:string; items:Citation[]
 }
@@ -18,15 +18,15 @@ export function connections(layout:Layout, layer:Layer) {
     for (const link of dot.point.references) {
       const target = layout.dots.get(link.target)
       if (!target || source===link.target) continue
-      const from = layer==='region' ? dot.region : layer==='group' ? (dot.group ?? source) : source
-      const to = layer==='region' ? target.region : layer==='group' ? (target.group ?? link.target) : link.target
+      const from = layer==='region' ? (dot.region ?? source) : layer==='group' ? (dot.group ?? source) : source
+      const to = layer==='region' ? (target.region ?? link.target) : layer==='group' ? (target.group ?? link.target) : link.target
       const key = from+':'+to
       let edge = pairs.get(key)
       if (!edge) {
         edge = {from,to,fromName:labels.get(from) ?? dot.point.name,toName:labels.get(to) ?? target.point.name,items:[]}
         pairs.set(key,edge)
       }
-      edge.items.push({source,link})
+      edge.items.push({from:source,link})
     }
   }
   return [...pairs.values()]

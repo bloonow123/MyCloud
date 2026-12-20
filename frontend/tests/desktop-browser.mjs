@@ -37,7 +37,7 @@ export async function workspace(t,{sample=false}={}) {
     const pages=[{id:'a',title:'甲',parent:null,revision:1},{id:'b',title:'乙',parent:'a',revision:1}]
     if (sample) pages.push({id:'welcome',title:'示例',parent:null,revision:1})
     const binding={note:'b',title:'乙',kind:'page',revision:1,anchor:null,start:0,end:3,state:'ok'}
-    const point={id:'n',name:'精度',lit:true,home:'a',question:'',aliases:[],visits:null,bindings:[binding],references:[]}
+    const point={id:'n',name:'精度',description:'',visits:null,binding,references:[]}
     window.__TAURI_INTERNALS__={
       metadata:{currentWindow:{label:'main'}},transformCallback:()=>1,
       async invoke(cmd,args){
@@ -50,7 +50,7 @@ export async function workspace(t,{sample=false}={}) {
         if(cmd==='knowledge'){
           if(args.op==='visit') return {library}
           if(args.op==='targets') return {library,id:args.args.id,text:'原文',revision:1,choices:[]}
-          if(args.op==='points.list') return {library,version:1,points:[point]}
+          if(args.op==='points.list') return {library,version:1,points:[point],redirects:{},detached:[]}
           if(args.op==='points.read') return {library,...binding}
           if(args.op==='points.excerpt') return {library,id:'n',...binding,text:'原文'}
         }

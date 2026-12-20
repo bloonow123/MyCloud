@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { connections } from '../src/citations.ts'
 import { layoutPoints } from '../src/mapLayout.ts'
 
 // Test paths use their segments as unique page IDs, not as persisted IDs.
 const tree = {path:note=>note==='deleted' ? [] : note.split('/').map(id=>({id,title:id}))}
-const point = (id,home,fields={})=>({id,name:id,home,bindings:[],references:[],...fields})
+const point = (id,note,fields={})=>({id,name:id,binding:note?{note,state:'ok'}:null,references:[],...fields})
 const position = (layout,id)=>{
   const {x,y}=layout.dots.get(id)
   return [x,y]
@@ -45,6 +46,11 @@ function verify(layout, count) {
       assert.ok(byGroup.has(p.group))
       continue
     }
+    if (p.region===null) {
+      for(const r of regions) assert.ok(p.x<r.left || p.x>r.right || p.y<r.top || p.y>r.bottom)
+      slots.add(p.x+','+p.y)
+      continue
+    }
     const parent=byRoot.get(p.region)
     assert.ok(parent)
     assert.ok(parent.left<p.x && p.x<parent.right && parent.top<p.y && p.y<parent.bottom)
@@ -61,12 +67,11 @@ function verify(layout, count) {
   }
 }
 
-test('map layout: one home, fall back to the first valid binding or an unassigned area',()=>{
+test('map layout: one binding determines membership, unbound and unresolved points stay outside',()=>{
   verify(layoutPoints([],tree),0)
-  const bindings=[{note:'ignored',state:'deleted'},{note:'science/math/algebra',state:'ok'}]
   const points=[
-    point('automatic',null,{bindings}),point('assigned','arts/design',{bindings}),
-    point('root','science'),point('unknown',null),point('lost','deleted',{bindings}),
+    point('automatic','science/math/algebra'),point('assigned','arts/design'),
+    point('root','science'),point('unknown',null),point('lost',null,{binding:{note:'science',state:'unresolved'}}),
   ]
   const graph=layoutPoints(points,tree)
   verify(graph,points.length)
@@ -78,9 +83,27 @@ test('map layout: one home, fall back to the first valid binding or an unassigne
   assert.deepEqual(graph.groups.map(g=>g.id).sort(),['design','math'])
   assert.equal(graph.dots.get('unknown').region,graph.dots.get('lost').region)
   assert.equal(graph.dots.get('unknown').group,null)
-  assert.equal(graph.regions.length,3)
+  assert.equal(graph.regions.length,2)
+  assert.equal(graph.dots.get('unknown').region,null)
   const single=layoutPoints([points[0]],tree)
   assert.deepEqual(position(single,'automatic'),[single.regions[0].x,single.regions[0].y])
+})
+
+test('map layout: a grey point keeps its identity across references and lighting, without a ghost island',()=>{
+  const grey=Array.from({length:80},(_,i)=>point('g'+i,null))
+  const page=point('p','science/math',{references:[{target:'g0',line:2,embed:false}]})
+  const blank=layoutPoints(grey,tree)
+  assert.equal(blank.regions.length,0)
+  verify(blank,80)
+  const a=layoutPoints([page,...grey],tree,blank)
+  verify(a,81)
+  assert.equal(a.regions.length,1)
+  const b=layoutPoints([page,...grey.slice(1),point('g0','arts/design')],tree,a)
+  verify(b,81)
+  assert.equal(connections(a,'region')[0].to,'g0')
+  assert.equal(connections(b,'region')[0].to,'arts')
+  assert.equal(connections(b,'point')[0].to,'g0')
+  assert.deepEqual(position(a,'p'),position(b,'p'))
 })
 
 test('map layout: reserve old positions and choose a local slot next to an explicit neighbour',()=>{
@@ -139,14 +162,14 @@ for (const size of [500,5000]) {
       references:[{target:String(i-54)},{target:String(i-1)}],
     }))
     const first=layoutPoints(points.slice(0,size),tree)
-    const updated=layoutPoints(points.toReversed().map(p=>({...p,lit:true,references:[]})),tree,first)
+    const updated=layoutPoints(points.toReversed().map(p=>({...p,description:'updated',references:[]})),tree,first)
     verify(updated,size+10)
     assert.equal(updated.regions.length,6)
     assert.equal(updated.groups.length,54)
     for (const [id,old] of first.dots) {
       assert.deepEqual(position(updated,id),[old.x,old.y])
-      assert.equal(updated.dots.get(id).point.lit,true)
-      assert.equal(old.point.lit,undefined)
+      assert.equal(updated.dots.get(id).point.description,'updated')
+      assert.equal(old.point.description,undefined)
     }
   })
 }
@@ -176,16 +199,16 @@ test('map layout: repeated growth reuses vacated space instead of stretching the
   assert.ok(footprint(layout)<4*footprint(layoutPoints(points,tree)))
 })
 
-test('map layout: pinned empty level-1 and level-2 pages appear as zero-member islands',()=>{
+test('map layout: all empty level-1 and level-2 pages appear as zero-member islands',()=>{
   const pages=[
-    {id:'physics',title:'物理',parent:null,position:1,revision:1,island:true},
-    {id:'optics',title:'光学',parent:'physics',position:1,revision:1,island:true},
-    {id:'lenses',title:'透镜',parent:'optics',position:1,revision:1,island:true},
-    {id:'history',title:'历史',parent:null,position:2,revision:1,island:true},
-    {id:'notes',title:'杂记',parent:null,position:3,revision:1,island:false},
+    {id:'physics',title:'物理',parent:null,position:1,revision:1},
+    {id:'optics',title:'光学',parent:'physics',position:1,revision:1},
+    {id:'lenses',title:'透镜',parent:'optics',position:1,revision:1},
+    {id:'history',title:'历史',parent:null,position:2,revision:1},
+    {id:'notes',title:'杂记',parent:null,position:3,revision:1},
   ]
   const byId=new Map(pages.map(p=>[p.id,p]))
-  const pinnedTree={
+  const pageTree={
     notes:{value:pages},
     path(id) {
       const chain=[]
@@ -194,15 +217,14 @@ test('map layout: pinned empty level-1 and level-2 pages appear as zero-member i
       return chain
     },
   }
-  const empty=layoutPoints([],pinnedTree)
+  const empty=layoutPoints([],pageTree)
   verify(empty,0)
-  assert.deepEqual(empty.regions.map(r=>r.id).sort(),['history','physics'])
+  assert.deepEqual(empty.regions.map(r=>r.id).sort(),['history','notes','physics'])
   assert.deepEqual(empty.groups.map(g=>g.id),['optics'])
-  assert.equal(empty.regions.every(r=>r.members.length===0 && r.pinned),true)
+  assert.equal(empty.regions.every(r=>r.members.length===0),true)
   assert.equal(empty.groups[0].members.length,0)
-  assert.equal(empty.groups[0].pinned,true)
 
-  const populated=layoutPoints([point('p1','physics'),point('p2','optics')],pinnedTree,empty)
+  const populated=layoutPoints([point('p1','physics'),point('p2','optics')],pageTree,empty)
   verify(populated,2)
   assert.equal(populated.dots.get('p1').region,'physics')
   assert.equal(populated.dots.get('p1').group,null)

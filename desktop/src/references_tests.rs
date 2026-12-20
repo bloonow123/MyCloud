@@ -1,6 +1,5 @@
 use super::*;
 use crate::store::Save;
-use std::fs;
 use tempfile::tempdir;
 
 const KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -129,10 +128,7 @@ fn impact_is_invalidated_by_new_backlinks_and_repair_keeps_page_bytes() -> Check
         &json!({"id":"scratch","base":3,"anchor":KEY,"repair":true,"kind":"range","start":0,"end":1}),
     )?;
     assert_eq!(query(&ws, "preview", &preview)?["state"], "ok");
-    assert_eq!(
-        fs::read_to_string(dir.path().join("notes/scratch.md"))?,
-        "前\n后"
-    );
+    assert_eq!(store::document(&ws, "scratch")?.1, "前\n后");
     Ok(())
 }
 
@@ -202,7 +198,7 @@ fn reopening_repairs_a_substituted_backlink_before_impact_checks() -> Checked<()
 }
 
 #[test]
-fn detach_preserves_each_image_across_excerpt_and_nested_boundaries() -> Checked<()> {
+fn detach_preserves_each_image_but_keeps_nested_markdown_as_a_link() -> Checked<()> {
     let dir = tempdir()?;
     let mut ws = Workspace::create(dir.path(), true)?;
     let bytes = b"GIF89a-test";
@@ -231,15 +227,19 @@ fn detach_preserves_each_image_across_excerpt_and_nested_boundaries() -> Checked
         "detach",
         &json!({"id":"long","token":preview["token"]}),
     )?;
-    assert_eq!(detached["text"], format!("{image}\n内文\n{image}\n{image}"));
-    // An unclosed fence in the child would swallow only the trailing copy.
+    assert_eq!(
+        detached["text"],
+        format!("{image}\n[见](welcome.md)\n{image}")
+    );
+    // Changing the child must neither re-read it nor affect the copied bytes.
     save(&mut ws, "welcome", "~~~\n代码", 4);
-    assert!(query(&ws, "preview", &args)?["token"].is_null());
+    assert_eq!(query(&ws, "preview", &args)?["token"], preview["token"]);
     Ok(())
 }
 
 #[test]
-fn embedding_reuses_siblings_but_blocks_cycles_missing_images_and_stale_detach() -> Checked<()> {
+fn one_level_embed_ignores_nested_cycles_and_rejects_missing_images_and_stale_detach() -> Checked<()>
+{
     let dir = tempdir()?;
     let mut ws = Workspace::create(dir.path(), true)?;
     let child = "[读取](long.md \"mc:embed\")";
@@ -248,17 +248,17 @@ fn embedding_reuses_siblings_but_blocks_cycles_missing_images_and_stale_detach()
     let args = json!({"id":"scratch"});
     let first = query(&ws, "preview", &args)?;
     let detach = json!({"id":"scratch","token":first["token"]});
-    assert_eq!(query(&ws, "detach", &detach)?["text"], "序\n内容\n内容\n尾");
+    assert_eq!(
+        query(&ws, "detach", &detach)?["text"],
+        "序\n[读取](long.md)\n[读取](long.md)\n尾"
+    );
     save(&mut ws, "long", "[返回](scratch.md \"mc:embed\")", 3);
     let cycle = query(&ws, "preview", &args)?;
-    assert_eq!(
-        cycle["parts"][1]["embed"]["parts"][0]["embed"]["state"],
-        "cycle"
-    );
-    assert!(cycle["token"].is_null());
-    save(&mut ws, "long", "已更新", 4);
+    assert_eq!(cycle, first);
+    assert_eq!(cycle["parts"].as_array().unwrap().len(), 1);
+    save(&mut ws, "scratch", "已更新", 4);
     assert!(query(&ws, "detach", &detach).is_err());
-    save(&mut ws, "long", "![图](../outside.png)", 5);
+    save(&mut ws, "scratch", "![图](../outside.png)", 5);
     assert!(query(&ws, "preview", &args)?["token"].is_null());
     Ok(())
 }
@@ -274,7 +274,7 @@ fn incomplete_index_fails_closed_and_rebuild_preserves_anchors() -> Checked<()> 
         .execute("DELETE FROM note_links WHERE source='long'", [])?;
     assert!(backlinks(&ws.db, "scratch").is_err());
     let tx = ws.db.transaction()?;
-    rebuild(&tx, &ws.root)?;
+    rebuild(&tx)?;
     tx.commit()?;
     assert_eq!(backlinks(&ws.db, "scratch")?.len(), 1);
     assert_eq!(bind_line(&ws, 0)?["revision"], 2);
