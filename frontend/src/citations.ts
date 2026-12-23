@@ -1,7 +1,7 @@
 import type { Layout } from './mapLayout'
 import type { Link } from './points'
 
-export type Layer = 'region'|'group'|'point'|'excerpt'
+export type Layer = 'region'|'group'|'point'
 export type Citation = {from:string; link:Link}
 export type Connection = {
   from:string; to:string; fromName:string; toName:string; items:Citation[]

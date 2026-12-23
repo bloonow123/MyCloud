@@ -44,8 +44,9 @@ test('desktop: map controls stay clickable alongside details and Alt+Left return
   await click('打开知识库')
   await click('知识云图')
   await click('查看知识点：精度')
-  await click('摘录')
   await p.locator('.details .snippet p').filter({hasText:'原文'}).waitFor()
+  assert.equal(await p.getByRole('group',{name:'云图层级'}).getByRole('button',{pressed:true}).innerText(),'知识')
+  assert.equal(await p.getByRole('button',{name:'摘录',exact:true}).count(),0)
   for (const name of ['缩小云图','放大云图','适应画布']) {
     await p.getByRole('button',{name,exact:true}).click({trial:true})
   }
@@ -57,6 +58,53 @@ test('desktop: map controls stay clickable alongside details and Alt+Left return
   await p.locator('input[aria-label="查找知识点"]:focus').waitFor()
   await click('查看详情')
   await p.locator('.details').waitFor()
+})
+
+test('desktop: the knowledge layer previews only the selected verified binding, ignoring late excerpts',async t=>{
+  const {p,click}=await workspace(t)
+  await p.setViewportSize({width:1360,height:850})
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    window.excerptReads=[]
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='knowledge' && args.op==='points.list') {
+        const data=await invoke(cmd,args)
+        const [point]=data.points
+        return {...data,points:[point,{...point,id:'slow',name:'慢响应'},
+          {...point,id:'stale',name:'过期原文'},{...point,id:'grey',name:'疑问',binding:null}]}
+      }
+      if(cmd==='knowledge' && args.op==='points.excerpt') {
+        const {id}=args.args
+        window.excerptReads.push(id)
+        const data=await invoke(cmd,args)
+        if(id==='slow') return new Promise(resolve=>{
+          window.finishExcerpt=()=>resolve({...data,id,text:'不应出现的迟到内容'})
+        })
+        if(id==='stale') return {...data,id,revision:2,text:'不应出现的新版本'}
+        return data
+      }
+      return invoke(cmd,args)
+    }
+  })
+  await click('打开知识库')
+  await click('知识云图')
+  await click('查看知识点：慢响应')
+  await p.waitForFunction(()=>!!window.finishExcerpt)
+  await click('查看知识点：精度')
+  const snippet=p.locator('.details .snippet p')
+  await snippet.filter({hasText:'原文'}).waitFor()
+  await p.evaluate(()=>window.finishExcerpt())
+  assert.equal(await snippet.innerText(),'原文')
+  await click('方向')
+  await snippet.waitFor({state:'detached'})
+  await click('知识')
+  await snippet.filter({hasText:'原文'}).waitFor()
+  await click('查看知识点：过期原文')
+  await snippet.filter({hasText:'无法核实当前摘录'}).waitFor()
+  await click('查看知识点：疑问')
+  await p.locator('.details').getByText(/暂无原文，可在编辑时绑定/).waitFor()
+  assert.equal(await snippet.count(),0)
+  assert.ok(!await p.evaluate(()=>window.excerptReads.includes('grey')))
 })
 
 test('desktop: repeated links share a registered image read without uploading the bytes again',async t=>{

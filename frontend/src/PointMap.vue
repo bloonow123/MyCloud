@@ -13,8 +13,6 @@ const props = defineProps<{
   selectedArea?:string
   matches:ReadonlySet<string>|null
   tree:Pick<PageTreeState,'notes'|'path'>
-  // The sample map has no details pane. Only it needs the in-canvas card.
-  excerpt?:string
   localCount:number
 }>()
 const emit = defineEmits<{
@@ -23,7 +21,7 @@ const emit = defineEmits<{
   level:[layer:Layer]
   trace:[edges:Connection[]]
 }>()
-const layers = {region:'领域',group:'方向',point:'知识',excerpt:'原文'}
+const layers = {region:'领域',group:'方向',point:'知识'}
 const levels=Object.keys(layers) as Layer[]
 const canvas=ref<HTMLCanvasElement>()
 const layout=shallowRef<Layout>({dots:new Map(),regions:[],groups:[]})
@@ -85,11 +83,11 @@ const groupLabels=computed(()=>summaries(layout.value.groups))
 // depth is continuous even when two layers share the same fit scale. Only
 // the dominant layer supplies hits, citation lists and excerpt requests.
 type View = Position & {z:number; depth:number}
-const view=shallowRef<View>({x:0,y:0,z:1,depth:2})
+const view=shallowRef<View>({x:0,y:0,z:1,depth:0})
 const layer=computed(()=>levels[Math.round(view.value.depth)])
 const links=computed(()=>edges(layer.value))
 const reducedMotion=window.matchMedia('(prefers-reduced-motion: reduce)')
-const low=0.006, high=2.7
+const low=0.006, high=2.7, zoomStep=1.25
 const clamp=(value:number)=>Math.max(low,Math.min(high,value))
 const selected=()=>props.selected ? layout.value.dots.get(props.selected) : undefined
 let width=0, height=0, frame=0, moved=false
@@ -132,7 +130,7 @@ function advance(now:number) {
     z,depth:from.depth+(to.depth-from.depth)*t}
   drawSoon()
 }
-watch(layer,level=>emit('level',level))
+watch(layer,level=>emit('level',level),{immediate:true})
 
 function overview() {
   const {dots,regions,groups}=layout.value
@@ -153,12 +151,16 @@ function overview() {
   const z=clamp(Math.min(1.15,(width-48)/(right-left+100),(height-134)/(bottom-top+90)))
   return {x:(left+right)/2,y:(top+bottom)/2-22/z,z}
 }
+// Adjacent levels must stay distinct even when a tiny library fits at 115%.
+// The middle stop is halfway in logarithmic (wheel) space.
+function zoomStops(full:number) {
+  const point=Math.max(1,full*zoomStep**2)
+  return {region:full,group:Math.sqrt(full*point),point}
+}
 function fit(animate=false) {
   if (!width || !height || !hasContent.value) return
   moved=false
-  const full=overview()
-  const depth=!layout.value.dots.size ? (layout.value.groups.length ? 1 : 0) : full.z<.23 ? 0 : full.z<.59 ? 1 : 2
-  travel({...full,depth},animate?300:0)
+  travel({...overview(),depth:0},animate?300:0)
 }
 function goTo(level:Layer, center?:Position|Area) {
   const {dots,regions,groups}=layout.value
@@ -166,22 +168,23 @@ function goTo(level:Layer, center?:Position|Area) {
   moved=true
   const depth=levels.indexOf(level)
   const duration=Math.abs(view.value.depth-depth)>1 ? 420 : 300
+  const full=overview()
+  const z=zoomStops(full.z)[level]
   if (level==='region') {
     if (center && 'members' in center && !center.members.length) {
-      const z=clamp(Math.min(.9,(width-56)/(center.right-center.left+120),(height-134)/(center.bottom-center.top+120)))
       return travel({x:center.x,y:center.y-22/z,z,depth},duration)
     }
-    return travel({...overview(),depth},duration)
+    return travel({...full,depth},duration)
   }
   const focus=selected()
   if (level==='group') {
     const selectedRegion=props.selectedArea
-      ? (regions.find(r=>r.id===props.selectedArea) ?? regions.find(r=>r.id===groups.find(g=>g.id===props.selectedArea)?.region))
-      : undefined
-    const area=center && 'members' in center ? center : selectedRegion ?? regions.find(r=>r.id===focus?.region)
-    if (!area) return travel({...overview(),depth},duration)
-    const z=clamp(Math.min(.8,(width-56)/(area.right-area.left),(height-134)/(area.bottom-area.top)))
-    return travel({x:area.x,y:area.y-22/z,z,depth},duration)
+      ? (groups.find(g=>g.id===props.selectedArea)?.region ?? props.selectedArea)
+      : focus?.region
+    const area=center ?? regions.find(r=>r.id===selectedRegion)
+    const x=area?.x ?? full.x
+    const y=area ? area.y-22/z : full.y+22/full.z-22/z
+    return travel({x,y,z,depth},duration)
   }
   let target=center ?? focus
   if (!target || 'members' in target) {
@@ -198,7 +201,7 @@ function goTo(level:Layer, center?:Position|Area) {
     }
     target=picked ?? (center && 'members' in center ? center : regions[0])
   }
-  if (target) travel({x:target.x,y:target.y,z:level==='point'?1:1.75,depth},duration)
+  if (target) travel({x:target.x,y:target.y,z,depth},duration)
 }
 function zoom(factor:number,x=width/2,y=(height-44)/2) {
   if (!hasContent.value || factor===1) return
@@ -209,11 +212,11 @@ function zoom(factor:number,x=width/2,y=(height-44)/2) {
   const z=clamp(base.z*factor)
   const delta=1/current.z-1/z
   let depth=Math.round(base.depth)
-  // A small library can also be viewed as a single region at high scale.
-  const fitted=overview().z
-  const thresholds=[Math.min(.23,fitted*1.28),Math.min(.59,Math.max(.14,fitted*2.6)),1.45]
-  if (factor>1 && z>=thresholds[depth]) depth++
-  if (factor<1 && z<thresholds[depth-1]*.9) depth--
+  const stops=zoomStops(overview().z)
+  const boundaries=[Math.sqrt(stops.region*stops.group),Math.sqrt(stops.group*stops.point)]
+  // A small dead band prevents flickering when the wheel reverses at a boundary.
+  while (depth<boundaries.length && z>boundaries[depth]*1.02) depth++
+  while (depth>0 && z<boundaries[depth-1]/1.02) depth--
   moved=true
   travel({x:current.x+(x-width/2)*delta,y:current.y+(y-(height-44)/2)*delta,z,depth},reverse?100:155)
 }
@@ -238,11 +241,25 @@ function emptyArea(id:string) {
   const area=regions.find(a=>a.id===id) ?? groups.find(a=>a.id===id)
   if (area && !area.members.length) return area
 }
-defineExpose({reveal,emptyArea,showExcerpt:()=>goTo('excerpt')})
+defineExpose({reveal,emptyArea})
 
 // The hit list contains only painted objects, in paint order. The all-links
 // list also exposes intra-area citations and lines hidden by viewport clipping.
-type Hit = Position & {w:number;h:number;title:string;id?:string;area?:Area;edge?:Connection;arrow?:Position}
+type Hit = Position & {w:number;h:number;title:string;id?:string;area?:Area;edge?:Connection;arrow?:Position;badge?:boolean}
+
+// Island links meet the displayed name, not a fixed-size box around the island.
+// Direct knowledge points (including grey points) have a circular boundary.
+type Endpoint = Position & {shape?:{radius:number}|{halfWidth:number; above:number; below:number}}
+function boundary(p:Endpoint,other:Position) {
+  const {shape}=p
+  if (!shape) return p
+  const dx=other.x-p.x,dy=other.y-p.y
+  const fraction='radius' in shape
+    ? shape.radius/Math.hypot(dx,dy)
+    : Math.min(shape.halfWidth/Math.abs(dx), (dy>0?shape.below:shape.above)/Math.abs(dy))
+  const t=Math.min(.45,fraction)
+  return {x:p.x+dx*t,y:p.y+dy*t}
+}
 let hits:Hit[]=[]
 let hovered:Hit|undefined
 let tracedArea:string|undefined
@@ -272,7 +289,7 @@ function draw(now:number) {
   }
 
   hits=[]
-  const dominant=layer.value==='excerpt' ? 'point' : layer.value
+  const dominant=layer.value
   const weights=[Math.max(0,1-depth),Math.max(0,1-Math.abs(depth-1)),Math.min(1,Math.max(0,depth-1))]
   for (const [i,opacity] of weights.entries()) {
     if (opacity>.01 && levels[i]!==dominant) paintLayer(ctx,levels[i],opacity)
@@ -297,7 +314,7 @@ function drawBackdrop(ctx:CanvasRenderingContext2D,cloud:Cloud,opacity:number,ac
 
 function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
   const {dots}=layout.value
-  const {z,depth}=view.value
+  const {z}=view.value
   const grouped=level==='region' || level==='group'
   const areas=level==='region'?layout.value.regions:layout.value.groups
   const selectedDot=selected()
@@ -334,15 +351,38 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
     }
     return chars.slice(0,lo).join('')+'…'
   }
-  const centers=new Map<string,Position>()
+  const centers=new Map<string,Endpoint>()
   const directCenters=new Map<string,Position>()
+  const directRadius=Math.max(3.5,Math.min(7.5,z*7))
+  // Measure each visible name once so clipping and painting use the same
+  // truncated text, font and vertical offset above the count.
+  const captions=(level==='region' ? regionLabels.value : level==='group' ? groupLabels.value : []).map(({area,matches})=>{
+    const {x,y}=project(area)
+    const w=Math.min(180,Math.max(24,(area.right-area.left)*z-8))
+    const h=(area.bottom-area.top)*z
+    const compact=w<40 || h<26
+    const large=level==='region' && w>100 && h>64
+    const count=h>45 && w>=70
+    const line=y-(count?9:0)
+    const face=large?'bold 23px "Songti SC","SimSun",serif':'600 '+(w<86?12:15)+'px '+font
+    const onScreen=visible(x,y,94,50)
+    let title=''
+    if (compact || !onScreen) centers.set(area.id,{x,y,shape:{radius:4}})
+    else {
+      ctx.font=face
+      title=label(area.name,w)
+      const halfWidth=ctx.measureText(title).width/2+5
+      const above=large?15:11
+      centers.set(area.id,{x,y:line,shape:{halfWidth,above,below:count?32:above}})
+    }
+    return {area,matches,x,y,w,compact,large,count,line,face,title,onScreen}
+  })
   if (grouped) {
-    for (const area of areas) centers.set(area.id,project(area))
     for (const [id,dot] of dots) {
       if (dot.group!==null || (level==='region' && dot.region!==null)) continue
       const pos=project(dot)
       if (visible(pos.x,pos.y,130,94)) {
-        centers.set(id,pos)
+        centers.set(id,{...pos,shape:{radius:directRadius+1.3}})
         directCenters.set(id,pos)
       }
     }
@@ -369,8 +409,10 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
     if (!active && !inContext && ((crowded && context) || centers.size>120)) continue
     const source=centers.get(edge.from),target=centers.get(edge.to)
     if (!source && !target || !active && !inContext && (!source || !target)) continue
-    const a=source ?? project(dots.get(edge.from)!)
-    const b=target ?? project(dots.get(edge.to)!)
+    const start=source ?? project(dots.get(edge.from)!)
+    const end=target ?? project(dots.get(edge.to)!)
+    const a=grouped ? boundary(start,end) : start
+    const b=grouped ? boundary(end,start) : end
     if (!visible((a.x+b.x)/2,(a.y+b.y)/2,Math.abs(a.x-b.x)/2+40,Math.abs(a.y-b.y)/2+40)) continue
     const dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy)
     if (len<1) continue
@@ -380,21 +422,19 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
     ctx.globalAlpha=opacity*(active ? .9 : grouped ? .65 : .5)
     ctx.lineWidth=active?1.55:Math.min(1.9,1+Math.log2(edge.items.length)*0.18)
     ctx.strokeStyle=color
-    const margin=grouped?Math.min(.34,Math.hypot(66*dx,38*dy)/(len*len)):0
-    const inset=4*margin*(1-margin)*bend
-    const control=2*bend-inset
-    ctx.beginPath();ctx.moveTo(a.x+dx*margin-dy/len*inset,a.y+dy*margin+dx/len*inset)
-    ctx.quadraticCurveTo((a.x+b.x)/2-dy/len*control,(a.y+b.y)/2+dx/len*control,
-      b.x-dx*margin-dy/len*inset,b.y-dy*margin+dx/len*inset)
+    ctx.beginPath();ctx.moveTo(a.x,a.y)
+    ctx.quadraticCurveTo((a.x+b.x)/2-dy/len*2*bend,(a.y+b.y)/2+dx/len*2*bend,b.x,b.y)
     ctx.stroke()
-    if (len<55) continue
+    const endArrow=grouped && visible(b.x,b.y,0,0) &&
+      (directCenters.has(edge.from) || directCenters.has(edge.to))
+    if (len<55 && !endArrow) continue
     const count=edge.items.length
-    const badge=count>1 || grouped
+    let badge=count>1 || grouped
     let x=mx,y=my,at=.5
     if (badge || !visible(mx,my,20,20)) {
       let room=false
       for (const fraction of [0.5,0.35,0.65,0.23,0.77,0.12,0.88,0.06,0.94]) {
-        if (fraction<=margin || fraction>=1-margin) continue
+        if (endArrow && (1-fraction)*len<30) continue
         const curve=4*fraction*(1-fraction)*bend
         x=a.x+dx*fraction-dy/len*curve
         y=a.y+dy*fraction+dx/len*curve
@@ -405,20 +445,25 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
         room=true
         break
       }
-      if (!room) continue
+      if (!room && !endArrow) continue
+      badge=room && badge
     }
+    if (endArrow) at=1
     const slope=4*bend*(1-2*at)/len
     const angle=Math.atan2(dy+dx*slope,dx-dy*slope)
-    const arrow=badge ? {x:x+17*Math.cos(angle),y:y+17*Math.sin(angle)} : {x,y}
+    // The triangle tip is six pixels ahead of its local origin.
+    const anchor=endArrow?b:{x,y}
+    const offset=endArrow?-6:badge?17:0
+    const arrow={x:anchor.x+offset*Math.cos(angle),y:anchor.y+offset*Math.sin(angle)}
     ctx.save();ctx.translate(arrow.x,arrow.y);ctx.rotate(angle)
     ctx.fillStyle=color;ctx.beginPath();ctx.moveTo(6,0);ctx.lineTo(-4,5);ctx.lineTo(-4,-5);ctx.fill()
     ctx.restore()
-    painted.push({x,y,w:17,h:14,edge,arrow,title:edge.fromName+' → '+edge.toName+' · '+count+' 处引用'})
+    painted.push({...(badge?{x,y}:arrow),w:17,h:14,edge,arrow,badge,title:edge.fromName+' → '+edge.toName+' · '+count+' 处引用'})
   }
   // Draw counts after all curves, so crossing edges never strike through text.
   ctx.globalAlpha=opacity
-  for (const {x,y,edge} of painted) {
-    if (!edge || (edge.items.length===1 && !grouped)) continue
+  for (const {x,y,edge,badge} of painted) {
+    if (!edge || !badge) continue
     const active=edge.from===focus || edge.to===focus || hovered?.edge===edge
     ctx.font='600 12px '+font
     ctx.lineWidth=6;ctx.lineJoin='round';ctx.strokeStyle='#fffdf6'
@@ -427,26 +472,18 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
     ctx.fillText(String(edge.items.length),x,y,28)
   }
   if (grouped) {
-    const summaries=level==='region'?regionLabels.value:groupLabels.value
-    for (const {area,matches} of summaries) {
-      const {x,y}=centers.get(area.id)!
-      if (!visible(x,y,94,50)) continue
+    for (const {area,matches,x,y,w,compact,large,count,line,face,title,onScreen} of captions) {
+      if (!onScreen) continue
       const active=area.id===focus
-      const w=Math.min(180,Math.max(24,(area.right-area.left)*z-8))
-      const h=(area.bottom-area.top)*z
       ctx.globalAlpha=opacity*(props.matches && !matches && !active ? .55 : 1)
       const empty=!area.members.length
       const areaTip=area.name+(empty?' · 空岛，点击查看页面':' · 点击展开')
-      if (w<40 || h<26) {
+      if (compact) {
         circle(x,y,active?6:4,matches?'#ce8b13':active?'#126650':empty?'#8ba49b':'#608674')
         painted.push({x,y,w:10,h:10,title:areaTip,area,id:area.id})
         continue
       }
-      const large=level==='region' && w>100 && h>64
-      const count=h>45 && w>=70
-      const line=y-(count?9:0)
-      ctx.font=large?'bold 23px "Songti SC","SimSun",serif':'600 '+(w<86?12:15)+'px '+font
-      const title=label(area.name,w)
+      ctx.font=face
       ctx.lineJoin='round';ctx.lineWidth=4
       ctx.strokeStyle='#faf8f0b3'
       ctx.strokeText(title,x,line)
@@ -471,7 +508,7 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
         const {x,y}=pos, match=props.matches?.has(id), active=id===focus || id===props.selected
         ctx.globalAlpha=opacity*(active || match ? 1 : props.matches || (focus && !nearby.has(id)) ? .72 : .94)
         const color=isLit(point)?'#1f5da3':'#576166'
-        const radius=Math.max(3.5,Math.min(7.5,z*7))+(active?1.5:0)
+        const radius=directRadius+(active?1.5:0)
         if (match) circle(x,y,radius+8,'#f4d277')
         if (active) {circle(x,y,radius+5,'#699a95');circle(x,y,radius+3.5,'#f6f9f6')}
         circle(x,y,radius+1.3,'white');circle(x,y,radius,color)
@@ -521,38 +558,6 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
     for (const [id,pos] of centers) if (id!==focus && id!==props.selected) drawPoint(id,pos)
     if (props.selected && props.selected!==focus && centers.has(props.selected)) drawPoint(props.selected,centers.get(props.selected)!)
     if (focus && centers.has(focus)) drawPoint(focus,centers.get(focus)!)
-
-    if (depth>2 && selectedDot && props.excerpt!==undefined) {
-      const {x,y}=project(selectedDot)
-      if (visible(x,y,0,0)) {
-        const t=depth-2, w=Math.min(300,width-24)
-        const left=Math.max(12,Math.min(width-12-w,x-w/2))
-        const top=y>178 ? y-132 : y+46
-        const {point}=selectedDot
-        const detail=props.excerpt || (isLit(point) ? '核对摘录中…'
-          : point.description ? point.description : '尚未绑定可读原文')
-        ctx.save()
-        ctx.translate(x,y);ctx.scale(.83+.17*t,.83+.17*t);ctx.translate(-x,-y)
-        ctx.globalAlpha=t
-        ctx.shadowColor='#143e3825';ctx.shadowBlur=20;ctx.shadowOffsetY=5
-        ctx.lineWidth=1
-        ctx.fillStyle='#fffefa';ctx.strokeStyle='#d5dccf'
-        ctx.beginPath();ctx.roundRect(left,top,w,108,9);ctx.fill();ctx.stroke()
-        ctx.shadowColor='transparent'
-        ctx.textAlign='left'
-        ctx.fillStyle='#ae402d';ctx.fillRect(left+15,top+16,3,15)
-        ctx.font='600 15px '+font;ctx.fillStyle='#183832'
-        ctx.fillText(label(point.name,w-48),left+27,top+24)
-        ctx.font='14px '+font;ctx.fillStyle='#344b47'
-        const line=detail.replace(/\s+/g,' ').trim()
-        const first=label(line,w-32)
-        const split=first===line?line.length:first.length-1
-        ctx.fillText(line.slice(0,split),left+16,top+54)
-        ctx.fillText(label(line.slice(split),w-32),left+16,top+80)
-        ctx.restore()
-        if (t>=.5) painted.push({x:left+w/2,y:top+54,w:w/2,h:54,id:point.id,title:point.name})
-      }
-    }
   }
   ctx.globalAlpha=1
   return painted
@@ -659,7 +664,7 @@ watch([()=>props.points,props.tree.notes],()=>{
   if (!hadFocus && props.selected && width && height) reveal(props.selected)
   drawSoon()
 },{immediate:true})
-watch([()=>props.matches,()=>props.excerpt,()=>props.selectedArea],drawSoon)
+watch([()=>props.matches,()=>props.selectedArea],drawSoon)
 watch(()=>props.selected,id=>{
   tracedArea=undefined
   if (id && width && height) reveal(id)
@@ -687,12 +692,11 @@ onUnmounted(()=>{observer.disconnect();cancelAnimationFrame(frame)})
       <button v-for="(name,key) in layers" :key="key" :aria-pressed="layer===key" @click="goTo(key)">{{ name }}</button>
     </div>
     <button v-if="links.length" class="trace" @click="emit('trace',links)"><ListTree/>引用清单</button>
-    <span v-if="layer==='excerpt' && !props.selected && points.length" class="hint">点选知识点查看摘录</span>
     <div class="legend"><i/>亮点<i/>灰点</div>
     <div class="zoom">
-      <button aria-label="缩小云图" :disabled="view.z<=low" @click="zoom(0.8)"><Minus/></button>
+      <button aria-label="缩小云图" :disabled="view.z<=low" @click="zoom(1/zoomStep)"><Minus/></button>
       <span>{{ Math.round(view.z*100) }}%</span>
-      <button aria-label="放大云图" :disabled="view.z>=high" @click="zoom(1.25)"><Plus/></button>
+      <button aria-label="放大云图" :disabled="view.z>=high" @click="zoom(zoomStep)"><Plus/></button>
       <button aria-label="适应画布" title="适应画布" @click="fit(true)"><Maximize/></button>
     </div>
   </div>
@@ -703,8 +707,6 @@ onUnmounted(()=>{observer.disconnect();cancelAnimationFrame(frame)})
   position:relative; min-width:0; min-height:0; width:100%; height:100%; overflow:hidden;
   background:#f7f5ee; container-type:inline-size;
 }
-.hint { position:absolute; bottom:64px; left:50%; transform:translateX(-50%); color:#36564f;
-  padding:6px 12px; white-space:nowrap; border-radius:8px; background:#fffefa; pointer-events:none }
 canvas { display:block; width:100%; height:100%; cursor:grab; touch-action:none }
 canvas:active { cursor:grabbing }
 .legend,.zoom,.levels,.trace { position:absolute; display:flex; align-items:center; font-size:12px; color:var(--muted) }

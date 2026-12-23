@@ -27,7 +27,7 @@ const map = ref<InstanceType<typeof PointMap>>()
 const selectedArea = computed(()=>selectedAreaId.value ? map.value?.emptyArea(selectedAreaId.value) : undefined)
 const trace = ref<InstanceType<typeof TraceDialog>>()
 const tracing = ref(false)
-const layer = ref<Layer>('point')
+const layer = ref<Layer>('region')
 const item=computed(()=>current.value?.binding)
 const excerpt = ref('')
 const excerptIssue = ref('')
@@ -38,7 +38,7 @@ const home = computed(()=>{
   const path=page ? props.tree.path(page) : []
   return path.length ? path.slice(0,2).map(n=>n.title).join(' / ') : '岛外 · 暂无有效原文'
 })
-const snippet=computed(()=>layer.value==='excerpt' && item.value?.state==='ok' ? item.value : undefined)
+const snippet=computed(()=>layer.value==='point' && item.value?.state==='ok' ? item.value : undefined)
 watch(()=>props.selected,(id)=>{
   showList.value=false
   if (id) selectedAreaId.value=undefined
@@ -262,13 +262,10 @@ function bind(add:(item:Binding)=>void,current?:Binding) { void picker.value?.op
         <div v-else class="binding">
           <template v-if="item.state==='ok'">
             <strong>{{ bindingLabel(item) }}</strong>
-            <div class="source-actions">
-              <button :aria-label="'打开原文：'+item.title" :disabled="loading" @click="read(item)">
-                <ArrowUpRight/>打开原文
-              </button>
-              <button v-if="!snippet" @click="map?.showExcerpt()">摘录</button>
-            </div>
-            <div v-if="item===snippet" class="snippet">
+            <button class="open-source" :aria-label="'打开原文：'+item.title" :disabled="loading" @click="read(item)">
+              <ArrowUpRight/>打开原文
+            </button>
+            <div v-if="snippet" class="snippet">
               <p>{{ excerpt || excerptIssue || '正在读取摘录…' }}</p>
             </div>
           </template>
@@ -346,9 +343,8 @@ function bind(add:(item:Binding)=>void,current?:Binding) { void picker.value?.op
 .results small { display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-size:12px }
 .binding { margin-top:12px; font-size:13px; line-height:1.65 }
 .binding strong { font-weight:550 }
-.source-actions { display:flex; gap:4px; margin:4px 0 0 -7px }
-.source-actions button,.trail { color:var(--accent); font-size:13px; height:28px; padding-inline:7px }
-.source-actions button:first-child { font-weight:550 }
+.open-source,.trail { color:var(--accent); font-size:13px; height:28px; padding-inline:7px }
+.open-source { display:flex; margin:4px 0 0 -7px; font-weight:550 }
 .snippet { background:var(--sidebar); border-radius:6px; padding:9px 12px; margin-top:7px }
 .snippet p { white-space:pre-wrap; line-height:1.75; max-height:160px; overflow:auto }
 .items p { padding:16px; text-align:center }

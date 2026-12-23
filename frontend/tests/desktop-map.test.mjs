@@ -21,8 +21,8 @@ async function openMap(t,animated=false) {
 
 test('map: a new layer, a reversed wheel and a drag interrupt zoom without replaying the old target',async t=>{
   const {p,click,canvas}=await openMap(t,true)
-  await click('知识')
-  await mapSettled(p,'point')
+  await click('方向')
+  await mapSettled(p,'group')
   const zoom=async()=>parseInt(await p.locator('.zoom span').innerText())
   const box=await canvas.boundingBox()
   const clientX=box.x+box.width/2, clientY=box.y+box.height/2
@@ -31,7 +31,7 @@ test('map: a new layer, a reversed wheel and a drag interrupt zoom without repla
   // Step the page clock, not wall time, so each interruption lands mid-flight.
   await p.clock.pauseAt(Date.now()+1000)
   const start=await zoom()
-  await button(p,'原文').dispatchEvent('click')
+  await button(p,'知识').dispatchEvent('click')
   await p.clock.runFor(48)
   assert.equal(await canvas.getAttribute('data-transitioning'),'true')
   assert.ok(await zoom()>start)
@@ -53,7 +53,7 @@ test('map: a new layer, a reversed wheel and a drag interrupt zoom without repla
   await p.clock.runFor(48)
   assert.ok(await zoom()<rising)
 
-  await button(p,'原文').dispatchEvent('click')
+  await button(p,'方向').dispatchEvent('click')
   await p.clock.runFor(48)
   const interrupted=await zoom()
   assert.equal(await canvas.getAttribute('data-transitioning'),'true')
@@ -95,7 +95,7 @@ async function checkHover(canvas,position) {
 test('map: hovering a point highlights its citations without removing the other visible curves',async t=>{
   const {p,canvas}=await openMap(t)
   const levels=p.getByRole('group',{name:'云图层级'})
-  assert.deepEqual(await levels.getByRole('button').allTextContents(),['领域','方向','知识','原文'])
+  assert.deepEqual(await levels.getByRole('button').allTextContents(),['领域','方向','知识'])
   await button(p,'领域').click()
   await mapSettled(p,'region')
   await recordCurves(canvas)
@@ -134,7 +134,7 @@ test('map: reduced motion draws the requested layer on the next frame',async t=>
   const {p,click}=await openMap(t)
   await click('知识')
   await mapSettled(p,'point')
-  for (const [name,level] of [['领域','region'],['原文','excerpt']]) {
+  for (const [name,level] of [['领域','region'],['知识','point']]) {
     const state=await button(p,name).evaluate(async control=>{
       control.click()
       await new Promise(requestAnimationFrame)
@@ -144,3 +144,110 @@ test('map: reduced motion draws the requested layer on the next frame',async t=>
     assert.equal(state.transitioning,undefined)
   }
 })
+
+async function smallMap(t,reverse=false) {
+  const {p,click}=await workspace(t)
+  await p.setViewportSize({width:1920,height:1080})
+  await p.evaluate(reverse=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    const points=['黎曼猜想','数学分析·致谢'].map((name,i)=>({
+      id:'k'+i,name,description:'',visits:null,
+      binding:{note:i?'b':'a',kind:'page',anchor:null,revision:1,start:0,end:3,state:'ok'},
+      references:i===(reverse?0:1)?[{target:'k'+(1-i),line:2,embed:false}]:[],
+    }))
+    ipc.invoke=async(cmd,args)=>{
+      const result=await invoke(cmd,args)
+      if(cmd==='select_library') {
+        result.pages[0].title='数学'
+        result.pages[1].title='数学分析'
+      }
+      if(cmd==='knowledge' && args.op==='points.list') result.points=points
+      return result
+    }
+  },reverse)
+  await click('打开知识库')
+  await click('知识云图')
+  const canvas=p.locator('canvas[data-count="2"]')
+  await canvas.waitFor()
+  return {p,click,canvas}
+}
+
+test('map: a small library returns to its region when zooming out to the overview',async t=>{
+  const {p,click,canvas}=await smallMap(t)
+  const percent=async()=>parseInt(await p.locator('.zoom span').innerText())
+  await click('领域')
+  await mapSettled(p,'region')
+  const initial=await percent()
+  assert.equal(initial,115)
+  const box=await canvas.boundingBox()
+  const clientX=box.x+box.width/2,clientY=box.y+box.height/2
+  for (const [deltaY,level] of [[-150,'group'],[-150,'point'],[150,'group'],[150,'region']]) {
+    await canvas.dispatchEvent('wheel',{clientX,clientY,deltaY})
+    await mapSettled(p,level)
+  }
+  assert.equal(await percent(),initial)
+  for (let i=0;i<3;i++) await canvas.dispatchEvent('wheel',{clientX,clientY,deltaY:170})
+  await p.waitForFunction(()=>parseInt(document.querySelector('.zoom span').textContent)<=55)
+  assert.equal(await canvas.getAttribute('data-level'),'region')
+
+  await click('适应画布')
+  await mapSettled(p,'region')
+  assert.equal(await percent(),initial)
+  for (const [control,level] of [['放大云图','group'],['放大云图','point'],['缩小云图','group'],['缩小云图','region']]) {
+    await click(control)
+    await mapSettled(p,level)
+  }
+  assert.equal(await percent(),initial)
+  await click('方向')
+  await mapSettled(p,'group')
+  const middle=await percent()
+  await click('知识')
+  await mapSettled(p,'point')
+  assert.ok(initial<middle && middle<await percent())
+  await click('缩小云图')
+  await mapSettled(p,'group')
+})
+
+// One subdomain and one point directly on its parent have different shapes.
+// Read the geometry the canvas actually draws, not the layout's world coordinates.
+for (const reverse of [false,true]) {
+  test('map: direction links connect '+(reverse?'parent point → subdomain':'subdomain → parent point'),async t=>{
+    const {p,click,canvas}=await smallMap(t,reverse)
+    await canvas.evaluate(el=>{
+      const ctx=el.getContext('2d')
+      let start
+      for(const [method,record] of Object.entries({
+        clearRect(){el.frame={}},
+        moveTo(x,y){
+          const pos=ctx.getTransform().transformPoint({x,y})
+          start={x:pos.x,y:pos.y}
+        },
+        quadraticCurveTo(cx,cy,x,y){el.frame.curve=[start,{x,y}]},
+        lineTo(){el.frame.tip=start},
+        arc(x,y,r){el.frame.point={x,y,r}},
+        fillText(text,x,y){
+          if(text==='数学分析') el.frame.island={x,y,halfWidth:ctx.measureText(text).width/2}
+          if(text==='1') el.frame.badge={x,y}
+        },
+      })) {
+        const draw=ctx[method].bind(ctx)
+        ctx[method]=(...args)=>{record(...args);draw(...args)}
+      }
+    })
+    await click('方向')
+    await p.locator('canvas[data-level="group"]:not([data-transitioning])').waitFor()
+    const {curve,point,island,tip,badge}=await canvas.evaluate(el=>el.frame)
+    const [shore,dot]=reverse?curve.reverse():curve
+    const distance=pos=>Math.hypot(pos.x-point.x,pos.y-point.y)
+    assert.ok(distance(dot)<=point.r+4,`curve ends ${distance(dot)} px from a point of radius ${point.r}`)
+    assert.ok(Math.abs(shore.x-island.x)<=island.halfWidth+9 && Math.abs(shore.y-island.y)<18,
+      'curve must reach the visible subdomain name')
+    if(!reverse) assert.ok(Math.abs(distance(tip)-point.r)<5,'arrow tip must reach the point rim')
+    assert.ok(badge,'the citation count must stay visible')
+    await canvas.click({position:badge})
+    const trace=p.getByRole('dialog',{name:'引用清单'})
+    await trace.waitFor()
+    const names=['数学分析·致谢','黎曼猜想']
+    assert.deepEqual(await trace.locator('.relation button').allTextContents(),reverse?names.reverse():names)
+  })
+}
