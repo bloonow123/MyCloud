@@ -3,10 +3,11 @@ import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, 
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
-  ArrowLeft, ArrowUpRight, BookOpen, Cloud, Copy, Trash2, Check, ChevronDown, ChevronRight, CodeXml, FileText,
+  ArrowLeft, ArrowUpRight, Cloud, Copy, Trash2, Check, ChevronDown, ChevronRight, CodeXml, FileText,
   HardDrive, Network, PanelLeft, PanelLeftClose, Plus, Save, Search, Settings, X,
 } from '@lucide/vue'
 import { createEditor, outline, pageLink, pointLink, type Heading } from '../editor'
+import { setPagePoints, type PagePoint } from '../knowledgeMargin'
 import { resolveCapture, type CaptureSource } from '../capture'
 import type { Binding } from '../points'
 import EditorTools from './EditorTools.vue'
@@ -35,7 +36,6 @@ import { loadTypography, typographyStyle } from './typography'
 
 const Knowledge=defineAsyncComponent(()=>import('../Knowledge.vue'))
 const knowledgeView=ref<InstanceType<typeof Knowledge>>()
-const Atlas=defineAsyncComponent(()=>import('./Atlas.vue'))
 const library=shallowRef<Library>()
 const vaultDialog=ref<InstanceType<typeof VaultDialog>>()
 const tree=useDesktopTree(async (library,id)=>{
@@ -79,16 +79,18 @@ const editor=computed(()=>active.value && editors.get(active.value.id))
 const sidebar=ref(true)
 const settingsOpen=ref(false)
 const typography=shallowRef(loadTypography())
-const editorStyle=computed(()=>typographyStyle(typography.value))
 const source=ref(false)
 const replacing=ref(false)
 const host=ref<HTMLElement>()
 const imageInput=ref<HTMLInputElement>()
-const inAtlas=ref(false)
-const mountedAtlas=ref(false)
 const headings=shallowRef<Heading[]>([])
 const line=ref(1)
 const lines=ref(1)
+const editorStyle=computed(()=>({
+  ...typographyStyle(typography.value),
+  // Reserve the document's digits, not the current viewport's, to avoid a shift on scroll.
+  '--margin-digits':Math.max(3,String(lines.value).length),
+}))
 const opening=ref(false)
 const reading=ref(false)
 const failure=ref('')
@@ -97,6 +99,31 @@ const closing=ref<HTMLDialogElement>()
 const closingPage=shallowRef<DocumentState>()
 const recovering=ref(false)
 const outlineOpen=ref(true)
+const knowledgeOpen=ref(true)
+// Filter the library once per page/snapshot, not on every keystroke.
+const boundPoints=computed(()=>{
+  const id=active.value?.id
+  return id ? points.value?.points.value.filter(p=>p.binding?.note===id) ?? [] : []
+})
+const pagePoints=computed<PagePoint[]>((previous)=>{
+  const page=active.value
+  if (!page) return []
+  const rows=boundPoints.value.map(({id,name,binding},i)=>({
+    id,name,hue:(166+i*137)%360,range:page.bindingRange(binding!),
+  }))
+  rows.sort((a,b)=>(a.range?.first ?? Infinity)-(b.range?.first ?? Infinity))
+  // Most input stays on the same line. Do not issue a second editor
+  // transaction unless the actual margin or sidebar changed.
+  if (previous?.length===rows.length && rows.every((row,i)=>{
+    const old=previous[i]
+    return old.id===row.id && old.name===row.name && old.hue===row.hue &&
+      old.range?.first===row.range?.first && old.range?.last===row.range?.last
+  })) return previous
+  return rows
+})
+watch([editor,pagePoints],([entry,items])=>{
+  entry?.view.dispatch({effects:setPagePoints.of(items)})
+},{flush:'post'})
 const currentHeading=computed(()=>{
   const at=line.value
   for (let i=headings.value.length-1;i>=0;i--) {
@@ -168,7 +195,7 @@ async function openNote(id:PageId,explicit=true) {
       editors.set(id,entry)
       pages.set(id,page)
     }
-    knowledge.value=inAtlas.value=false
+    knowledge.value=false
     if (childList.value && active.value?.id!==id) childList.value.open=false
     for (const [key,entry] of editors) entry.view.dom.hidden=key!==id
     active.value=page
@@ -200,7 +227,7 @@ watch([typography,settingsOpen],()=>{
 async function closeSettings() {
   settingsOpen.value=false
   await nextTick()
-  if (!inAtlas.value && !active.value?.recovery) editor.value?.view.focus()
+  if (!active.value?.recovery) editor.value?.view.focus()
 }
 
 function toggleSource() {
@@ -250,7 +277,7 @@ function confirmReference(message:string):Promise<boolean> {
 
 function pickLink(trigger=false) {
   const original=editor.value
-  if (!original || active.value?.recovery || picking.value || inAtlas.value || knowledge.value) return
+  if (!original || active.value?.recovery || picking.value || knowledge.value) return
   const {doc,selection}=original.view.state
   void reference.value?.open({mode:'insert',accept(markdown,embed){
     if (original!==editor.value || original.view.state.doc!==doc || !original.view.state.selection.eq(selection)) {
@@ -270,14 +297,17 @@ async function pickCitation() {
   const {doc,selection}=original.view.state
   const revision=page.revision
   const current=()=>ticket===navigation && lib===library.value && !treeBlocked.value && !locked.value &&
-    !leaving.value && !picking.value && !knowledge.value && !inAtlas.value && !page.writing && !page.pending &&
+    !leaving.value && !picking.value && !knowledge.value && !page.writing && !page.pending &&
     original===editor.value && doc===original.view.state.doc && selection.eq(original.view.state.selection)
   const {head}=selection.main
   try {
     await model.refresh()
     if (!current() || page.revision!==revision || document.querySelector('dialog[open]')) return
-    const contains=page.originsAt(head)
-    const candidates=model.points.value.filter(p=>contains(p.binding))
+    const row=doc.lineAt(head).number
+    const candidates=boundPoints.value.filter(p=>{
+      const range=page.bindingRange(p.binding!)
+      return range && row>=range.first && row<=range.last
+    })
     const choices:OriginChoice[]=[]
     if (!candidates.length) {
       if (page.dirty) {
@@ -446,7 +476,7 @@ function repair(id:string,anchor:string) {
 }
 
 function refreshVisible() {
-  if (editor.value && !knowledge.value && !inAtlas.value) {
+  if (editor.value && !knowledge.value) {
     refreshPointLinks(editor.value.view)
     refreshEmbeds(editor.value.view)
   }
@@ -638,7 +668,7 @@ function keydown(event:KeyboardEvent) {
     }
     return
   }
-  if (event.altKey && event.key==='ArrowLeft' && previousPage.value && !inAtlas.value) {
+  if (event.altKey && event.key==='ArrowLeft' && previousPage.value) {
     event.preventDefault()
     void goBack()
     return
@@ -646,7 +676,7 @@ function keydown(event:KeyboardEvent) {
   if (!modifier || !['s','/','w','n','tab','p','k','f'].includes(key)) return
   if ((key==='f' || key==='k') && event.defaultPrevented) return
   event.preventDefault()
-  if (inAtlas.value || opening.value || recovering.value) return
+  if (opening.value || recovering.value) return
   if (key==='k' && event.altKey) return void pickCitation()
   if (key==='p' || key==='k') return searchDialog.value?.open()
   if (key==='n') {
@@ -673,7 +703,7 @@ const leaving=ref(false)
 const unresolved=computed(()=>dirty.value.some(page=>page.pending))
 
 const unsafe=computed(()=>new Set([...pages.values()].filter(p=>p.dirty || p.pending || p.recovery || p.writing).map(p=>p.id)))
-useVisits(()=>reading.value && !picking.value && !switching.value && !managing.value && !settingsOpen.value && !knowledge.value && !inAtlas.value &&
+useVisits(()=>reading.value && !picking.value && !switching.value && !managing.value && !settingsOpen.value && !knowledge.value &&
   !closingPage.value && !active.value?.recovery ? active.value?.id : undefined)
 const vault=useVault({
   current:()=>library.value?.id ?? null,
@@ -689,7 +719,7 @@ const vault=useVault({
       return '请先核对页面树和知识云图中的操作。'
     }
     if (picking.value || switching.value || leaving.value || opening.value || recovering.value || managing.value ||
-        knowledge.value || inAtlas.value || document.querySelector('dialog[open]') || editor.value?.view.composing) {
+        knowledge.value || document.querySelector('dialog[open]') || editor.value?.view.composing) {
       return '远端有新版本，请返回编辑区后接收。'
     }
     return ''
@@ -745,11 +775,10 @@ async function showLibrary(selected:Library) {
   }
   pages.clear()
   active.value=undefined
-  mountedAtlas.value=false
-  inAtlas.value=false
   if (!receiving) {
     sidebar.value=true
     outlineOpen.value=true
+    knowledgeOpen.value=true
   }
   source.value=false
   headings.value=[]
@@ -782,7 +811,7 @@ async function keepDrafts() {
   }
 }
 
-async function choose(action:'open'|'create'|'samples') {
+async function choose(action:'open'|'create') {
   if (switching.value || running.value || locked.value || opening.value || saving.value || busy.value || recovering.value) return
   switching.value=true
   selectionError.value=''
@@ -926,7 +955,7 @@ onUnmounted(()=>{
         @create="parent=>pageDialog?.open({kind:'create',parent})"
         @rename="id=>pageDialog?.open({kind:'rename',id})"
         @move="id=>pageDialog?.open({kind:'move',id})"/>
-      <template v-if="!inAtlas && headings.length">
+      <template v-if="headings.length">
         <button class="side-label outline-toggle" :aria-expanded="outlineOpen" @click="outlineOpen=!outlineOpen">
           本篇大纲<ChevronDown v-if="outlineOpen"/><ChevronRight v-else/>
         </button>
@@ -936,13 +965,26 @@ onUnmounted(()=>{
             :title="h.text" @click="editor?.jump(h.line)">{{ h.text }}</button>
         </div>
       </template>
+      <template v-if="active">
+        <button class="side-label outline-toggle" :aria-expanded="knowledgeOpen" @click="knowledgeOpen=!knowledgeOpen">
+          本篇知识点<ChevronDown v-if="knowledgeOpen"/><ChevronRight v-else/>
+        </button>
+        <div v-show="knowledgeOpen" class="outline page-points">
+          <span v-if="!pagePoints.length" class="no-points">暂无知识点</span>
+          <button v-for="{id,name,range,hue} in pagePoints" :key="id"
+            :class="{here:range && line>=range.first && line<=range.last}"
+            :title="name" :disabled="!range || !!active.recovery" @click="range && editor?.jump(range.first)">
+            <i :style="{backgroundColor:'hsl('+hue+' 54% 46%)'}"></i>
+            <span>{{ name }}</span>
+            <small>{{ !range ? '待定位' : range.first===range.last ? range.first : range.first+'–'+range.last }}</small>
+          </button>
+        </div>
+      </template>
       <div class="mountains" aria-hidden="true"></div>
       <div class="shelf">
         <button class="entry" :disabled="treeBlocked" @click="organize?.open({mode:'trash'})"><Trash2/>回收站</button>
-        <button v-if="byId.has('welcome')" class="entry" :aria-pressed="inAtlas" :disabled="opening"
-          @click="flushActiveDraft(); mountedAtlas=true; inAtlas=true"><BookOpen/>示例云图</button>
         <button class="entry settings" title="排版设置 (Ctrl+,)" aria-label="排版设置" :disabled="opening"
-          @click="settingsOpen=true"><Settings/><span v-if="!byId.has('welcome')">排版设置</span></button>
+          @click="settingsOpen=true"><Settings/><span>排版设置</span></button>
       </div>
       <button class="device backup" aria-label="备份与同步" :title="vault.remoteIssue.value || vault.error.value || '备份与同步'"
         @click="vaultDialog?.open()">
@@ -956,26 +998,23 @@ onUnmounted(()=>{
     <main v-show="!picking && !knowledge" :inert="locked || leaving">
       <header>
         <button v-if="!sidebar" class="icon" title="展开侧栏" aria-label="展开侧栏" @click="sidebar=true"><PanelLeft/></button>
-        <button v-if="previousPage && !inAtlas" class="back" :title="previousPage.kind==='map'?'返回云图 (Alt+←)':'返回原稿 (Alt+←)'" @click="goBack">
+        <button v-if="previousPage" class="back" :title="previousPage.kind==='map'?'返回云图 (Alt+←)':'返回原稿 (Alt+←)'" @click="goBack">
           <ArrowLeft/>{{ previousPage.kind==='map'?'返回云图':'返回原稿' }}
         </button>
-        <div v-if="inAtlas" class="crumb"><span>{{ library?.name }}</span><ChevronRight/>示例云图</div>
-        <template v-else>
-          <div ref="tabs" class="tabs" role="tablist" aria-label="已打开的页面">
-            <div v-for="[id,page] in pages" :key="id" class="tab" :class="{chosen:id===active?.id}">
-              <button role="tab" :aria-selected="id===active?.id" :title="tree.path(id).map(n=>n.title).join(' / ')"
-                :aria-label="byId.get(id)?.title" @click="openNote(id)">
-                <i v-if="page.dirty || page.recovery" title="未保存"></i><FileText v-else/>
-                <span>{{ byId.get(id)?.title }}</span>
-              </button>
-              <button class="close-tab" :disabled="page.writing || opening || recovering"
-                :aria-label="'关闭：'+byId.get(id)?.title" @click="askClose(page)"><X/></button>
-            </div>
+        <div ref="tabs" class="tabs" role="tablist" aria-label="已打开的页面">
+          <div v-for="[id,page] in pages" :key="id" class="tab" :class="{chosen:id===active?.id}">
+            <button role="tab" :aria-selected="id===active?.id" :title="tree.path(id).map(n=>n.title).join(' / ')"
+              :aria-label="byId.get(id)?.title" @click="openNote(id)">
+              <i v-if="page.dirty || page.recovery" title="未保存"></i><FileText v-else/>
+              <span>{{ byId.get(id)?.title }}</span>
+            </button>
+            <button class="close-tab" :disabled="page.writing || opening || recovering"
+              :aria-label="'关闭：'+byId.get(id)?.title" @click="askClose(page)"><X/></button>
           </div>
-          <button class="icon new-page" title="新建根页面 (Ctrl+N)" aria-label="新建页面" :disabled="treeBlocked"
-            @click="pageDialog?.open({kind:'create',parent:null})"><Plus/></button>
-        </template>
-        <div class="actions" v-if="active && !inAtlas" :inert="waitingForTree">
+        </div>
+        <button class="icon new-page" title="新建根页面 (Ctrl+N)" aria-label="新建页面" :disabled="treeBlocked"
+          @click="pageDialog?.open({kind:'create',parent:null})"><Plus/></button>
+        <div class="actions" v-if="active" :inert="waitingForTree">
           <div class="modes" :inert="!!active.recovery">
             <button :aria-pressed="!source" @click="source && toggleSource()">即时编辑</button>
             <button :aria-pressed="source" @click="!source && toggleSource()"><CodeXml/>源码</button>
@@ -983,7 +1022,6 @@ onUnmounted(()=>{
           <button class="save" title="保存到本机 (Ctrl+S)" :disabled="active.writing || !active.dirty || !!active.recovery"
             @click="saveCurrent()"><Save/>{{ active.writing?'处理中':active.pending?(active.retry?'重试原保存':'核对保存'):'保存' }}</button>
         </div>
-        <button v-else-if="inAtlas" class="actions" @click="active ? openNote(active.id) : inAtlas=false"><ArrowLeft/>返回笔记</button>
       </header>
       <div v-if="warning || pending" role="alert" class="notice">
         <span>{{ warning || (busy?'正在核对页面变更…':'页面变更结果待核。') }}</span>
@@ -993,8 +1031,7 @@ onUnmounted(()=>{
         <span>知识点变更待核对，已保留原请求。请勿重复提交。</span>
         <button :disabled="opening" @click="showKnowledge()">前往云图核对</button>
       </div>
-      <Atlas v-if="mountedAtlas" v-show="inAtlas" @open="openNote"/>
-      <div v-show="!inAtlas" class="writing" :inert="waitingForTree"
+      <div class="writing" :inert="waitingForTree"
         @keydown="reading=true" @pointerdown="reading=true" @wheel.passive="reading=true">
         <EditorTools v-if="active" :inert="!!active.recovery" :tree-blocked="treeBlocked" :has-selection="hasSelection"
           @run="editor?.run($event)" @image="imageInput?.click()" @reference="pickLink()" @collect="collectPoint()" @cite="pickCitation()"
@@ -1010,8 +1047,8 @@ onUnmounted(()=>{
             <ChevronDown v-if="replacing"/><ChevronRight v-else/>
           </button>
           <div v-if="!active && !opening" class="empty">
-            <button :disabled="treeBlocked" @click="pageDialog?.open({kind:'create',parent:null})"><Plus/>新建根页面</button>
-            <button @click="sidebar=true">从侧栏打开已有笔记</button>
+            <button class="primary" :disabled="treeBlocked" @click="pageDialog?.open({kind:'create',parent:null})"><Plus/>{{ notes.length ? '新建根页面' : '新建第一个页面' }}</button>
+            <button v-if="notes.length" @click="sidebar=true">从侧栏打开已有笔记</button>
           </div>
           <div v-if="active?.recovery" class="restore">
             <div class="card">
@@ -1068,7 +1105,7 @@ onUnmounted(()=>{
     </div>
     <VaultDialog ref="vaultDialog" :vault="vault" :name="library?.name"/>
     <TypographyDialog v-if="settingsOpen" v-model="typography" :source="source"
-      :paper="!inAtlas && !active?.recovery ? editor?.view.contentDOM : undefined" @close="closeSettings"/>
+      :paper="!active?.recovery ? editor?.view.contentDOM : undefined" @close="closeSettings"/>
     <div v-if="unverified" class="restore">
       <div class="card" role="alert">
         <h2>需要核实当前知识库</h2>
@@ -1139,7 +1176,7 @@ onUnmounted(()=>{
 .desktop.configuring { padding-left:var(--settings-width) }
 .desktop aside {
   position:static; width:clamp(220px,19.2vw,264px);
-  padding-bottom:7px; font-size:13px;
+  padding-bottom:7px; font-size:13px; overflow-y:auto;
 }
 .brand { height:64px; padding:0 3px; margin:0; gap:8px }
 .brand img { width:33px; height:33px }
@@ -1167,9 +1204,14 @@ button.islands:not(:disabled):hover { background-color:#cbe7dc; color:#0d584f; b
 .desktop aside :deep(.node:not(.current):is(:hover,.opened)) { background:#e3ede7 }
 .desktop aside :deep(.page-link svg) { width:15px; color:var(--muted) }
 .outline-toggle { justify-content:space-between; margin-top:7px }
-.outline { flex:0 1 auto; min-height:56px; max-height:25vh; margin:0 2px 0 10px }
+.outline { flex:0 1 auto; min-height:29px; max-height:22vh; margin:0 2px 0 10px }
 .outline button { color:var(--muted); border-color:var(--line); height:27px; font-size:12px }
 .outline button.here { color:var(--accent); border-color:var(--accent) }
+.page-points button { display:flex; align-items:center; gap:7px; padding:0 7px 0 10px }
+.page-points button i { flex:none; width:8px; height:8px; border-radius:50%; opacity:.8 }
+.page-points button span { color:inherit; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.page-points small { margin-left:auto; font-size:11px; font-variant-numeric:tabular-nums }
+.no-points { display:block; padding:5px 10px }
 .mountains {
   flex:1 3 114px; min-height:62px; max-height:155px;
   margin:auto -14px 0; pointer-events:none;
@@ -1189,16 +1231,19 @@ button.islands:not(:disabled):hover { background-color:#cbe7dc; color:#0d584f; b
   .brand img { width:28px; height:28px }
   button.islands { height:41px; margin:6px 0 2px; background-size:auto 60px }
   .outline-toggle { margin-top:3px }
-  .mountains { min-height:48px; flex-basis:64px }
+  .mountains { min-height:0; flex-basis:64px }
   .shelf button,.device { height:29px }
+}
+@media (max-height:560px) {
+  .mountains { background:none; flex-basis:0 }
 }
 header { height:49px; padding:0 14px; gap:8px }
 header .back { flex:none; font-size:13px; padding-inline:6px; color:var(--accent) }
-.crumb span { color:var(--muted); text-overflow:ellipsis; overflow:hidden }
 .tab { max-width:100%; color:var(--muted) }
 .tab [role=tab] { min-width:0; height:31px }
 .tab.chosen .close-tab:hover { background:#c7e6de }
 .new-page { margin:0 }
+.empty .primary { color:white; justify-self:center }
 .actions { flex:none; gap:10px }
 .modes { background:var(--sidebar); padding:2px }
 .modes button { color:var(--muted) }

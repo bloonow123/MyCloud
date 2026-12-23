@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { ArrowLeft, CloudDownload, FolderClock, FolderOpen, FolderPlus, LibraryBig } from '@lucide/vue'
+import { ArrowLeft, CloudDownload, FolderClock, FolderOpen, FolderPlus } from '@lucide/vue'
 
 defineProps<{ current?:string; busy:boolean; error:string }>()
 defineEmits<{
-  choose:[action:'open'|'create'|'samples']
+  choose:[action:'open'|'create']
   recover:[source:'backup'|'github']
   back:[]
 }>()
@@ -22,7 +22,6 @@ defineEmits<{
       <div class="more">
         <button :disabled="busy" @click="$emit('recover','backup')"><FolderClock/>恢复本机备份</button>
         <button :disabled="busy" @click="$emit('recover','github')"><CloudDownload/>从 GitHub 接入</button>
-        <button :disabled="busy" @click="$emit('choose','samples')"><LibraryBig/>用三篇示例创建新库</button>
       </div>
       <div class="feedback" aria-live="polite">
         <span v-if="busy">正在准备知识库…</span>

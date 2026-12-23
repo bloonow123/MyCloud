@@ -1,7 +1,4 @@
-import { shallowRef } from 'vue'
-import topics from '../../../samples/demo-topics.json'
-import type { KnowledgePoint, Link } from '../points'
-import type { Page } from '../tree'
+import topics from '../../samples/demo-topics.json' with {type:'json'}
 
 const groups = [
   ...topics,
@@ -22,33 +19,23 @@ const groups = [
   ] },
 ]
 
-// Every path ends in a synthetic excerpt, never in an editable library document.
+// Feed the production map through mocked IPC, not a separate demo view.
 export function atlasSample() {
-  const pages = new Map<string,Page>()
-  const excerpts = new Map<string,string>()
-  function add(id:string, title:string, parent:string|null) {
+  const pages = new Map()
+  function add(id,title,parent) {
     if (!pages.has(id)) pages.set(id,{id,title,parent,revision:1,position:pages.size})
   }
   for (const group of groups) {
     const [region, branch] = group.topics.split('|')[0].split(' / ')
     add(region,region,null)
     add(group.id,branch,region)
-    for (const [key,name,text] of group.sections) {
+    for (const [key,name] of group.sections) {
       const id=group.id+'/'+key
       add(id,name,group.id)
-      excerpts.set(id,text)
     }
   }
-  const tree = {
-    notes:shallowRef([...pages.values()]),
-    path(id:string|null) {
-      const path:Page[]=[]
-      for (let page=id && pages.get(id);page;page=page.parent && pages.get(page.parent)) path.unshift(page)
-      return path
-    },
-  }
   const count=5000
-  const points=Array.from({length:count},(_,i):KnowledgePoint=>{
+  const points=Array.from({length:count},(_,i)=>{
     const batch=Math.floor(i/12)
     const group=groups[batch%groups.length]
     const section=(Math.floor(batch/groups.length)+Math.floor(i%12/2))%group.sections.length
@@ -56,7 +43,7 @@ export function atlasSample() {
     const note=group.id+'/'+key
     const lit=i%17!==0
     const next=String((i+1)%count)
-    const references:Link[]=[]
+    const references=[]
     if (lit) {
       references.push({target:next,line:0,embed:false})
       if (i%3===0) references.push({target:String((i+40)%count),line:1,embed:false})
@@ -68,5 +55,5 @@ export function atlasSample() {
       binding:lit?{note,anchor:null,kind:'page',start:0,end:1,revision:1,state:'ok',title:'示例 · '+name}:null,
     }
   })
-  return {points,tree,excerpts}
+  return {points,pages:[...pages.values()]}
 }

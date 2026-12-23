@@ -153,7 +153,8 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
       warning='无法清除重复的本机草稿，请重试。'
     }
   }
-  let current:Text|undefined
+  let baseline:Text|undefined
+  const current=shallowRef<Text>()
   let serialized:string|undefined
   let timer:number|undefined
   let lastWrite:Promise<unknown>=Promise.resolve()
@@ -162,34 +163,35 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     id, revision:saved.revision, assets:saved.assets.slice(),
     // A save takes snapshots before, during and after IPC. Flatten a large
     // immutable document only once; the next edit invalidates that string.
-    get text(){ return current ? (serialized ??= current.toString()) : saved.text },
+    get text(){ return current.value ? (serialized ??= current.value.toString()) : saved.text },
     get pending(){ return !!pending.value },
     dirty:false, writing:false, draftSaved:false, error:warning,
     retry,recovery,
     impact:undefined as Impact|undefined,
-    edit, save, flush, discard, originsAt,
+    edit, save, flush, discard, bindingRange,
   })
 
-  // Offer only plausible origins while typing. The Rust save path verifies
-  // the exact edit trace and the chosen origin before any edge is published.
-  function originsAt(pos:number) {
-    const base=Text.of(saved.text.split('\n'))
-    const row=(current ?? base).lineAt(pos)
-    return (binding:Binding|null)=>{
-      if (binding?.state!=='ok' || binding.note!==id || binding.revision!==saved.revision) return false
-      if (binding.kind==='page') return true
-      if (!changes || binding.start<0 || binding.end>base.lines || binding.start>=binding.end) return false
-      const from=changes.mapPos(base.line(binding.start+1).from,1)
-      const to=changes.mapPos(base.line(binding.end).to,-1)
-      // Ranges cover whole lines. Typing at either edge of a boundary
-      // line still belongs to it; starting a new line outside does not.
-      return from<to && row.to>=from && row.from<=to
-    }
+  // Preview one-based inclusive lines for both the margin and the citation
+  // picker. Rust verifies the original edit trace before publishing changes.
+  function bindingRange(binding:Binding) {
+    if (binding.note!==id || binding.state!=='ok' || binding.revision!==page.revision) return
+    const doc=current.value
+    if (binding.kind==='page') return {first:1,last:doc?.lines ?? binding.end}
+    if (binding.start<0 || binding.start>=binding.end) return
+    if (!doc) return {first:binding.start+1,last:binding.end}
+    if (!changes) return
+    const base=baseline ??= Text.of(saved.text.split('\n'))
+    if (binding.end>base.lines || changes.length!==base.length || changes.newLength!==doc.length) return
+    // Stay on the original side of a newline inserted at either boundary.
+    const from=changes.mapPos(base.line(binding.start+1).from,1)
+    const to=changes.mapPos(base.line(binding.end).to,-1)
+    if (from>=to) return
+    return {first:doc.lineAt(from).number,last:doc.lineAt(to).number}
   }
 
   // Keep CodeMirror's immutable document until a draft or Ctrl+S needs bytes.
   function edit(doc:Text, delta:ChangeSet, image?:Asset) {
-    current=doc
+    current.value=doc
     serialized=undefined
     // Restoring replaces the whole buffer in the view, not in the original edit trace.
     if (page.recovery) {
@@ -227,7 +229,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     window.clearTimeout(timer)
     timer=undefined
     if (page.recovery || discarding) return
-    const version=current
+    const version=current.value
     const note=snapshot()
     page.dirty=!!pending.value || note.text!==saved.text || shifted(changes)
     if (!page.dirty) changes=ChangeSet.empty(saved.text.length)
@@ -235,12 +237,12 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     const write=persist(buffer)
     try {
       await write
-      if (write===lastWrite && version===current) {
+      if (write===lastWrite && version===current.value) {
         page.draftSaved=!!buffer
         if (page.error===storageWarning) page.error=''
       }
     } catch {
-      if (write===lastWrite && version===current) {
+      if (write===lastWrite && version===current.value) {
         page.draftSaved=false
         page.error=storageWarning
       }
@@ -250,7 +252,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
   async function discard() {
     if (page.writing || pending.value || discarding) throw new Error('操作尚未完成，不能丢弃草稿。')
     discarding=true
-    const version=current
+    const version=current.value
     window.clearTimeout(timer)
     timer=undefined
     try {
@@ -261,11 +263,11 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     } finally {
       discarding=false
     }
-    if (version!==current) {
+    if (version!==current.value) {
       await flush()
       throw new Error('输入已变化，请重新确认是否丢弃。')
     }
-    current=undefined
+    current.value=undefined
     serialized=undefined
     changes=ChangeSet.empty(saved.text.length)
     tail=undefined
@@ -321,6 +323,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
       if (receipt.revision>saved.revision) {
         const assets=[...saved.assets,...request.assets].filter(a=>request.text.includes('assets/'+a.name))
         saved={id,revision:receipt.revision,text:request.text,assets}
+        baseline=undefined
         page.revision=receipt.revision
       }
       // A failed startup lookup can be followed by a successful read of the

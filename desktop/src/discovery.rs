@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn visits_merge_overlaps_without_double_counting_at_midnight() -> Checked<()> {
         let dir = tempdir()?;
-        let mut ws = Workspace::create(dir.path(), false)?;
+        let mut ws = Workspace::with_scratch(dir.path(), &[])?;
         let event = |sequence| Visit {
             id: "scratch".into(),
             kind: None,

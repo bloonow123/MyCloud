@@ -223,9 +223,9 @@ async function confirm() {
         <small v-if="intent.mode==='insert' || intent.mode==='copy'" class="hint">{{ embed ? '在笔记内显示内容，随来源保存而更新。' : '即时编辑时，Ctrl + 点击链接可跳转到原文。' }}</small>
         <div class="selector">
           <select aria-label="引用范围" v-model="kind" @change="choice=0">
-            <option v-if="intent.mode!=='repair'" value="page">整页</option>
+            <option v-if="intent.mode!=='repair'" value="page">{{ intent.mode==='evidence' ? '页面' : '整页' }}</option>
             <option value="section" :disabled="!page.choices.some(c=>c.kind==='section')">章节</option>
-            <option value="element" :disabled="!page.choices.some(c=>c.kind==='element')">完整元素</option>
+            <option value="element" :disabled="!page.choices.some(c=>c.kind==='element')">{{ intent.mode==='evidence' ? '元素' : '完整元素' }}</option>
             <option value="range">行范围</option>
           </select>
           <template v-if="kind==='range'">

@@ -7,6 +7,7 @@ import { GFM } from '@lezer/markdown'
 import { tags } from '@lezer/highlight'
 import { openSearchPanel, search, searchKeymap } from '@codemirror/search'
 import { imageTypes, liveCursor, liveMarkdown, mathSyntax, paragraphSpacing } from './live'
+import { knowledgeMargin, pagePointState } from './knowledgeMargin'
 import { searchHighlight } from './searchNavigation'
 import type { DocumentState } from './desktop/document'
 import type { Asset } from './session'
@@ -124,8 +125,8 @@ export function createEditor(parent: HTMLElement, s: EditorDocument, paragraphGa
   const mode = new Compartment()
   const spacing = new Compartment()
   let inserted: Asset | undefined
-  const live = liveMarkdown(name => inserted?.name === name ? inserted.data : s.assets.find(a => a.name === name)?.data,
-    openPage, repair, warn, confirm, points)
+  const live = [knowledgeMargin,liveMarkdown(name => inserted?.name === name ? inserted.data : s.assets.find(a => a.name === name)?.data,
+    openPage, repair, warn, confirm, points)]
   const display = (raw: boolean) => raw ? [lineNumbers(), EditorView.editorAttributes.of({class:'raw'})] : live
   let destroyed = false
 
@@ -162,7 +163,7 @@ export function createEditor(parent: HTMLElement, s: EditorDocument, paragraphGa
     parent, doc:s.text,
     extensions:[
       translated, history(), markdown({extensions:[GFM,mathSyntax]}), highlights,
-      spacing.of(paragraphSpacing.of(paragraphGap)), mode.of(live),
+      pagePointState, spacing.of(paragraphSpacing.of(paragraphGap)), mode.of(live),
       search({top:true}), searchHighlight, EditorView.lineWrapping, placeholder('在这里开始书写…'),
       EditorView.contentAttributes.of({'aria-label':'笔记正文', spellcheck:'false'}),
       Prec.highest(EditorView.domEventHandlers({

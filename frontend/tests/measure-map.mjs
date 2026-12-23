@@ -11,11 +11,11 @@ function stats(samples) {
 }
 
 test('5,000-point desktop sample: zoom and pan',async t=>{
-  const {p,click}=await workspace(t,{sample:true})
+  const {p,click}=await workspace(t,{atlas:true})
   await p.setViewportSize({width:1210,height:806})
   await p.emulateMedia({reducedMotion:'no-preference'})
-  await click('用三篇示例创建新库')
-  await click('示例云图')
+  await click('打开知识库')
+  await click('知识云图')
   const canvas=p.locator('canvas[data-count="5000"]')
   await canvas.waitFor()
   const wheel=await canvas.evaluate(async el=>{

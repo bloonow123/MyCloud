@@ -1,9 +1,9 @@
 //! A workspace owns the writer lock for the lifetime of its SQLite connection.
 use crate::files::{
-    Checked, check_dirs, checked, create, digest, publish_new, sync_dir, valid_id, valid_image_name,
+    Checked, check_dirs, checked, create, publish_new, sync_dir, valid_id, valid_image_name,
 };
-use crate::{samples, store};
-use rusqlite::{Connection, OpenFlags, params};
+use crate::store;
+use rusqlite::{Connection, OpenFlags};
 use std::{
     fs::{self, File},
     io::Read,
@@ -184,9 +184,6 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
         || db
             .prepare("SELECT 1 FROM sqlite_schema WHERE type IN ('trigger','view')")?
             .exists([])?
-        || !db
-            .prepare("SELECT 1 FROM notes UNION ALL SELECT 1 FROM purged_notes LIMIT 1")?
-            .exists([])?
     {
         return Err("工作区完整性检查未通过".into());
     }
@@ -205,6 +202,7 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
     {
         return Err("删除凭据索引不完整".into());
     }
+    // Only a pristine tree may have neither pages nor purge records.
     // A parent reference can exist and still be part of a disconnected cycle.
     let valid: bool = db.query_row(
         "WITH RECURSIVE active AS (SELECT id,parent,position FROM notes WHERE deleted_at IS NULL),
@@ -213,6 +211,7 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
            UNION ALL SELECT n.id FROM active n JOIN reachable r ON n.parent=r.id
          )
          SELECT (SELECT count(*) FROM reachable)=(SELECT count(*) FROM active)
+            AND (tree_version=1 OR EXISTS(SELECT 1 FROM notes) OR EXISTS(SELECT 1 FROM purged_notes))
            AND NOT EXISTS (SELECT 1 FROM active GROUP BY parent
              HAVING min(position)<>1 OR max(position)<>count(*) OR count(DISTINCT position)<>count(*))
            AND NOT EXISTS (SELECT 1 FROM operations JOIN tree_operations USING(request))
@@ -285,27 +284,13 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
     Ok(id)
 }
 
-fn initialize(root: &Path, examples: bool) -> Checked<()> {
+fn initialize(root: &Path) -> Checked<()> {
     fs::create_dir(root.join("assets"))?;
     let part = root.join("mycloud.sqlite3.part");
     create(&part, &[])?;
     let mut db = connect(&part)?;
     let tx = db.transaction()?;
     empty_schema(&tx)?;
-    let mut position = 0;
-    let mut append = |id: &str, title: &str, text: &str| -> Checked<()> {
-        position += 1;
-        tx.execute(
-            "INSERT INTO notes(id,title,revision,digest,position,content) VALUES(?,?,1,?,?,?)",
-            params![id, title, digest(text.as_bytes()), position, text],
-        )?;
-        crate::references::reindex(&tx, id, text)
-    };
-    if examples {
-        append("welcome", "浮点数的有效精度", samples::WELCOME)?;
-        append("long", "数值计算手记", &samples::long_sample())?;
-    }
-    append("scratch", "随手记", "")?;
     inspect(&tx)?;
     tx.commit()?;
     drop(db);
@@ -314,14 +299,14 @@ fn initialize(root: &Path, examples: bool) -> Checked<()> {
 }
 
 impl Workspace {
-    pub fn create(root: &Path, examples: bool) -> Checked<Self> {
+    pub fn create(root: &Path) -> Checked<Self> {
         location(root)?;
         if root.read_dir()?.next().is_some() {
             return Err("新建知识库需要空目录，已有文件不会被接管".into());
         }
         let writer = File::create_new(root.join(LOCK))?;
         writer.try_lock().map_err(|_| "工作区正在使用")?;
-        initialize(root, examples)?;
+        initialize(root)?;
         Self::locked(root, writer, None)
     }
 
@@ -392,7 +377,7 @@ mod tests {
         let dir = tempdir()?;
         let root = dir.path().join("副本");
         fs::create_dir(&root)?;
-        let id = Workspace::create(&root, false)?.id;
+        let id = Workspace::create(&root)?.id;
         let before = fs::read(root.join(DB))?;
         assert!(Workspace::open(&root, Some(&id)).is_err());
         assert_eq!(fs::read(root.join(DB))?, before);
@@ -404,32 +389,27 @@ mod tests {
     fn explicit_initialization_only_and_exclusive_reopening() -> Checked<()> {
         let dir = tempdir()?;
         let root = dir.path().join("本地笔记");
-        assert!(Workspace::create(&root, false).is_err());
+        assert!(Workspace::create(&root).is_err());
         assert!(!root.exists());
         fs::create_dir(&root)?;
         assert!(Workspace::open(&root, None).is_err());
         assert!(root.read_dir()?.next().is_none());
         create(&root.join("unrelated.md"), b"leave me")?;
-        assert!(Workspace::create(&root, false).is_err());
+        assert!(Workspace::create(&root).is_err());
         assert_eq!(root.read_dir()?.count(), 1);
         let first = dir.path().join("甲");
         let second = dir.path().join("乙");
         fs::create_dir(&first)?;
         fs::create_dir(&second)?;
-        let mut ws = Workspace::create(&first, true)?;
-        let other = Workspace::create(&second, false)?;
+        let mut ws = Workspace::create(&first)?;
+        let other = Workspace::create(&second)?;
         assert_ne!(ws.id, other.id);
-        assert_eq!(
-            other
-                .db
-                .query_row("SELECT count(*) FROM notes", [], |r| r.get::<_, i64>(0))?,
-            1
-        );
-        assert!(store::document(&ws, "long")?.1.lines().count() >= 12000);
+        assert!(!ws.db.prepare("SELECT 1 FROM notes")?.exists([])?);
+        assert_eq!(ws.tree_version()?, 1);
         assert!(!first.join("notes").exists());
         ws.reconnect()?;
         assert!(Workspace::open(&first, None).is_err());
-        assert!(Workspace::create(&first, false).is_err());
+        assert!(Workspace::create(&first).is_err());
         let id = ws.id.clone();
         drop(ws);
         let reopened = Workspace::open(&first, None)?;
@@ -440,14 +420,7 @@ mod tests {
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
             VERSION
         );
-        assert_eq!(
-            reopened
-                .pages()?
-                .iter()
-                .map(|p| (p.id.as_str(), p.position))
-                .collect::<Vec<_>>(),
-            [("welcome", 1), ("long", 2), ("scratch", 3)]
-        );
+        assert!(reopened.pages()?.is_empty());
         assert!(!crate::references::stale(&reopened.db)?);
         Ok(())
     }
@@ -456,16 +429,16 @@ mod tests {
     fn nested_and_project_folders_are_not_workspaces() -> Checked<()> {
         let dir = tempdir()?;
         let root = dir.path();
-        let ws = Workspace::create(root, false)?;
+        let ws = Workspace::create(root)?;
         let assets = root.join("assets");
-        assert!(Workspace::create(&assets, false).is_err());
+        assert!(Workspace::create(&assets).is_err());
         assert!(assets.read_dir()?.next().is_none());
         ws.check()?;
         let project = tempdir()?;
         fs::create_dir(project.path().join(".git"))?;
         let empty = project.path().join("empty");
         fs::create_dir(&empty)?;
-        assert!(Workspace::create(&empty, false).is_err());
+        assert!(Workspace::create(&empty).is_err());
         assert!(empty.read_dir()?.next().is_none());
         Ok(())
     }
@@ -475,7 +448,7 @@ mod tests {
         let dir = tempdir()?;
         let root = dir.path().join("library");
         fs::create_dir(&root)?;
-        drop(Workspace::create(&root, false)?);
+        drop(Workspace::create(&root)?);
         let path = root.join(DB);
         for (app, version) in [(APPLICATION, VERSION + 1), (0x4d434431, 1), (0x4d59434c, 1)] {
             let db = connect(&path)?;
@@ -494,7 +467,7 @@ mod tests {
     fn rejected_open_preserves_inconsistent_content() -> Checked<()> {
         let dir = tempdir()?;
         let root = dir.path();
-        let ws = Workspace::create(root, false)?;
+        let ws = Workspace::with_scratch(root, &[])?;
         ws.db
             .execute("UPDATE notes SET content='damaged' WHERE id='scratch'", [])?;
         drop(ws);
@@ -508,7 +481,7 @@ mod tests {
     #[test]
     fn malformed_purge_evidence_is_rejected_on_open() -> Checked<()> {
         let dir = tempdir()?;
-        let ws = Workspace::create(dir.path(), false)?;
+        let ws = Workspace::create(dir.path())?;
         ws.db.execute_batch(
             "INSERT INTO purged_notes VALUES('gone','removed');
              INSERT INTO purged_assets VALUES('gone','../scratch.md');",

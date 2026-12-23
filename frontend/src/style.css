@@ -128,7 +128,19 @@ header>.icon { flex:none }
 .editors .raw .cm-content { padding-top:26px; max-width:none; margin:0; padding-inline:20px; flex:1; min-width:0 }
 .editors .raw .cm-scroller { font:var(--code-size)/var(--source-height) var(--code-font); scrollbar-gutter:auto }
 .editors .raw .cm-gutters { color:#8793a6; background:var(--sidebar); border:0; min-width:48px }
-.editors .cm-lineNumbers .cm-gutterElement { padding:0 12px }
+.editors .raw .cm-lineNumbers .cm-gutterElement { padding:0 12px }
+.editors .cm-live .cm-gutters {
+  margin-left:auto; margin-right:10px; border:0; background:transparent;
+  color:#758b87; font:12px/var(--text-height) var(--code-font); font-variant-numeric:tabular-nums;
+}
+.editors .cm-live .cm-content { margin-left:0; flex-shrink:1; min-width:0 }
+.editors .mc-knowledge-margin .cm-gutterElement {
+  padding:0; min-width:calc(var(--margin-digits, 3) * 1ch + 8px); overflow:hidden;
+}
+.mc-knowledge-margin .cm-gutterElement span {
+  display:grid; place-items:center; height:100%; line-height:1;
+}
+.mc-knowledge-margin span[title] { color:#3f5653; cursor:help }
 .editors .cm-panels { background:#f8faff; border-bottom:1px solid var(--line); color:#46516b }
 .editors .cm-search { font-size:13px; padding:6px 24px 6px 16px; display:flex; align-items:center; flex-wrap:wrap; gap:2px }
 .editors .cm-search input { vertical-align:middle }

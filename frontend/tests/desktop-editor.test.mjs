@@ -30,7 +30,7 @@ async function writing(t, first={}, second={}) {
       const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
       ipc.invoke=(cmd,args)=>cmd==='read_note'||cmd==='save_note' ? window.noteIPC(cmd,args) : invoke(cmd,args)
     })
-    await click('新建知识库')
+    await click('打开知识库')
     await content(p).waitFor()
   }
   await open()
@@ -64,8 +64,14 @@ test('desktop: editing a long note preserves the other tab’s position and unto
   await click('乙')
   await p.getByRole('tab',{name:'乙',selected:true}).waitFor()
   assert.equal(await content(p).count(),1)
+  const margin=p.locator('.mc-knowledge-margin:visible')
+  const width=(await margin.boundingBox()).width
   await content(p).press('Control+End')
   await p.locator('.stat').filter({hasText:'第 10001 行'}).waitFor()
+  const last=margin.getByText('10001',{exact:true})
+  await last.waitFor()
+  assert.equal((await margin.boundingBox()).width,width)
+  assert.ok(await last.evaluate(el=>el.scrollWidth<=el.clientWidth))
   await click('源码')
   await click('即时编辑')
   await type(p,'只有最后一行改变。')
@@ -102,7 +108,7 @@ test('desktop: formatting starts after the marker and switching mode preserves i
   await click('一级标题')
   await p.keyboard.insertText('标题')
   await p.keyboard.press('Enter')
-  await p.keyboard.press('Enter')
+  assert.deepEqual(await caret(p),[3,1])
   await click('列表')
   await p.keyboard.insertText('列表项')
   await p.keyboard.press('Control+/')
@@ -304,6 +310,222 @@ test('desktop live paragraphs: wrapped lines, horizontal movement and blank line
   await p.keyboard.press('Enter')
   await saveCurrent(p)
   assert.equal(notes.a.text,initial.replace('a\n\n+b','a\n\n\n+b'))
+})
+
+test('desktop live Enter starts a paragraph after a finished Markdown block',async t=>{
+  const {p,notes}=await writing(t,{assets:[{name:filename,data:image}]})
+  for (const block of [
+    '![图](assets/'+filename+')', '## 二级**标题**', '标题\n===', '---',
+    '~~~js\nlet x = 1\n~~~', '$$\na+b\n$$  ', '$$a+b$$',
+  ]) {
+    await content(p).press('Control+a')
+    await p.keyboard.insertText(block)
+    await p.keyboard.press('Enter')
+    assert.deepEqual(await caret(p),[block.split('\n').length+2,1],block)
+    await p.keyboard.insertText('正文')
+    await saveCurrent(p)
+    assert.equal(notes.a.text,block+'\n\n正文')
+  }
+})
+
+test('desktop live headings: Enter above or inside a heading; Backspace demotes before joining',async t=>{
+  const {p,notes,click}=await writing(t)
+  await type(p,'## Title')
+  await p.keyboard.press('ArrowLeft')
+  await p.keyboard.press('ArrowLeft')
+  await p.keyboard.press('Enter')
+  assert.deepEqual(await caret(p),[3,4])
+  await saveCurrent(p)
+  assert.equal(notes.a.text,'## Tit\n\n## le')
+  await p.keyboard.press('Backspace')
+  assert.deepEqual(await caret(p),[3,1])
+  await saveCurrent(p)
+  assert.equal(notes.a.text,'## Tit\n\nle')
+  await p.keyboard.press('Backspace')
+  assert.deepEqual(await caret(p),[1,7])
+  await saveCurrent(p)
+  assert.equal(notes.a.text,'## Title')
+  await p.keyboard.press('Home')
+  for (let i=0;i<3;i++) await p.keyboard.press('ArrowRight')
+  await p.keyboard.press('Enter')
+  assert.deepEqual(await caret(p),[3,4])
+  await saveCurrent(p)
+  assert.equal(notes.a.text,'\n\n## Title')
+  await click('源码')
+  await p.keyboard.press('Backspace')
+  await saveCurrent(p)
+  assert.equal(notes.a.text,'\n\n##Title')
+})
+
+test('desktop live Enter keeps Markdown continuations, explicit line breaks and unfinished fences',async t=>{
+  const {p,notes}=await writing(t)
+  for (const [before,after,key='Enter'] of [
+    ['# 标题','\n','Shift+Enter'], ['> 引文','\n>\n> '], ['~~~js\n代码','\n'],
+    ['$$\nx','\n'], ['正文  ','\n'],
+  ]) {
+    await content(p).press('Control+a')
+    await p.keyboard.insertText(before)
+    await p.keyboard.press(key)
+    await p.keyboard.insertText('续写')
+    await saveCurrent(p)
+    assert.equal(notes.a.text,before+after+'续写')
+  }
+})
+
+test('desktop live Enter continues lists and quotes before leaving their empty final row',async t=>{
+  const {p,notes}=await writing(t)
+  for (const [block,continuation] of [
+    ['- 项目','- '], ['1. 甲\n2. 乙','3. '], ['> 引文\n>\n> 续写','>\n> '],
+  ]) {
+    await content(p).press('Control+a')
+    await p.keyboard.insertText(block)
+    await p.keyboard.press('Enter')
+    await saveCurrent(p)
+    assert.equal(notes.a.text,block+'\n'+continuation)
+    await p.keyboard.press('Enter')
+    assert.deepEqual(await caret(p),[block.split('\n').length+2,1],block)
+    await p.keyboard.press('Control+z')
+    await clean(p)
+    await p.keyboard.press('Control+Shift+z')
+    await p.keyboard.insertText('正文')
+    await saveCurrent(p)
+    assert.equal(notes.a.text,block+'\n\n正文')
+  }
+})
+
+test('desktop live Enter inserts a list item in place and keeps the paragraph after a task list intact',async t=>{
+  const {p,notes}=await writing(t)
+  await type(p,'1. 甲\n2. 乙')
+  await content(p).press('Control+Home')
+  await p.keyboard.press('End')
+  await p.keyboard.press('Enter')
+  await p.keyboard.insertText('新项')
+  await saveCurrent(p)
+  assert.equal(notes.a.text,'1. 甲\n2. 新项\n3. 乙')
+
+  await content(p).press('Control+a')
+  await p.keyboard.insertText('- [x] done\n\n后文')
+  await content(p).press('Control+Home')
+  await p.keyboard.press('End')
+  await p.keyboard.press('Enter')
+  await p.keyboard.insertText('4')
+  await p.keyboard.press('Enter')
+  await p.keyboard.press('Enter')
+  await p.keyboard.insertText('5')
+  await saveCurrent(p)
+  assert.equal(notes.a.text,'- [x] done\n- [ ] 4\n\n5\n\n后文')
+})
+
+test('desktop live Enter closes new fences without swallowing following text or duplicating a closing marker',async t=>{
+  const {p,notes}=await writing(t)
+  for (const [open,close,rest,after] of [
+    ['```rust','```','',''], ['$$','$$','\n后文','后文'], ['~~~','~~~','\n\n后文','后文'],
+    ['~~~js','~~~','\n~~~\n\n',''], ['$$','$$','\n$$\n\n',''],
+  ]) {
+    await content(p).press('Control+a')
+    await p.keyboard.insertText(open+rest)
+    await content(p).press('Control+Home')
+    await p.keyboard.press('End')
+    await p.keyboard.press('Enter')
+    assert.deepEqual(await caret(p),[2,1],open+rest)
+    await p.keyboard.insertText('3')
+    await saveCurrent(p)
+    assert.equal(notes.a.text,open+'\n3\n'+close+'\n\n'+after)
+  }
+})
+
+test('desktop live Enter preserves code and math lines, Ctrl+Enter leaves the fence without duplicating it or the gap',async t=>{
+  const {p,notes,click}=await writing(t)
+  for (const [open,close,rest] of [
+    ['~~~js','~~~','\n~~~\n\n'], ['$$','$$','\n$$'], ['````ts','````',''], ['$$','$$',''],
+    ['~~~','~~~','\n~~~\n\n后文'],
+  ]) {
+    await click('源码')
+    await content(p).press('Control+a')
+    await p.keyboard.insertText(open+'\nx'+rest)
+    await content(p).press('Control+Home')
+    await p.keyboard.press('ArrowDown')
+    await p.keyboard.press('End')
+    await click('即时编辑')
+    await p.keyboard.press('Enter')
+    await p.keyboard.press('Enter')
+    await saveCurrent(p)
+    assert.equal(notes.a.text,open+'\nx\n\n'+rest)
+    await p.keyboard.press('Control+Enter')
+    assert.deepEqual(await caret(p),[7,1])
+    if (!rest.endsWith('\n\n')) {
+      await p.keyboard.press('Control+z')
+      await p.keyboard.press('Control+Shift+z')
+      assert.deepEqual(await caret(p),[7,1])
+    }
+    await p.keyboard.insertText('正文')
+    await saveCurrent(p)
+    assert.equal(notes.a.text,open+'\nx\n\n\n'+close+'\n\n正文'+(rest.endsWith('后文') ? '\n\n后文' : ''))
+  }
+})
+
+test('live table: Enter moves down, Ctrl+Enter inserts below, Tab wraps and Shift+Enter stays in the cell',async t=>{
+  const table='| A | B |\n| --- | --- |\n| a\\|b | c |\n| d | e |'
+  const {p,notes}=await writing(t,{text:table+'\n\n下文'})
+  const key=k=>p.keyboard.press(k)
+  const selected=()=>p.evaluate(()=>getSelection().toString())
+  await content(p).press('Control+Home')
+  await key('Enter')
+  assert.equal(await selected(),'a\\|b')
+  await key('Tab')
+  assert.equal(await selected(),'c')
+  await key('Enter')
+  assert.equal(await selected(),'e')
+  await key('Shift+Tab')
+  assert.equal(await selected(),'d')
+  await key('Shift+Tab')
+  assert.equal(await selected(),'c')
+  await key('Control+Enter')
+  await p.keyboard.insertText('新')
+  await key('Shift+Enter')
+  await p.keyboard.insertText('行')
+  await key('Tab')
+  await key('Tab')
+  assert.equal(await selected(),'d')
+  await key('Tab')
+  await key('Tab')
+  await p.keyboard.insertText('末')
+  await key('Enter')
+  await p.keyboard.insertText('接')
+  await saveCurrent(p)
+  assert.equal(notes.a.text,table.replace('| d', '| 新<br />行 |  |\n| d')+'\n| 末 |  |\n\n接下文')
+  assert.equal(await p.locator('table td').filter({hasText:'新'}).locator('br').count(),1)
+})
+
+test('live table: a soft break preserves the selected value and leaving protects a following heading',async t=>{
+  const {p,notes}=await writing(t,{text:'| A | B |\n| --- | --- |\n| 内容 | 2 |\n\n## 下一节'})
+  await content(p).press('Control+Home')
+  await p.keyboard.press('Enter')
+  await p.keyboard.press('Shift+Enter')
+  await p.keyboard.insertText('续行')
+  await p.keyboard.press('Enter')
+  await p.keyboard.insertText('段落')
+  await saveCurrent(p)
+  assert.equal(notes.a.text,'| A | B |\n| --- | --- |\n| 内容<br />续行 | 2 |\n\n段落\n\n## 下一节')
+})
+
+test('live table: create from a pipe header, exit at document end, keep source editing literal',async t=>{
+  const {p,notes,click}=await writing(t)
+  await type(p,'| 名称 | 数值 |')
+  await p.keyboard.press('Enter')
+  await p.keyboard.insertText('甲')
+  await p.keyboard.press('Tab')
+  await p.keyboard.insertText('1')
+  await p.keyboard.press('Enter')
+  await p.keyboard.insertText('正文')
+  await saveCurrent(p)
+  assert.equal(notes.a.text,'| 名称 | 数值 |\n| --- | --- |\n| 甲 | 1 |\n\n正文')
+  await click('源码')
+  await content(p).press('Control+Home')
+  await p.keyboard.press('End')
+  await p.keyboard.press('Enter')
+  await saveCurrent(p)
+  assert.match(notes.a.text,/数值 \|\n\n\| ---/)
 })
 
 test('desktop live Enter is undoable; source, code and list keep their own newline rules',async t=>{

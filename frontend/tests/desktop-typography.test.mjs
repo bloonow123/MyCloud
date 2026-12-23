@@ -6,7 +6,7 @@ const key='mycloud:desktop:typography'
 const note='第一段\n\n\n\n第二段\n\n~~~js\nconst x = 42\n~~~'
 
 async function writing(t) {
-  const {p,click}=await workspace(t,{sample:true})
+  const {p,click}=await workspace(t)
   const content=p.locator('.cm-content:visible')
   const dialog=p.getByRole('dialog',{name:'排版设置'})
   const number=(name,value)=>dialog.getByRole('spinbutton',{name,exact:true}).fill(String(value))
@@ -25,7 +25,7 @@ async function writing(t) {
         return invoke(cmd,args)
       }
     },note)
-    await click('用三篇示例创建新库')
+    await click('打开知识库')
     await content.waitFor()
   }
   await open()

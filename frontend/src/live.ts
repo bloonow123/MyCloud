@@ -1,6 +1,6 @@
 import { EditorState, Facet, StateEffect, StateField, type Extension, type Range } from '@codemirror/state'
-import { Decoration, EditorView, keymap, ViewPlugin, WidgetType, type ViewUpdate } from '@codemirror/view'
-import { isolateHistory } from '@codemirror/commands'
+import { Decoration, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from '@codemirror/view'
+import { paragraphKeys, tableCells } from './blockKeys'
 import { syntaxTree } from '@codemirror/language'
 import { GFM, parser, type MarkdownConfig } from '@lezer/markdown'
 import katex from 'katex'
@@ -65,8 +65,7 @@ function formula(el: HTMLElement, text: string, displayMode: boolean) {
 
 function renderTable(root: HTMLElement, source: string) {
   const lines = source.split('\n')
-  const cells = (row: string) => row.trim().replace(/^\||(?<!\\)\|$/g, '').split(/(?<!\\)\|/)
-  const alignment = cells(lines[1]).map(value => {
+  const alignment = tableCells(lines[1]).map(({text:value}) => {
     const s = value.trim()
     return s.endsWith(':') ? (s.startsWith(':') ? 'center' : 'right') : 'left'
   })
@@ -76,16 +75,20 @@ function renderTable(root: HTMLElement, source: string) {
   for (const [index, line] of lines.entries()) {
     if (index !== 1) {
       const row = table.insertRow()
-      let pos = 0
-      for (const [column, item] of cells(line).entries()) {
+      for (const [column, item] of tableCells(line).entries()) {
         const cell = document.createElement(index ? 'td' : 'th')
-        const value = item.trim().replace(/\\\|/g, '|')
-        const start = line.indexOf(item, pos)
-        pos = start + item.length + 1
-        cell.dataset.offset = String(offset + start + item.length - item.trimStart().length)
+        const value = item.text.replace(/\\\|/g, '|')
+        cell.dataset.offset = String(offset + item.from)
         cell.style.textAlign = alignment[column] || 'left'
         if (/^\$[^$]+\$$/.test(value)) formula(cell, value.slice(1, -1), false)
-        else cell.textContent = value
+        else {
+          // A soft break in a table is not a source newline. Do not
+          // interpret any other markup from the cell as HTML.
+          for (const part of value.split(/<br\s*\/?>/i)) {
+            if (cell.hasChildNodes()) cell.append(document.createElement('br'))
+            cell.append(document.createTextNode(part))
+          }
+        }
         row.append(cell)
       }
     }
@@ -389,7 +392,7 @@ function decorate(state: EditorState, span: Span, imageData: LookupImage, action
   return { decorations:Decoration.set(ranges, true), boundaries:Decoration.set(boundaries) }
 }
 
-class ParagraphSpace extends WidgetType {
+export class ParagraphSpace extends WidgetType {
   constructor(readonly height:number) { super() }
   eq(other:ParagraphSpace) { return this.height===other.height }
   get estimatedHeight() { return this.height }
@@ -451,31 +454,6 @@ export function liveCursor(state:EditorState) {
   if (!empty || state.selection.ranges.length!==1) return
   const n = state.doc.lineAt(head).number
   for (const gap of paragraphGaps(state,n,n)) return {anchor:gap.to+1}
-}
-
-function newParagraph(view:EditorView) {
-  const { state } = view
-  const { head, empty } = state.selection.main
-  if (view.composing || !empty || state.selection.ranges.length!==1) return false
-  const row = state.doc.lineAt(head)
-  const tree = syntaxTree(state)
-  if (head>tree.length) return false
-  // Structural blocks keep their own Enter rules. A blank editable paragraph
-  // is still a paragraph, including the one at the end of the document.
-  // At an empty final line, only the preceding side knows about an open fence.
-  let node = tree.resolve(head, head===row.from && row.length ? 1 : -1)
-  while (node.parent && node.parent.name!=='Document') {
-    if (node.name==='DisplayMath') return false
-    node = node.parent
-  }
-  if (!row.text.trim()) {
-    if (node.name!=='Document' || (row.number>1 && state.doc.line(row.number-1).text.trim())) return false
-  } else if (node.name!=='Paragraph' || (head===row.to && /(?: {2}|\\)$/.test(row.text))) return false
-  view.dispatch({
-    changes:{from:head,insert:'\n\n'}, selection:{anchor:head+2}, scrollIntoView:true,
-    userEvent:'input.paragraph', annotations:isolateHistory.of('full'),
-  })
-  return true
 }
 
 // Multiline replacements must be supplied directly by a state field, not a
@@ -560,6 +538,6 @@ export function liveMarkdown(imageData: LookupImage, openPage:OpenPage, repair:E
     const selection = liveCursor(tr.state)
     return selection ? [tr,{selection,sequential:true}] : tr
   })
-  return [typingLine, field, viewport, navigation, cursor, keymap.of([{key:'Enter',run:newParagraph}]),
+  return [typingLine, field, viewport, navigation, cursor, paragraphKeys,
     EditorView.editorAttributes.of({ class: 'cm-live' })]
 }

@@ -33,7 +33,7 @@ fn illustrated(ws: &Workspace) -> Save {
 #[test]
 fn lost_confirmation_and_late_replay_do_not_republish() {
     let dir = tempdir().unwrap();
-    let mut ws = Workspace::create(dir.path(), false).unwrap();
+    let mut ws = Workspace::with_scratch(dir.path(), &[]).unwrap();
     let receipt = ws.save(illustrated(&ws)).unwrap();
     assert_eq!(receipt.revision, 2);
     drop(ws);
@@ -74,7 +74,7 @@ fn old_workspace_is_rejected_before_file_recovery() -> Checked<()> {
     let dir = tempdir()?;
     let root = dir.path().join("old");
     fs::create_dir(&root)?;
-    let mut ws = Workspace::create(&root, false)?;
+    let mut ws = Workspace::with_scratch(&root, &[])?;
     let (stage, target) = accept_illustrated(&mut ws)?;
     ws.db.pragma_update(None, "user_version", 8)?;
     drop(ws);
@@ -89,7 +89,7 @@ fn old_workspace_is_rejected_before_file_recovery() -> Checked<()> {
         .err()
         .expect("old format accepted");
     assert!(error.to_string().contains("新建知识库"));
-    assert!(Workspace::create(&root, false).is_err());
+    assert!(Workspace::create(&root).is_err());
     assert_eq!(fs::read(path)?, before);
     assert_eq!(
         fs::read(notes.join("assets").join(stage.file_name().unwrap()))?,
@@ -108,7 +108,7 @@ fn old_workspace_is_rejected_before_file_recovery() -> Checked<()> {
 #[test]
 fn a_pasted_image_inside_a_code_block_is_not_silently_dropped() {
     let dir = tempdir().unwrap();
-    let mut ws = Workspace::create(dir.path(), false).unwrap();
+    let mut ws = Workspace::with_scratch(dir.path(), &[]).unwrap();
     let mut request = illustrated(&ws);
     request.text = format!("~~~\n{}\n~~~", request.text);
     assert_eq!(ws.save(request).unwrap_err().kind, "rejected");
@@ -121,7 +121,7 @@ fn a_pasted_image_inside_a_code_block_is_not_silently_dropped() {
 #[test]
 fn unpublished_images_do_not_change_the_page_before_commit() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let request = illustrated(&ws);
     let verified = request.validate(&ws.id)?;
     let target = ws.root.join("assets").join(&request.assets[0].name);
@@ -143,7 +143,7 @@ fn unpublished_images_do_not_change_the_page_before_commit() -> Checked<()> {
 fn committed_images_resume_before_and_after_file_publish() -> Checked<()> {
     for moved in [false, true] {
         let dir = tempdir()?;
-        let mut ws = Workspace::create(dir.path(), false)?;
+        let mut ws = Workspace::with_scratch(dir.path(), &[])?;
         let (stage, target) = accept_illustrated(&mut ws)?;
         let request = illustrated(&ws);
         assert_eq!(document(&ws, "scratch")?, (2, request.text.clone()));
@@ -174,7 +174,7 @@ fn committed_images_resume_before_and_after_file_publish() -> Checked<()> {
 fn damaged_missing_or_occupied_image_never_acknowledges_or_clobbers() -> Checked<()> {
     for damage in ["occupied", "staged", "missing", "batch", "published"] {
         let dir = tempdir()?;
-        let mut ws = Workspace::create(dir.path(), false)?;
+        let mut ws = Workspace::with_scratch(dir.path(), &[])?;
         let (stage, target) = accept_illustrated(&mut ws)?;
         let request = illustrated(&ws);
         match damage {
@@ -202,7 +202,7 @@ fn damaged_missing_or_occupied_image_never_acknowledges_or_clobbers() -> Checked
 #[test]
 fn text_and_reference_updates_are_atomic_and_replay_once() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     ws.save(edit(&ws, "原文")).unwrap();
     let target = serde_json::json!({"id":"scratch","anchor":"b".repeat(32),"revision":2,
                                     "kind":"range","start":0,"end":1});
@@ -231,7 +231,7 @@ fn text_and_reference_updates_are_atomic_and_replay_once() -> Checked<()> {
 #[test]
 fn loose_images_are_not_library_assets_and_paths_cannot_escape() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let request = illustrated(&ws);
     let image = ws.root.join("assets").join(&request.assets[0].name);
     fs::write(&image, b"GIF89a-test")?;
@@ -255,7 +255,8 @@ fn failed_switch_keeps_old_lock_and_old_edits_cannot_target_a_new_library() {
     let a = tempdir().unwrap();
     let b = tempdir().unwrap();
     let desktop = Desktop::default();
-    let first = desktop.select(None, Action::Create, a.path()).unwrap();
+    drop(Workspace::with_scratch(a.path(), &[]).unwrap());
+    let first = desktop.select(None, Action::Open, a.path()).unwrap();
     let request = edit(desktop.active().unwrap().as_ref().unwrap(), "仅属于甲");
     assert!(
         desktop
@@ -264,11 +265,12 @@ fn failed_switch_keeps_old_lock_and_old_edits_cannot_target_a_new_library() {
     );
     assert!(Workspace::open(a.path(), None).is_err());
     assert_eq!(desktop.active().unwrap().as_ref().unwrap().id, first.id);
+    // Use the same page ID and revision so only the library ID rejects the old edit.
+    drop(Workspace::with_scratch(b.path(), &[]).unwrap());
     let second = desktop
-        .select(Some(&first.id), Action::Samples, b.path())
+        .select(Some(&first.id), Action::Open, b.path())
         .unwrap();
     assert_ne!(first.id, second.id);
-    assert_eq!(second.pages.len(), 3);
     assert!(
         desktop
             .select(Some(&first.id), Action::Open, a.path())

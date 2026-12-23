@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn relocated_images_keep_their_label_title_and_enclosing_link() -> Checked<()> {
         let home = tempdir()?;
-        let ws = Workspace::create(home.path(), false)?;
+        let ws = Workspace::create(home.path())?;
         let name = format!("{}.gif", "a".repeat(64));
         let book = Book {
             ws: &ws,

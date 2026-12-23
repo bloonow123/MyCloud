@@ -11,7 +11,7 @@ test('desktop: narrow writing, stable paper, keyboard source selection and retur
   await click('从 GitHub 接入')
   await p.getByRole('button',{name:'GitHub 同步',pressed:true}).waitFor()
   await p.keyboard.press('Escape')
-  await click('用三篇示例创建新库')
+  await click('打开知识库')
   await click('展开：甲')
   await click('乙')
   await p.getByRole('tab',{name:'乙',selected:true}).waitFor()
@@ -41,7 +41,7 @@ test('desktop: narrow writing, stable paper, keyboard source selection and retur
 
 test('desktop: map controls stay clickable alongside details and Alt+Left returns from the source',async t=>{
   const {p,click}=await workspace(t)
-  await click('新建知识库')
+  await click('打开知识库')
   await click('知识云图')
   await click('查看知识点：精度')
   await click('摘录')
@@ -84,7 +84,7 @@ test('desktop: repeated links share a registered image read without uploading th
       return invoke(cmd,args)
     }
   },{name,data})
-  await click('新建知识库')
+  await click('打开知识库')
   const editor=p.locator('.cm-content:visible')
   await editor.press('Control+End')
   const mark='![图](assets/'+name+')'
@@ -118,7 +118,7 @@ test('desktop: a registered anchor changes sync status even when clipboard acces
       if(text.includes('#mc-')) throw new Error('剪贴板不可用')
     }}})
   })
-  await click('新建知识库')
+  await click('打开知识库')
   const badge=p.getByLabel('查看整库同步状态')
   await badge.filter({hasText:'已同步'}).waitFor()
   await click('复制引用')
@@ -139,7 +139,7 @@ test('desktop: a registered anchor changes sync status even when clipboard acces
 
 test('desktop: unreadable selected image warns without modifying the draft',async t=>{
   const {p,click}=await workspace(t)
-  await click('新建知识库')
+  await click('打开知识库')
   const editor=p.locator('.cm-content:visible')
   const original=await editor.innerText()
   await p.evaluate(()=>{File.prototype.arrayBuffer=async()=>{throw new Error('设备已移除')}})
@@ -234,7 +234,7 @@ test('desktop: stale search results cannot replace the latest hit or the origina
 })
 
 async function dragWorkspace(t,pages) {
-  const {p,click}=await workspace(t,{sample:true})
+  const {p,click}=await workspace(t,{extraPage:true})
   await p.evaluate(pages=>{
     const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
     let version=1
@@ -258,7 +258,7 @@ async function dragWorkspace(t,pages) {
       return invoke(cmd,args)
     }
   },pages)
-  await click('新建知识库')
+  await click('打开知识库')
   return {p,click}
 }
 
@@ -342,7 +342,7 @@ test('desktop: sidebar wheel updates the drop hint and release target without mo
 
 test('desktop: a dirty buffer not yet in IndexedDB blocks clearing pictures from another page',async t=>{
   const {p,click}=await workspace(t)
-  await click('新建知识库')
+  await click('打开知识库')
   await p.evaluate(()=>{
     const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
     // Simulate a draft key which has not reached storage yet.
@@ -402,7 +402,7 @@ test('desktop: trash permanent delete blocks on point dependency or local draft 
       return invoke(cmd,args)
     }
   })
-  await click('新建知识库')
+  await click('打开知识库')
   await click('回收站')
   await p.getByRole('button',{name:'彻底删除：受阻页'}).click()
   await p.getByRole('alert').filter({hasText:'仍有知识点依赖此页'}).waitFor()
@@ -476,7 +476,7 @@ test('desktop: empty islands come from the tree, even without knowledge points',
       return invoke(cmd,args)
     }
   })
-  await click('新建知识库')
+  await click('打开知识库')
   await p.locator('.node').filter({hasText:'甲'}).hover()
   await click('更多操作：甲')
   assert.equal(await p.locator('.page-menu').getByRole('button',{name:/母岛|子岛/}).count(),0)
@@ -539,7 +539,7 @@ async function captureWorkspace(t) {
       return invoke(cmd,args)
     }
   })
-  await click('新建知识库')
+  await click('打开知识库')
   const editor=p.locator('.cm-content:visible')
   await editor.waitFor()
   const collect=()=>p.locator('.tools').getByRole('button',{name:'收为知识点'}).click()
@@ -578,6 +578,12 @@ test('desktop: collect point from editor selection, selection menu, draft guard,
   await dialog.getByLabel('知识点名称').fill('核心论点')
   assert.equal(await dialog.locator('input[type="checkbox"]').count(),0)
   await dialog.getByText(/第 3–3 行 · 亮点/).waitFor()
+  await dialog.getByRole('button',{name:'调整原文范围'}).click()
+  const evidence=p.getByRole('dialog',{name:'绑定原文'})
+  const scope=evidence.getByLabel('引用范围')
+  assert.equal(await scope.inputValue(),'range')
+  assert.deepEqual(await scope.locator('option').allTextContents(),['页面','章节','元素','行范围'])
+  await evidence.getByRole('button',{name:'取消'}).click()
   await dialog.getByRole('button',{name:'保存知识点'}).click()
   await dialog.waitFor({state:'hidden'})
   await p.getByRole('status').filter({hasText:'已保存知识点「核心论点」'}).waitFor()

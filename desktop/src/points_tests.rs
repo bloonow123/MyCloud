@@ -36,7 +36,7 @@ fn write(ws: &mut Workspace, n: u128, note: &str, text: &str) -> Checked<()> {
 #[test]
 fn one_binding_rejects_stale_or_ambiguous_writes_without_leaving_an_anchor() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     write(
         &mut ws,
         200,
@@ -78,7 +78,7 @@ fn one_binding_rejects_stale_or_ambiguous_writes_without_leaving_an_anchor() -> 
 #[test]
 fn crossed_ranges_keep_explicit_origins_and_only_publish_checked_occurrences() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), true)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["welcome"])?;
     write(&mut ws, 210, "scratch", "甲\n交叉\n乙")?;
     add(&mut ws, 1, "前段", local("a", 0, 2))?;
     add(&mut ws, 2, "后段", local("b", 1, 3))?;
@@ -132,7 +132,7 @@ fn crossed_ranges_keep_explicit_origins_and_only_publish_checked_occurrences() -
 #[test]
 fn merge_keeps_ids_in_markdown_redirects_links_and_moves_visits_once() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), true)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["long", "welcome"])?;
     add(&mut ws, 1, "保留", Value::Null)?;
     add(&mut ws, 2, "旧点", whole("welcome", 1))?;
     add(&mut ws, 3, "其他", whole("long", 1))?;
@@ -171,7 +171,7 @@ fn merge_keeps_ids_in_markdown_redirects_links_and_moves_visits_once() -> Checke
 fn adjacent_knowledge_embed_grows_only_its_origin_and_damage_preserves_a_repair_path() -> Checked<()>
 {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     write(&mut ws, 301, "scratch", "微分\n总结")?;
     add(&mut ws, 1, "微分", local("a", 0, 1))?;
     add(&mut ws, 2, "极限", Value::Null)?;
@@ -212,7 +212,7 @@ fn adjacent_knowledge_embed_grows_only_its_origin_and_damage_preserves_a_repair_
 #[test]
 fn multiple_boundary_embeds_follow_document_order_without_crossing_other_text() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     write(&mut ws, 301, "scratch", "原文")?;
     add(&mut ws, 1, "起点", local("a", 0, 1))?;
     add(&mut ws, 2, "远", Value::Null)?;
@@ -242,7 +242,7 @@ fn multiple_boundary_embeds_follow_document_order_without_crossing_other_text() 
 #[test]
 fn rebind_after_edits_keeps_id_without_silently_moving_an_old_origin() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     write(
         &mut ws,
         301,
@@ -278,7 +278,7 @@ fn rebind_after_edits_keeps_id_without_silently_moving_an_old_origin() -> Checke
 #[test]
 fn cyclic_embeds_convert_to_links_without_hidden_or_duplicate_origins() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), true)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["long", "welcome"])?;
     add(&mut ws, 1, "A", whole("welcome", 1))?;
     add(&mut ws, 2, "B", whole("long", 1))?;
     add(&mut ws, 3, "C", Value::Null)?;

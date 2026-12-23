@@ -9,7 +9,6 @@ mod markdown_export;
 mod organize;
 mod points;
 mod references;
-mod samples;
 mod station;
 mod store;
 mod transfer;
@@ -34,7 +33,6 @@ use workspace::Workspace;
 enum Action {
     Open,
     Create,
-    Samples,
 }
 
 #[derive(Serialize)]
@@ -79,8 +77,7 @@ impl Desktop {
         // and passed the complete library checks.
         let candidate = match action {
             Action::Open => Workspace::open(folder, current)?,
-            Action::Create => Workspace::create(folder, false)?,
-            Action::Samples => Workspace::create(folder, true)?,
+            Action::Create => Workspace::create(folder)?,
         };
         let info = describe(&candidate)?;
         *active = Some(candidate);
@@ -123,7 +120,6 @@ fn select_library(
     let title = match action {
         Action::Open => "打开本地知识库",
         Action::Create => "选择空文件夹以新建知识库",
-        Action::Samples => "选择空文件夹以创建示例库",
     };
     // No filesystem path or general filesystem permission crosses the IPC boundary.
     let Some(selection) = window

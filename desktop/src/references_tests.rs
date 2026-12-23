@@ -65,7 +65,7 @@ fn targets_exclude_unfinished_fences_and_grow_complete_blocks() -> Checked<()> {
 #[test]
 fn edits_use_utf16_and_cannot_reuse_receipts_with_different_positions() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     save(&mut ws, "scratch", "😀\r\n原句\r\n后", 1);
     let bound = bind_line(&ws, 1)?;
     assert_eq!(bound, bind_line(&ws, 1)?);
@@ -91,7 +91,7 @@ fn edits_use_utf16_and_cannot_reuse_receipts_with_different_positions() -> Check
 #[test]
 fn impact_is_invalidated_by_new_backlinks_and_repair_keeps_page_bytes() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), true)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["long", "welcome"])?;
     save(&mut ws, "scratch", "前\n正文\n后", 1);
     bind_line(&ws, 1)?;
     let link = format!("[示例](scratch.md#mc-{KEY})");
@@ -135,7 +135,7 @@ fn impact_is_invalidated_by_new_backlinks_and_repair_keeps_page_bytes() -> Check
 #[test]
 fn a_draft_cannot_publish_a_new_link_after_its_source_was_removed() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), true)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["long"])?;
     save(&mut ws, "scratch", "前\n正文\n后", 1);
     bind_line(&ws, 1)?;
     let link = format!("[引用](scratch.md#mc-{KEY})");
@@ -171,7 +171,7 @@ fn a_draft_cannot_publish_a_new_link_after_its_source_was_removed() -> Checked<(
 #[test]
 fn reopening_repairs_a_substituted_backlink_before_impact_checks() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), true)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["long"])?;
     save(&mut ws, "scratch", "前\n正文\n后", 1);
     bind_line(&ws, 1)?;
     let link = format!("[引用](scratch.md#mc-{KEY})");
@@ -200,7 +200,7 @@ fn reopening_repairs_a_substituted_backlink_before_impact_checks() -> Checked<()
 #[test]
 fn detach_preserves_each_image_but_keeps_nested_markdown_as_a_link() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), true)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["long", "welcome"])?;
     let bytes = b"GIF89a-test";
     let name = format!("{}.gif", digest(bytes));
     let image = format!("![图](assets/{name})");
@@ -241,7 +241,7 @@ fn detach_preserves_each_image_but_keeps_nested_markdown_as_a_link() -> Checked<
 fn one_level_embed_ignores_nested_cycles_and_rejects_missing_images_and_stale_detach() -> Checked<()>
 {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), true)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["long"])?;
     let child = "[读取](long.md \"mc:embed\")";
     save(&mut ws, "scratch", &format!("序\n{child}\n{child}\n尾"), 1);
     save(&mut ws, "long", "内容", 2);
@@ -266,7 +266,7 @@ fn one_level_embed_ignores_nested_cycles_and_rejects_missing_images_and_stale_de
 #[test]
 fn incomplete_index_fails_closed_and_rebuild_preserves_anchors() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), true)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["long"])?;
     save(&mut ws, "scratch", "甲", 1);
     bind_line(&ws, 0)?;
     save(&mut ws, "long", "[见](scratch.md)", 2);

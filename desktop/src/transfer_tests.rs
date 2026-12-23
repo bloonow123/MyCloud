@@ -27,11 +27,11 @@ fn interrupted_receive_finishes_once_or_preserves_an_unexpected_file() -> Checke
         let dir = tempdir()?;
         let root = dir.path().join("test");
         fs::create_dir(&root)?;
-        let mut ws = Workspace::create(&root, false)?;
+        let mut ws = Workspace::with_scratch(&root, &[])?;
         save(&mut ws, 1, "本机旧版本")?;
         common(&ws)?;
         let other = tempdir()?;
-        let mut remote = Workspace::create(other.path(), false)?;
+        let mut remote = Workspace::with_scratch(other.path(), &[])?;
         save(&mut remote, 1, "本机旧版本")?;
         save(&mut remote, 2, "同步更新\n")?;
         let incoming = Builder::new()
@@ -103,7 +103,7 @@ fn interrupted_receive_finishes_once_or_preserves_an_unexpected_file() -> Checke
 #[test]
 fn individually_valid_remote_must_also_preserve_local_point_and_anchor_identities() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let point = json!({"library":ws.id,"action":"put","base":1,"name":"待理解",
         "id":Uuid::from_u128(19).to_string(),"requestId":Uuid::from_u128(25).to_string(),
         "description":"","binding":null});
@@ -111,7 +111,7 @@ fn individually_valid_remote_must_also_preserve_local_point_and_anchor_identitie
     assert_eq!(result["version"], 2);
     common(&ws)?;
     let other = tempdir()?;
-    let mut remote = Workspace::create(other.path(), false)?;
+    let mut remote = Workspace::with_scratch(other.path(), &[])?;
     remote
         .db
         .execute("UPDATE library SET point_floor=2,point_version=2", [])?;
@@ -148,7 +148,7 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
     let b_dir = root.path().join("B");
     fs::create_dir(&a_dir)?;
     fs::create_dir(&b_dir)?;
-    let mut remote = Workspace::create(&a_dir, false)?;
+    let mut remote = Workspace::with_scratch(&a_dir, &[])?;
     remote
         .change_tree(serde_json::from_value(json!({
             "library":remote.id,"action":"create","requestId":Uuid::from_u128(1).to_string(),
@@ -372,7 +372,7 @@ fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits(
 
     // Remote cannot un-purge a page that local already recorded in purged_notes.
     let unpurged_dir = tempdir()?;
-    let unpurged = Workspace::create(unpurged_dir.path(), false)?;
+    let unpurged = Workspace::with_scratch(unpurged_dir.path(), &[])?;
     unpurged
         .db
         .execute("UPDATE library SET tree_version=10,tree_floor=10", [])?;
@@ -404,7 +404,7 @@ fn interrupted_remote_purge_receive_resumes_across_file_deletions() -> Checked<(
         let b_dir = root.path().join("B");
         fs::create_dir(&a_dir)?;
         fs::create_dir(&b_dir)?;
-        let mut remote = Workspace::create(&a_dir, false)?;
+        let mut remote = Workspace::with_scratch(&a_dir, &[])?;
         remote
             .change_tree(serde_json::from_value(json!({
                 "library":remote.id,"action":"create","requestId":Uuid::from_u128(101).to_string(),

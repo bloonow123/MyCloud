@@ -1,9 +1,24 @@
 use super::*;
 use crate::store::Save;
 use serde_json::{Value, json};
-use std::fs;
+use std::{fs, path::Path};
 use tempfile::tempdir;
 use uuid::Uuid;
+
+impl Workspace {
+    // Tests of stored links need stable page IDs, independent of the library ID.
+    pub(crate) fn with_scratch(root: &Path, targets: &[&str]) -> Checked<Self> {
+        let mut ws = Self::create(root)?;
+        let tx = ws.db.transaction()?;
+        insert_page(&tx, "scratch", None, "随手记", "")?;
+        for id in targets {
+            insert_page(&tx, id, None, id, id)?;
+        }
+        crate::references::rebuild(&tx)?;
+        tx.commit()?;
+        Ok(ws)
+    }
+}
 
 fn command(ws: &Workspace, key: u128, mut fields: Value) -> Change {
     fields["requestId"] = json!(Uuid::from_u128(key).to_string());
@@ -43,7 +58,7 @@ fn save(ws: &Workspace, key: u128, id: &str) -> Save {
 #[test]
 fn order_and_move_preserve_the_subtree_and_its_published_markdown() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::create(dir.path())?;
     let a = add(&mut ws, 1, None, "甲");
     let b = add(&mut ws, 2, None, "乙");
     let c = add(&mut ws, 3, None, "丙");
@@ -55,10 +70,10 @@ fn order_and_move_preserve_the_subtree_and_its_published_markdown() -> Checked<(
     let move_to = |id: &str, parent: Option<&str>, before: Option<&str>| json!({"action":"move","id":id,"parent":parent,"before":before});
     ws.change_tree(command(&ws, 7, move_to(&a, None, Some(&c))))
         .unwrap();
-    assert_eq!(siblings(&ws, None), ["随手记", "乙", "甲", "丙"]);
-    ws.change_tree(command(&ws, 8, move_to(&c, None, Some("scratch"))))
+    assert_eq!(siblings(&ws, None), ["乙", "甲", "丙"]);
+    ws.change_tree(command(&ws, 8, move_to(&c, None, Some(&b))))
         .unwrap();
-    assert_eq!(siblings(&ws, None), ["丙", "随手记", "乙", "甲"]);
+    assert_eq!(siblings(&ws, None), ["丙", "乙", "甲"]);
     ws.change_tree(command(&ws, 9, move_to(&c, None, None)))
         .unwrap();
     let other = add(&mut ws, 10, Some(&a), "子");
@@ -72,7 +87,7 @@ fn order_and_move_preserve_the_subtree_and_its_published_markdown() -> Checked<(
     .unwrap();
     drop(ws);
     let ws = Workspace::open(dir.path(), None)?;
-    assert_eq!(siblings(&ws, None), ["随手记", "甲", "丙"]);
+    assert_eq!(siblings(&ws, None), ["甲", "丙"]);
     assert_eq!(siblings(&ws, Some(&a)), ["新名", "子"]);
     assert_eq!(siblings(&ws, Some(&b)), ["子"]);
     assert_eq!(siblings(&ws, Some(&child)), ["孙"]);
@@ -85,7 +100,7 @@ fn order_and_move_preserve_the_subtree_and_its_published_markdown() -> Checked<(
 #[test]
 fn invalid_mutations_do_not_advance_the_version_or_leave_files() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let a = add(&mut ws, 1, None, "甲");
     let b = add(&mut ws, 2, Some(&a), "乙");
     let c = add(&mut ws, 3, Some(&b), "丙");
@@ -121,7 +136,7 @@ fn invalid_mutations_do_not_advance_the_version_or_leave_files() -> Checked<()> 
 #[test]
 fn lost_receipt_is_reused_and_request_ids_cannot_cross_write_types() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let req = command(
         &ws,
         1,
@@ -167,7 +182,7 @@ fn lost_receipt_is_reused_and_request_ids_cannot_cross_write_types() -> Checked<
 #[test]
 fn creation_rolls_back_as_one_unit_then_reuses_the_original_receipt() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let change = command(
         &ws,
         1,
@@ -211,7 +226,7 @@ fn removal(ws: &mut Workspace, id: &str, parent: Option<&str>) -> Checked<Value>
 fn delete_rechecks_impact_rehomes_only_direct_children_and_restore_preserves_identity()
 -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let parent = add(&mut ws, 1, None, "上级");
     let a = add(&mut ws, 2, Some(&parent), "甲");
     add(&mut ws, 3, Some(&parent), "乙");
@@ -254,9 +269,21 @@ fn delete_rechecks_impact_rehomes_only_direct_children_and_restore_preserves_ide
 }
 
 #[test]
+fn a_missing_tree_with_history_is_not_a_fresh_library() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path())?;
+    add(&mut ws, 1, None, "第一篇");
+    ws.db
+        .execute_batch("DELETE FROM link_index; DELETE FROM notes;")?;
+    drop(ws);
+    assert!(Workspace::open(dir.path(), None).is_err());
+    Ok(())
+}
+
+#[test]
 fn an_empty_active_tree_is_not_an_uninitialized_library() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let change = removal(&mut ws, "scratch", None)?;
     ws.change_tree(command(&ws, 1, change)).unwrap();
     drop(ws);
@@ -290,7 +317,7 @@ fn extraction(ws: &mut Workspace) -> Checked<Change> {
 #[test]
 fn extraction_preserves_line_endings_and_commits_both_pages_with_the_receipt() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let target = add(&mut ws, 1, None, "目标");
     let text = format!("前言📝\r\n# 章节\n[入口]({target}.md)\r\n\r\n# 下一章\n说明");
     change_text(&mut ws, 2, "scratch", &text)?;
@@ -338,7 +365,7 @@ fn extraction_preserves_line_endings_and_commits_both_pages_with_the_receipt() -
 #[test]
 fn a_new_anchor_stops_an_older_section_confirmation_before_publication() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let original = "开头\n# 章节\n正文";
     change_text(&mut ws, 1, "scratch", original)?;
     let change = extraction(&mut ws)?;
@@ -358,7 +385,7 @@ fn a_new_anchor_stops_an_older_section_confirmation_before_publication() -> Chec
 #[test]
 fn extracting_a_section_does_not_move_a_knowledge_reference_outside_its_origin() -> Checked<()> {
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let origin = Uuid::from_u128(10).to_string();
     let end = Uuid::from_u128(11).to_string();
     change_text(&mut ws, 1, "scratch", "前言\n# 章节\n说明")?;
@@ -414,7 +441,7 @@ fn extracting_a_section_does_not_move_a_knowledge_reference_outside_its_origin()
 fn extraction_reuses_registered_images_but_not_out_of_section_definitions() -> Checked<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let bytes = b"GIF89a-test";
     let name = format!("{}.gif", digest(bytes));
     let inline = format!("![图](assets/{name})");
@@ -462,7 +489,7 @@ fn purge_command(ws: &mut Workspace, key: u128, id: &str) -> Checked<Change> {
 fn purge_removes_files_orphan_assets_and_blocks_point_dependencies() -> Checked<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let dir = tempdir()?;
-    let mut ws = Workspace::create(dir.path(), false)?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let victim = add(&mut ws, 1, None, "待清页");
     let child = add(&mut ws, 2, Some(&victim), "已删子页");
     let keeper = add(&mut ws, 3, None, "保留页");
@@ -623,7 +650,7 @@ fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Check
         "corrupt",
     ] {
         let dir = tempdir()?;
-        let mut ws = Workspace::create(dir.path(), false)?;
+        let mut ws = Workspace::with_scratch(dir.path(), &[])?;
         let victim = add(&mut ws, 1, None, "待删");
         let bytes = b"GIF89a-crash";
         let image = format!("{}.gif", digest(bytes));

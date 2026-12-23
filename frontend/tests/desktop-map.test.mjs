@@ -6,14 +6,14 @@ const button=(p,name)=>p.getByRole('button',{name,exact:true})
 const mapSettled=(p,level)=>p.locator(`canvas[data-level="${level}"]:not([data-transitioning])`).waitFor()
 
 async function openMap(t,animated=false) {
-  const {p,click}=await workspace(t,{sample:true})
+  const {p,click}=await workspace(t,{atlas:true})
   await p.setViewportSize({width:1210,height:806})
   if (animated) {
     await p.emulateMedia({reducedMotion:'no-preference'})
     await p.clock.install()
   }
-  await click('用三篇示例创建新库')
-  await click('示例云图')
+  await click('打开知识库')
+  await click('知识云图')
   const canvas=p.locator('canvas[data-count="5000"]')
   await canvas.waitFor()
   return {p,click,canvas}
@@ -117,7 +117,7 @@ test('map: hovering a direct point at the direction layer keeps the unrelated ci
     ipc.invoke=async(cmd,args)=>cmd==='knowledge' && args.op==='points.list'
       ? {library:'test',version:1,points,redirects:{},detached:[]} : invoke(cmd,args)
   })
-  await click('新建知识库')
+  await click('打开知识库')
   await click('知识云图')
   const canvas=p.locator('canvas[data-count="4"]')
   await canvas.waitFor()

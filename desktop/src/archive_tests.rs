@@ -12,7 +12,7 @@ fn key(n: u128) -> String {
 #[test]
 fn restore_keeps_authoritative_data_but_not_device_state() -> Checked<()> {
     let source = tempdir()?;
-    let mut ws = Workspace::create(source.path(), false)?;
+    let mut ws = Workspace::with_scratch(source.path(), &[])?;
     let photo = b"GIF89a-test";
     let image = format!("{}.gif", digest(photo));
     let body = format!("原文🙂\r\n\r\n![图](assets/{image})\r\n");
@@ -121,7 +121,7 @@ fn restore_keeps_authoritative_data_but_not_device_state() -> Checked<()> {
 #[test]
 fn empty_tree_and_deleted_original_survive_but_temporary_files_do_not() -> Checked<()> {
     let source = tempdir()?;
-    let mut ws = Workspace::create(source.path(), false)?;
+    let mut ws = Workspace::with_scratch(source.path(), &[])?;
     let body = "原文依据";
     ws.save(serde_json::from_value(
         json!({"library":ws.id,"id":"scratch","requestId":key(3),"base":1,
@@ -177,7 +177,7 @@ fn empty_tree_and_deleted_original_survive_but_temporary_files_do_not() -> Check
 #[test]
 fn extra_or_damaged_payloads_do_not_create_a_restored_database() -> Checked<()> {
     let source = tempdir()?;
-    let ws = Workspace::create(source.path(), false)?;
+    let ws = Workspace::with_scratch(source.path(), &[])?;
     let dir = tempdir()?;
     export(&ws, dir.path(), &ws.id)?;
     assert!(export(&ws, dir.path(), &ws.id).is_err());
@@ -204,7 +204,7 @@ fn extra_or_damaged_payloads_do_not_create_a_restored_database() -> Checked<()> 
 #[test]
 fn checksums_alone_cannot_authorize_untrusted_paths_or_bindings() -> Checked<()> {
     let source = tempdir()?;
-    let ws = Workspace::create(source.path(), false)?;
+    let ws = Workspace::with_scratch(source.path(), &[])?;
     for (table, bad) in [
         (
             "pages.json",
@@ -238,7 +238,7 @@ fn checksums_alone_cannot_authorize_untrusted_paths_or_bindings() -> Checked<()>
 #[test]
 fn snapshot_requires_current_schema_and_all_tables_even_when_empty() -> Checked<()> {
     let source = tempdir()?;
-    let ws = Workspace::create(source.path(), false)?;
+    let ws = Workspace::create(source.path())?;
     let dir = tempdir()?;
     let info = export(&ws, dir.path(), &ws.id)?;
     let file = dir.path().join(MANIFEST);
@@ -269,7 +269,7 @@ fn snapshot_requires_current_schema_and_all_tables_even_when_empty() -> Checked<
 #[test]
 fn purged_notes_round_trip_and_reject_overlapping_id() -> Checked<()> {
     let source = tempdir()?;
-    let mut ws = Workspace::create(source.path(), false)?;
+    let mut ws = Workspace::with_scratch(source.path(), &[])?;
     ws.change_tree(serde_json::from_value(json!({
         "library":ws.id,"action":"create","requestId":key(10),"base":1,"parent":null,"title":"临时页"
     }))?)

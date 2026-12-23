@@ -21,6 +21,11 @@ impl Device {
     fn id(&self) -> Option<String> {
         self.app.active().unwrap().as_ref().map(|w| w.id.clone())
     }
+    fn open_scratch(&self, root: &Path) -> Checked<()> {
+        drop(Workspace::with_scratch(root, &[])?);
+        self.app.select(None, Action::Open, root)?;
+        Ok(())
+    }
     fn command(&mut self, mut fields: Value, folders: &[&Path]) -> Checked<Value> {
         let paths = std::cell::RefCell::new(folders.iter());
         fields["library"] = json!(self.id());
@@ -64,13 +69,18 @@ impl Device {
 }
 
 fn pair(dir: &Path) -> Checked<(Device, Device)> {
+    let mut a = Device::new(&dir.join("A"))?;
+    a.open_scratch(&folder(dir, "初始工作区")?)?;
+    a.edit(1, "独立测试正文\r\n")?;
+    let b = publish_and_join(dir, &mut a)?;
+    assert_eq!(a.text()?, b.text()?);
+    Ok((a, b))
+}
+
+fn publish_and_join(dir: &Path, a: &mut Device) -> Checked<Device> {
     let repo = folder(dir, "test.git")?;
     Station::new(&repo, repo.to_str().unwrap(), "knowledge")?;
-    let mut a = Device::new(&dir.join("A"))?;
     let mut b = Device::new(&dir.join("B"))?;
-    a.app
-        .select(None, Action::Create, &folder(dir, "初始工作区")?)?;
-    a.edit(1, "独立测试正文\r\n")?;
     a.command(
         json!({"action":"connect","repo":repo,"branch":"knowledge"}),
         &[],
@@ -83,8 +93,43 @@ fn pair(dir: &Path) -> Checked<(Device, Device)> {
     )?;
     assert_eq!(first["status"]["base"], join["status"]["base"]);
     assert_ne!(a.id(), b.id());
-    assert_eq!(a.text()?, b.text()?);
-    Ok((a, b))
+    Ok(b)
+}
+
+#[test]
+fn empty_library_survives_local_restore_and_git_before_the_first_page() -> Checked<()> {
+    let root = tempdir()?;
+    let dir = root.path();
+    let mut a = Device::new(&dir.join("A"))?;
+    let library = a.app.select(None, Action::Create, &folder(dir, "新库")?)?;
+    assert!(library.pages.is_empty());
+    a.action("backup")?;
+    let snapshot = dir.join("新库.backups").read_dir()?.next().unwrap()?.path();
+    let destination = folder(dir, "恢复")?;
+    a.command(json!({"action":"restore"}), &[&snapshot, &destination])?;
+    let restored = Workspace::open(&destination.read_dir()?.next().unwrap()?.path(), None)?;
+    assert!(restored.pages()?.is_empty());
+    assert_ne!(restored.id, library.id);
+
+    let mut b = publish_and_join(dir, &mut a)?;
+    current(&b.app, b.id().as_deref(), |ws| {
+        assert!(ws.pages()?.is_empty());
+        ws.change_tree(serde_json::from_value(json!({
+            "library":ws.id, "action":"create", "base":ws.tree_version()?,
+            "requestId":Uuid::from_u128(1).to_string(), "parent":null, "title":"第一篇"
+        }))?)
+        .unwrap();
+        Ok(())
+    })?;
+    b.action("sync")?;
+    a.receive()?;
+    current(&a.app, Some(&library.id), |ws| {
+        let pages = ws.pages()?;
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].title, "第一篇");
+        assert_eq!(pages[0].position, 1);
+        Ok(())
+    })
 }
 
 #[test]
@@ -159,7 +204,7 @@ fn enabling_sync_requires_local_approval_and_equivalent_urls_preserve_baseline()
     let home = tempdir()?;
     let untrusted = tempdir()?;
     let local = tempdir()?;
-    let ws = Workspace::create(local.path(), false)?;
+    let ws = Workspace::create(local.path())?;
     for ambiguous in [
         "owner/notes.git.git",
         "https://github.com/owner/notes.Git.git",
@@ -357,7 +402,7 @@ fn saves_during_backup_remain_due_and_switching_prevents_publication() -> Checke
     let root = tempdir()?;
     let mut device = Device::new(&root.path().join("settings"))?;
     let original = folder(root.path(), "原库")?;
-    device.app.select(None, Action::Create, &original)?;
+    device.open_scratch(&original)?;
     let id = device.id();
     device.command(json!({"action":"automatic","enabled":true}), &[])?;
     device.edit(1, "备份时的文字")?;
@@ -402,9 +447,7 @@ fn saves_during_backup_remain_due_and_switching_prevents_publication() -> Checke
 fn damaged_or_aliased_staged_files_do_not_advance_backup_state() -> Checked<()> {
     let root = tempdir()?;
     let mut device = Device::new(&root.path().join("settings"))?;
-    device
-        .app
-        .select(None, Action::Create, &folder(root.path(), "原库")?)?;
+    device.open_scratch(&folder(root.path(), "原库")?)?;
     device.command(json!({"action":"automatic","enabled":true}), &[])?;
     device.edit(1, "第一版")?;
     let first = device.action("backup")?["status"]["lastBackup"].clone();
@@ -434,8 +477,7 @@ fn damaged_or_aliased_staged_files_do_not_advance_backup_state() -> Checked<()> 
 fn snapshots_are_isolated_and_never_reenable_a_restored_device() -> Checked<()> {
     let root = tempdir()?;
     let mut app = Device::new(&root.path().join("local"))?;
-    app.app
-        .select(None, Action::Create, &folder(root.path(), "本机")?)?;
+    app.open_scratch(&folder(root.path(), "本机")?)?;
     app.edit(1, "只在本地")?;
     assert_eq!(app.action("status")?["status"]["enabled"], false);
     assert_eq!(
@@ -466,7 +508,7 @@ fn export_is_an_independent_readable_tree_and_omits_recycled_content() -> Checke
     let dir = tempdir()?;
     let mut device = Device::new(&dir.path().join("device"))?;
     let live = folder(dir.path(), "work")?;
-    device.app.select(None, Action::Create, &live)?;
+    device.open_scratch(&live)?;
     let parent = folder(dir.path(), "reading")?;
     assert!(device.action("export")?["cancelled"].as_bool().unwrap());
     assert!(
