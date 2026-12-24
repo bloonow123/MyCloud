@@ -382,3 +382,49 @@ test('desktop vault: saving during startup still allows an exit upload after a c
   await opening
   assert.deepEqual(actions(),['status','check','sync'])
 })
+
+for (const switching of [true,false]) {
+  test('desktop vault: finish sends later edits after confirming an active upload, switching='+switching,async t=>{
+    const first=Promise.withResolvers()
+    let attempts=0
+    const {vault,actions}=setup(t,({action})=>{
+      if(action==='sync' && !attempts++) return first.promise
+      return {status:linked}
+    })
+    await vault.attach()
+    vault.committed()
+    const sending=vault.run({action:'sync'})
+    vault.committed()
+    const finish=vault.finish(switching)
+    first.resolve({status:{...linked,base:'B'},changed:true})
+    assert.equal(await finish,false)
+    await sending
+    assert.deepEqual(actions(),['status','check','sync','sync'])
+    assert.equal(vault.badge.value,'已同步')
+  })
+}
+
+test('desktop vault: a confirmed retry gets only one catch-up within the same deadline',async t=>{
+  const {vault,actions}=setup(t,({action})=>action==='sync'
+    ? {status:linked,changed:true}
+    : {status:{...linked,pending:true}})
+  await vault.attach()
+  vault.committed()
+  await vault.finish()
+  assert.deepEqual(actions(),['status','check','sync','sync'])
+  assert.equal(vault.badge.value,'待同步')
+})
+
+test('desktop vault: an unknown in-flight push does not start another exit request',async t=>{
+  const push=Promise.withResolvers()
+  const {vault,actions}=setup(t,({action})=>action==='sync'?push.promise:{status:linked})
+  await vault.attach()
+  vault.committed()
+  const sending=vault.run({action:'sync'})
+  vault.committed()
+  const leaving=vault.finish()
+  push.reject('离线')
+  await Promise.all([sending,leaving])
+  assert.deepEqual(actions(),['status','check','sync','status'])
+  assert.notEqual(vault.badge.value,'已同步')
+})

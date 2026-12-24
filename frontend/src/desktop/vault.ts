@@ -22,7 +22,7 @@ export type Settings={
 }
 type Status=Settings & {
   repo:string;branch:string;enabled:boolean;automatic:boolean
-  lastBackup:string|null;base:string|null;pending:boolean
+  lastBackup:string|null;base:string|null;pending:boolean;syncUnavailable?:boolean
 }
 type Backup={
   id:string;time:string;kind:'manual'|'auto'|'sync'|'upgrade';bytes:number;pages:number;assets:number
@@ -99,7 +99,7 @@ export function useVault(host:Host) {
     if (unverified.value || status.value?.pending) return '待核对'
     if (incoming.value) return review.value?'待确认':'待重查'
     if (conflict.value) return '有分歧'
-    if (remoteIssue.value || commandError.value) return '请检查'
+    if (remoteIssue.value || commandError.value || status.value?.syncUnavailable) return '请检查'
     if (backupIssue.value) return confirmed.value && !changed.value ? '已同步 · 备份失败' : '备份失败'
     if (cleanupIssue.value) return '清理待检查'
     if (!status.value?.enabled) return ''
@@ -226,7 +226,7 @@ export function useVault(host:Host) {
         }
       } else {
         const reply=await invoke<Reply>('vault',{request:{action:'status',library}})
-        if (!selected || selected.id!==library || !reply.status) throw new Error('未能核实当前库')
+        if (!selected || selected.id!==library || !reply.status || reply.status.syncUnavailable) throw new Error('未能核实当前库')
         status.value=reply.status
         clearReview()
         if (reply.status.base===incoming.value) {
@@ -352,11 +352,17 @@ export function useVault(host:Host) {
     if (!switching) stop()
     let skipped=false
     async function publish() {
+      const library=host.current()
       const syncing=action.value==='sync'
+      const allowed=()=>!skipped && host.current()===library && canExchange() && status.value?.upload!=='manual'
       if (network) await network
-      if (skipped || syncing || !canExchange()) return
-      const s=status.value
-      if (s?.upload!=='manual' && (changed.value || s?.pending || !confirmed.value)) {
+      if (!allowed()) return
+      if (!syncing && (changed.value || status.value?.pending || !confirmed.value)) {
+        await run({action:'sync'})
+      }
+      // An in-flight upload or a replay can confirm an older frozen snapshot.
+      // Send later saves once, within this same deadline, never on an unknown result.
+      if (allowed() && confirmed.value && changed.value && status.value?.base && !status.value.pending) {
         await run({action:'sync'})
       }
     }

@@ -177,11 +177,8 @@ impl State {
         if page.title != old.title {
             changes.push(format!("改名为「{}」", page.title))
         }
-        if page.body.digest != old.body.digest {
-            changes.push("修改正文".into())
-        }
-        if page.body.anchors != old.body.anchors {
-            changes.push("调整原文范围".into())
+        if page.body != old.body {
+            changes.push(body_change(&old.body, &page.body).into())
         }
         changes.join("、")
     }
@@ -297,6 +294,15 @@ fn field<T: Eq + Clone>(b: &T, l: &T, r: &T) -> Result<T, ()> {
     }
 }
 
+fn body_change(old: &Body, next: &Body) -> &'static str {
+    match (old.digest != next.digest, old.anchors != next.anchors) {
+        (true, true) => "修改正文、调整原文范围",
+        (true, false) => "修改正文",
+        (false, true) => "调整原文范围",
+        (false, false) => "",
+    }
+}
+
 fn merge_page(b: Option<&Page>, l: Option<&Page>, r: Option<&Page>) -> Result<Option<Page>, ()> {
     if let (Some(b), Some(l), Some(r)) = (b, l, r) {
         if (l.deleted != b.deleted && r != b && r != l)
@@ -314,12 +320,55 @@ fn merge_page(b: Option<&Page>, l: Option<&Page>, r: Option<&Page>) -> Result<Op
     field(&b, &l, &r).map(|p| p.cloned())
 }
 
+// A decision applies to one field, not the whole page. Text and the anchors
+// on that text are one field so a selection cannot transplant line numbers.
+fn page_field<T: Eq + Clone>(
+    [base, local, remote]: [&T; 3],
+    key: String,
+    mut row: Value,
+    choices: &Choices,
+    changes: &mut Vec<Value>,
+    blocked: &mut Option<String>,
+) -> T {
+    if local == base && remote == base {
+        return base.clone();
+    }
+    let merged = field(base, local, remote);
+    let conflict = merged.is_err();
+    let choice = choices.get(&key);
+    let selected = merged.unwrap_or_else(|_| match decision(choice, blocked) {
+        Side::Remote => remote.clone(),
+        Side::Local => local.clone(),
+    });
+    row["result"] = json!(outcome(
+        base,
+        local,
+        remote,
+        &selected,
+        "",
+        conflict && choice.is_none()
+    ));
+    row["id"] = json!(key);
+    row["conflict"] = json!(conflict);
+    row["removed"] = json!(false);
+    changes.push(row);
+    selected
+}
+
 fn keys<'a, T>(
     b: &'a BTreeMap<String, T>,
     l: &'a BTreeMap<String, T>,
     r: &'a BTreeMap<String, T>,
 ) -> BTreeSet<&'a String> {
     b.keys().chain(l.keys()).chain(r.keys()).collect()
+}
+
+fn decision(choice: Option<&Side>, blocked: &mut Option<String>) -> Side {
+    choice.copied().unwrap_or_else(|| {
+        // The provisional local value is never eligible for application.
+        *blocked = Some("请先为每个冲突选择一侧".into());
+        Side::Local
+    })
 }
 
 fn choose<T: Clone>(
@@ -333,13 +382,9 @@ fn choose<T: Clone>(
     match mode {
         Mode::Local => l.cloned(),
         Mode::Remote => r.cloned(),
-        Mode::Merge => merged.unwrap_or_else(|_| match side {
-            Some(Side::Remote) => r.cloned(),
-            Some(Side::Local) => l.cloned(),
-            None => {
-                *blocked = Some("请先为每个冲突选择一侧".into());
-                l.cloned()
-            }
+        Mode::Merge => merged.unwrap_or_else(|_| match decision(side, blocked) {
+            Side::Remote => r.cloned(),
+            Side::Local => l.cloned(),
         }),
     }
 }
@@ -453,7 +498,7 @@ pub(super) fn compare(
     } else {
         BTreeMap::new()
     };
-    let first_page = changes.len();
+    let mut page_rows = Vec::new();
     for id in keys(&base.pages, &local.pages, &remote.pages) {
         let (b, l, r) = (
             base.pages.get(id),
@@ -464,6 +509,57 @@ pub(super) fn compare(
         let key = format!("page:{id}");
         let mode = groups.get(&key).copied().unwrap_or(mode);
         let conflict = merge.is_err();
+        // Missing pages, recycling and incompatible placements still require a
+        // whole-side decision. A whole-library choice bypasses this branch too.
+        if mode == Mode::Merge
+            && conflict
+            && let (Some(b), Some(l), Some(r)) = (b, l, r)
+            && b.deleted.is_none()
+            && l.deleted.is_none()
+            && r.deleted.is_none()
+            && let Ok(place) = field(&b.place, &l.place, &r.place)
+        {
+            let path = base.path(id);
+            let title = page_field(
+                [&b.title, &l.title, &r.title],
+                format!("title:{id}"),
+                json!({"title":format!("{path} · 页面名称"),"local":l.title,"remote":r.title,"body":false}),
+                choices,
+                &mut changes,
+                &mut blocked,
+            );
+            let body = page_field(
+                [&b.body, &l.body, &r.body],
+                key,
+                json!({"title":format!("{path} · 正文与定位"),"local":body_change(&b.body,&l.body),
+                    "remote":body_change(&b.body,&r.body),"body":l.body.digest!=r.body.digest}),
+                choices,
+                &mut changes,
+                &mut blocked,
+            );
+            if place != b.place {
+                let moved = |s: &State, p: &Page| {
+                    if p.place == b.place {
+                        String::new()
+                    } else {
+                        format!("{}（第 {} 项）", s.path(id), p.place.1)
+                    }
+                };
+                changes.push(json!({"id":format!("place:{id}"),"title":format!("{path} · 移动 / 排序"),
+                    "local":moved(local,l),"remote":moved(remote,r),"body":false,"conflict":false,"removed":false,
+                    "result":outcome(&b.place,&l.place,&r.place,&place,"",false)}));
+            }
+            state.pages.insert(
+                id.clone(),
+                Page {
+                    title,
+                    place,
+                    body,
+                    deleted: None,
+                },
+            );
+            continue;
+        }
         let choice = choices.get(&key);
         if let Some(page) = choose(mode, choice, l, r, merge, &mut blocked) {
             state.pages.insert(id.clone(), page);
@@ -471,22 +567,7 @@ pub(super) fn compare(
         if b == l && b == r {
             continue;
         }
-        let left = local.describe(id, b);
-        let right = remote.describe(id, b);
-        let title = if b.is_some() {
-            base.path(id)
-        } else if l.is_some() {
-            local.path(id)
-        } else {
-            remote.path(id)
-        };
-        let lost = state.pages.get(id).is_none_or(|p| p.deleted.is_some())
-            || b.is_some() && [l, r].contains(&None)
-            || [l, r].into_iter().flatten().any(|p| p.deleted.is_some());
-        changes.push(
-            json!({"id":key,"title":title,"local":left,"remote":right,"removed":lost,
-            "body":l.map(|p|&p.body.digest)!=r.map(|p|&p.body.digest),"conflict":conflict}),
-        );
+        page_rows.push((id, key, b, l, r, conflict));
     }
     if mode == Mode::Merge {
         // New pages are appended by the editor. Both devices can legitimately
@@ -519,20 +600,29 @@ pub(super) fn compare(
             state.pages.get_mut(&id).unwrap().place.1 = *end;
         }
     }
-    for change in &mut changes[first_page..] {
-        let key = change["id"].as_str().unwrap();
-        let id = key.strip_prefix("page:").unwrap();
-        change["result"] = json!(outcome(
-            base.pages.get(id),
-            local.pages.get(id),
-            remote.pages.get(id),
-            state.pages.get(id),
-            &state.describe(id, base.pages.get(id)),
-            groups.get(key) == Some(&Mode::Merge)
-                || (mode == Mode::Merge
-                    && change["conflict"] == true
-                    && !choices.contains_key(key))
-        ));
+    for (id, key, b, l, r, conflict) in page_rows {
+        let title = if b.is_some() {
+            base.path(id)
+        } else if l.is_some() {
+            local.path(id)
+        } else {
+            remote.path(id)
+        };
+        let selected = state.pages.get(id);
+        let lost = selected.is_none_or(|p| p.deleted.is_some())
+            || b.is_some() && [l, r].contains(&None)
+            || [l, r].into_iter().flatten().any(|p| p.deleted.is_some());
+        let result = outcome(
+            b,
+            l,
+            r,
+            selected,
+            &state.describe(id, b),
+            groups.get(&key) == Some(&Mode::Merge)
+                || (mode == Mode::Merge && conflict && !choices.contains_key(&key)),
+        );
+        changes.push(json!({"id":key,"title":title,"local":local.describe(id,b),"remote":remote.describe(id,b),
+            "removed":lost,"body":l.map(|p|&p.body.digest)!=r.map(|p|&p.body.digest),"conflict":conflict,"result":result}));
     }
     for id in keys(&base.points, &local.points, &remote.points) {
         let (b, l, r) = (

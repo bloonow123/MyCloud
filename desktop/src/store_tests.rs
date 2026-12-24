@@ -42,7 +42,10 @@ fn lost_confirmation_and_late_replay_do_not_republish() {
     let note = ws.read("scratch").unwrap();
     assert_eq!(note.text, illustrated(&ws).text);
     assert_eq!(note.assets.len(), 1);
-    assert_eq!(ws.lookup(&illustrated(&ws)).unwrap(), Some(receipt));
+    assert_eq!(
+        ws.lookup(&illustrated(&ws)).unwrap(),
+        SaveLookup::Found(receipt)
+    );
     assert!(ws.lookup(&edit(&ws, "不同正文")).is_err());
     assert_eq!(ws.save(edit(&ws, "不同正文")).unwrap_err().kind, "rejected");
     let mut next = edit(&ws, "下一版");
@@ -57,6 +60,51 @@ fn lost_confirmation_and_late_replay_do_not_republish() {
 }
 
 #[test]
+fn a_failed_preflight_only_releases_the_exact_unaccepted_request() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["another"])?;
+    let mut over = edit(&ws, "");
+    over.text = "x".repeat(TEXT_LIMIT as usize + 1);
+    assert_eq!(ws.save(edit(&ws, &over.text)).unwrap_err().kind, "rejected");
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    let result = serde_json::to_value(ws.lookup(&over)?)?;
+    assert_eq!(result["library"], ws.id);
+    assert_eq!(result["id"], "scratch");
+    assert_eq!(result["requestId"], REQUEST);
+    assert_eq!(result["base"], 1);
+    assert!(result["notAccepted"].as_str().unwrap().contains("超出限制"));
+    assert!(serde_json::to_value(ws.lookup(&edit(&ws, "正常请求"))?)?.is_null());
+
+    let mut invalid = illustrated(&ws);
+    invalid.assets[0].data = STANDARD.encode(b"not a GIF");
+    assert!(matches!(
+        ws.lookup(&invalid)?,
+        SaveLookup::NotAccepted { .. }
+    ));
+    invalid.library = "other".into();
+    assert!(ws.lookup(&invalid).is_err());
+    invalid.library = ws.id.clone();
+    invalid.request_id = "bad".into();
+    assert!(ws.lookup(&invalid).is_err());
+    invalid.request_id = REQUEST.into();
+
+    // An existing receipt for the same request ID must not be interpreted
+    // as absence even when its page differs and the new payload is invalid.
+    let mut other = edit(&ws, "另一篇");
+    other.id = "another".into();
+    ws.save(other).unwrap();
+    assert!(ws.lookup(&invalid).is_err());
+    let mut saved = edit(&ws, "原文");
+    saved.request_id = SECOND.into();
+    ws.save(saved).unwrap();
+    invalid.request_id = Uuid::from_u128(3).to_string();
+    assert!(ws.lookup(&invalid).is_err());
+    assert_eq!(ws.read("scratch")?.revision, 2);
+    Ok(())
+}
+
+#[test]
 fn only_an_acknowledged_save_of_the_same_page_is_released_on_commit() -> Checked<()> {
     let dir = tempdir()?;
     let mut ws = Workspace::with_scratch(dir.path(), &["another"])?;
@@ -66,7 +114,10 @@ fn only_an_acknowledged_save_of_the_same_page_is_released_on_commit() -> Checked
     other.request_id = uuid::Uuid::from_u128(1).to_string();
     other.release = Some(REQUEST.into());
     ws.save(other).unwrap();
-    assert!(ws.lookup(&edit(&ws, "第一稿"))?.is_some());
+    assert!(matches!(
+        ws.lookup(&edit(&ws, "第一稿"))?,
+        SaveLookup::Found(_)
+    ));
 
     let mut next = edit(&ws, "第二稿");
     next.base = 2;
@@ -74,7 +125,10 @@ fn only_an_acknowledged_save_of_the_same_page_is_released_on_commit() -> Checked
     next.release = Some(REQUEST.into());
     let verified = next.validate(&ws.id)?;
     ws.prepare(&next, &verified)?.rollback()?;
-    assert!(ws.lookup(&edit(&ws, "第一稿"))?.is_some());
+    assert!(matches!(
+        ws.lookup(&edit(&ws, "第一稿"))?,
+        SaveLookup::Found(_)
+    ));
     ws.save(next).unwrap();
     drop(ws);
     let mut ws = Workspace::open(dir.path(), None)?;
@@ -82,7 +136,10 @@ fn only_an_acknowledged_save_of_the_same_page_is_released_on_commit() -> Checked
     replay.base = 2;
     replay.request_id = SECOND.into();
     // The new request fingerprint does not include receipt maintenance.
-    assert_eq!(ws.lookup(&replay)?.unwrap().revision, 3);
+    assert!(matches!(
+        ws.lookup(&replay)?,
+        SaveLookup::Found(Receipt { revision: 3, .. })
+    ));
     assert!(ws.lookup(&edit(&ws, "第一稿")).is_err());
     assert!(ws.save(edit(&ws, "第一稿")).is_err());
     assert_eq!(ws.read("scratch")?.text, "第二稿");
@@ -164,7 +221,7 @@ fn unpublished_images_do_not_change_the_page_before_commit() -> Checked<()> {
     tx.rollback()?;
     drop(ws);
     let mut ws = Workspace::open(dir.path(), None)?;
-    assert!(ws.lookup(&request)?.is_none());
+    assert_eq!(ws.lookup(&request)?, SaveLookup::Missing);
     assert_eq!(document(&ws, "scratch")?, (1, String::new()));
     assert!(!registered(&ws, &request.assets[0].name)?);
     assert!(!target.exists());
@@ -187,7 +244,10 @@ fn committed_images_resume_before_and_after_file_publish() -> Checked<()> {
         drop(ws);
         for _ in 0..2 {
             let mut ws = Workspace::open(dir.path(), None)?;
-            assert_eq!(ws.lookup(&request)?.unwrap().revision, 2);
+            assert!(matches!(
+                ws.lookup(&request)?,
+                SaveLookup::Found(Receipt { revision: 2, .. })
+            ));
             let note = ws.read("scratch")?;
             assert_eq!(note.text, request.text);
             assert_eq!(note.assets[0].name, request.assets[0].name);
@@ -250,7 +310,7 @@ fn text_and_reference_updates_are_atomic_and_replay_once() -> Checked<()> {
     let verified = req.validate(&ws.id)?;
     ws.prepare(&req, &verified)?.rollback()?;
     assert_eq!(ws.read("scratch")?.text, "原文");
-    assert!(ws.lookup(&req)?.is_none());
+    assert_eq!(ws.lookup(&req)?, SaveLookup::Missing);
     assert_eq!(references::query(&ws, "preview", &target)?["start"], 0);
     ws.prepare(&req, &verified)?.commit()?;
     drop(ws);

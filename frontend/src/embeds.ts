@@ -93,7 +93,9 @@ export class Embed extends WidgetType {
           request.signal.aborted || view.state.doc!==before || entry()?.from!==row.from) return
       btn.disabled = true
       try {
-        const data = await desktopCall<{text:string}>(source.library,'detach',{id,anchor,token:source.token})
+        const data = await desktopCall<{text:string}>(source.library,'detach',{
+          id,anchor,token:source.token,draft:before.toString(),line:row.number-1,
+        })
         if (request.signal.aborted) return
         if (typeof data.text !== 'string' || !data.text.trim()) {
           actions.warn('未能核实完整内容，已保留引用入口。')
@@ -110,8 +112,8 @@ export class Embed extends WidgetType {
           annotations:isolateHistory.of('full'), userEvent:'input.detach',
         })
         view.focus()
-      } catch {
-        if (!request.signal.aborted) actions.warn('未能核实来源，已保留引用入口。')
+      } catch (error) {
+        if (!request.signal.aborted) actions.warn((error instanceof Error ? error.message : '未能核实来源')+'，已保留引用入口。')
       } finally {
         if (!request.signal.aborted) btn.disabled = false
       }

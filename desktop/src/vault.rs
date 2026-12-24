@@ -120,9 +120,6 @@ struct Config {
     repo: String,
     branch: String,
     enabled: bool,
-    automatic: bool,
-    last_backup: Option<String>,
-    settings: Settings,
     base: Option<Checkpoint>,
     outgoing: Option<Outgoing>,
 }
@@ -196,10 +193,10 @@ struct Backup {
 impl Backup {
     // Freeze every byte while holding the library lock. Keep only the paths
     // we created, not one open handle or in-memory buffer per file.
-    fn capture(ws: &Workspace, config: &Config, time: String) -> Checked<Self> {
+    fn capture(ws: &Workspace, lineage: &str, time: String) -> Checked<Self> {
         let temp = temporary(&backup_dir(ws)?, ".backup-")?;
         let mut payloads = Vec::new();
-        let info = archive::export_with(ws, temp.path(), &config.lineage, |path, bytes| {
+        let info = archive::export_with(ws, temp.path(), lineage, |path, bytes| {
             check_dirs(path.parent().ok_or("无效的备份位置")?)?;
             let mut file = File::create_new(path)?;
             file.write_all(bytes)?;
@@ -251,10 +248,11 @@ impl Backup {
         let (pages, assets) = (info.pages, info.assets);
         publish(temp, &path)?;
         if backups::record(ws, &path, id, time, kind, info).is_err() {
-            return Err(format!(
-                "快照 {name} 已发布，但登记失败。请按目录单独核验，未清理旧备份。"
-            )
-            .into());
+            let msg = format!("快照 {name} 已发布，但登记失败。请按目录单独核验，未清理旧备份。");
+            if kind == Kind::Sync {
+                return Err(msg.into());
+            }
+            return Ok(json!({"backedUp":true,"warning":msg}));
         }
         Ok(
             json!({"backedUp":true,"message":format!("已备份 {} 页、{} 张图片到库旁的 {} / {name}",pages,assets,
@@ -263,17 +261,24 @@ impl Backup {
     }
 }
 
-fn backup(desktop: &Desktop, id: Option<&str>, home: &Path, automatic: bool) -> Checked<Value> {
+fn backup(desktop: &Desktop, id: Option<&str>, automatic: bool) -> Checked<Value> {
     let pending = current(desktop, id, |ws| {
-        let config = Config::read(ws, home)?;
-        if automatic && !config.automatic {
-            return Ok(None);
-        }
-        let time = timestamp(ws)?;
-        if automatic && backups::covered(ws, &archive::content(&ws.db)?)? {
-            return Ok(None);
-        }
-        Backup::capture(ws, &config, time).map(|b| Some((b, config.settings)))
+        // A rescue copy needs the shared lineage, never the Git cache or checkpoint.
+        let lineage: String = ws
+            .db
+            .query_row("SELECT lineage FROM vault", [], |row| row.get(0))?;
+        let cleanup = if automatic {
+            if !ws.db.query_row("SELECT automatic FROM vault", [], |row| {
+                row.get::<_, bool>(0)
+            })? || backups::covered(ws, &archive::content(&ws.db)?)?
+            {
+                return Ok(None);
+            }
+            Some(Settings::read(ws)?)
+        } else {
+            None
+        };
+        Backup::capture(ws, &lineage, timestamp(ws)?).map(|b| Some((b, cleanup)))
     })?;
     let Some((pending, settings)) = pending else {
         return Ok(json!({}));
@@ -282,7 +287,10 @@ fn backup(desktop: &Desktop, id: Option<&str>, home: &Path, automatic: bool) -> 
     current(desktop, id, |ws| {
         let kind = if automatic { Kind::Auto } else { Kind::Manual };
         let mut result = pending.publish(ws, kind)?;
-        if backups::trim(ws, kind, &settings).is_err() {
+        if let Some(settings) = settings
+            && result.get("warning").is_none()
+            && backups::trim(ws, kind, &settings).is_err()
+        {
             result["warning"] = json!("本机备份已完成，但未能清理全部旧备份。")
         }
         Ok(result)
@@ -301,52 +309,75 @@ fn approval(home: &Path, ws: &Workspace, repo: &str, branch: &str) -> Checked<Pa
     Ok(home.join(format!("approved-{key}")))
 }
 
+impl Settings {
+    fn read(ws: &Workspace) -> Checked<Self> {
+        let raw: String = ws
+            .db
+            .query_row("SELECT settings FROM vault", [], |r| r.get(0))?;
+        let settings: Self = serde_json::from_str(&raw)?;
+        settings.validate()?;
+        Ok(settings)
+    }
+}
+
+fn status(ws: &Workspace, home: Option<&Path>) -> Checked<Value> {
+    let mut status = json!(Settings::read(ws)?);
+    status["automatic"] = json!(
+        ws.db
+            .query_row("SELECT automatic FROM vault", [], |r| r.get::<_, bool>(0))?
+    );
+    status["lastBackup"] = json!(backups::list(ws)?.first().map(|e| &e.time));
+    // Damaged cloud state disables exchange, not local backups. Never reset or
+    // acknowledge an unreadable outgoing batch in order to display the panel.
+    match home.map(|path| Config::read(ws, path)).transpose() {
+        Ok(Some(cfg)) => {
+            status["repo"] = json!(cfg.repo);
+            status["branch"] = json!(cfg.branch);
+            status["enabled"] = json!(cfg.enabled);
+            status["base"] = json!(cfg.head());
+            status["pending"] = json!(cfg.outgoing.is_some());
+        }
+        _ => {
+            status["syncUnavailable"] = json!(true);
+            status["enabled"] = json!(false);
+            status["pending"] = json!(ws.db.query_row(
+                "SELECT outgoing IS NOT NULL FROM vault",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?);
+        }
+    }
+    Ok(status)
+}
+
 impl Config {
     fn read(ws: &Workspace, home: &Path) -> Checked<Self> {
-        let (mut config, settings, base, outgoing) = ws.db.query_row(
-            "SELECT lineage,repo,branch,enabled,automatic,settings,
-                    base,outgoing FROM vault WHERE singleton=1",
+        let (mut config, base, outgoing) = ws.db.query_row(
+            "SELECT lineage,repo,branch,enabled,base,outgoing FROM vault WHERE singleton=1",
             [],
             |r| {
-                let settings = Self {
-                    lineage: r.get(0)?,
-                    repo: r.get(1)?,
-                    branch: r.get(2)?,
-                    enabled: r.get(3)?,
-                    automatic: r.get(4)?,
-                    last_backup: None,
-                    settings: Settings::default(),
-                    base: None,
-                    outgoing: None,
-                };
                 Ok((
-                    settings,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
+                    Self {
+                        lineage: r.get(0)?,
+                        repo: r.get(1)?,
+                        branch: r.get(2)?,
+                        enabled: r.get(3)?,
+                        base: None,
+                        outgoing: None,
+                    },
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             },
         )?;
-        config.settings = serde_json::from_str(&settings)?;
-        config.settings.validate()?;
-        config.last_backup = backups::list(ws)?.first().map(|e| e.time.clone());
         config.base = base.as_deref().map(serde_json::from_str).transpose()?;
         config.outgoing = outgoing.as_deref().map(serde_json::from_str).transpose()?;
         if config.enabled {
             station::validate(&config.repo, &config.branch)?;
+            check_dirs(home)?;
             config.enabled = checked(&approval(home, ws, &config.repo, &config.branch)?, false)?;
         }
         Ok(config)
-    }
-
-    fn status(&self) -> Value {
-        let mut status = json!({"repo":self.repo,"branch":self.branch,"enabled":self.enabled,"automatic":self.automatic,
-            "lastBackup":self.last_backup,"base":self.base.as_ref().map(|p|&p.head),"pending":self.outgoing.is_some()});
-        status
-            .as_object_mut()
-            .unwrap()
-            .extend(json!(self.settings).as_object().unwrap().clone());
-        status
     }
 
     fn head(&self) -> Option<&str> {
@@ -714,7 +745,7 @@ fn check_selected(desktop: &Desktop, id: Option<&str>) -> Checked<()> {
 fn execute(
     desktop: &Desktop,
     incoming: &mut Option<Incoming>,
-    home: &Path,
+    home: Option<&Path>,
     mut request: Request,
     choose: impl Fn(&str) -> Checked<Option<PathBuf>>,
 ) -> Checked<Value> {
@@ -723,9 +754,16 @@ fn execute(
     if !request.repo.is_empty() {
         request.repo = station::repository(&request.repo)?;
     }
+    let cloud_home = || -> Checked<&Path> {
+        let path = home.ok_or("找不到本机同步目录")?;
+        check_dirs(path)?;
+        fs::create_dir_all(path)?;
+        check_dirs(path)?;
+        Ok(path)
+    };
     let cancelled = json!({"cancelled":true});
     let mut result = match request.action.as_str() {
-        "status" => json!({}),
+        "status" => return current(desktop, id, |ws| Ok(json!({"status":status(ws,home)?}))),
         "settings" => current(desktop, id, |ws| {
             let settings = Settings {
                 backup_minutes: request.backup_minutes.ok_or("未指定备份间隔")?,
@@ -742,7 +780,7 @@ fn execute(
             )?;
             Ok(json!({"message":"已保存备份与同步设置。"}))
         })?,
-        "backups" => current(desktop, id, |ws| backups::view(ws))?,
+        "backups" => return current(desktop, id, |ws| backups::view(ws)),
         "removeBackups" => current(desktop, id, |ws| backups::remove(ws, &request.ids))?,
         "folder" => current(desktop, id, |ws| {
             let path = backup_dir(ws)?;
@@ -758,7 +796,7 @@ fn execute(
             )?;
             Ok(json!({}))
         })?,
-        "backup" | "autoBackup" => backup(desktop, id, home, request.action == "autoBackup")?,
+        "backup" | "autoBackup" => backup(desktop, id, request.action == "autoBackup")?,
         "export" => {
             let Some(parent) = choose("选择导出位置，将新建独立的 Markdown 目录")?
             else {
@@ -777,7 +815,7 @@ fn execute(
                 }
             }
             let stage = temporary(&parent, ".mycloud-export-")?;
-            current(desktop, id, |ws| {
+            return current(desktop, id, |ws| {
                 let name = format!(
                     "MyCloud-Markdown-{}",
                     timestamp(ws)?.replace([' ', ':', '.'], "-")
@@ -787,7 +825,7 @@ fn execute(
                 Ok(
                     json!({"message":format!("已导出 {count} 篇文章至 {name}，打开 README.md 阅读。")}),
                 )
-            })?
+            });
         }
         "restore" | "verify" => {
             let selected = if let Some(key) = &request.backup_id {
@@ -819,7 +857,7 @@ fn execute(
             connect(
                 desktop,
                 id.ok_or("请先打开知识库")?,
-                home,
+                cloud_home()?,
                 &request.repo,
                 &request.branch,
             )?;
@@ -829,11 +867,12 @@ fn execute(
         "check" | "sync" => sync(
             desktop,
             id.ok_or("请先打开知识库")?,
-            home,
+            cloud_home()?,
             incoming,
             request.action == "sync",
         )?,
         "preview" | "diff" | "apply" => {
+            let home = cloud_home()?;
             let batch = incoming
                 .as_ref()
                 .filter(|b| Some(b.library.as_str()) == id && b.head == request.commit)
@@ -865,7 +904,7 @@ fn execute(
                     )?;
                     let replace = matches!(plan, Candidate::Replace(..));
                     if replace {
-                        let before = Backup::capture(ws, &config, timestamp(ws)?)?;
+                        let before = Backup::capture(ws, &config.lineage, timestamp(ws)?)?;
                         before.sync_and_verify()?;
                         before.publish(ws, Kind::Sync)?;
                     }
@@ -875,7 +914,11 @@ fn execute(
                         != archive::content(&ws.db)?;
                     let mut reply = json!({"library":describe(ws)?,"backedUp":replace,"changed":changed,
                         "message":if changed{"已应用到本机，云端待上传。"}else{"已接收云端变更，原版本已在库旁备份。"}});
-                    if replace && backups::trim(ws, Kind::Sync, &config.settings).is_err() {
+                    if replace
+                        && Settings::read(ws)
+                            .and_then(|s| backups::trim(ws, Kind::Sync, &s))
+                            .is_err()
+                    {
                         reply["warning"] = json!("本机已应用，但旧保护备份未全部清理。");
                     }
                     Ok(reply)
@@ -891,6 +934,7 @@ fn execute(
             }
         }
         "history" | "join" | "recover" => {
+            let home = cloud_home()?;
             let (repo, branch) = if request.repo.is_empty() && request.branch.is_empty() {
                 current(desktop, id, |ws| {
                     let config = Config::read(ws, home)?;
@@ -936,14 +980,27 @@ fn execute(
             }
             let ws = Workspace::open(&target, id)?;
             configure(&ws, home, &repo, &branch)?;
-            let reply = json!({"library":describe(&ws)?,"status":Config::read(&ws,home)?.status(),"message":"已接入远端知识库。"});
+            let reply = json!({"library":describe(&ws)?,"status":status(&ws,Some(home))?,"message":"已接入远端知识库。"});
             *incoming = None;
             *guard = Some(ws);
             return Ok(reply);
         }
         _ => return Err("未知的备份或同步操作".into()),
     };
-    result["status"] = current(desktop, id, |ws| Ok(Config::read(ws, home)?.status()))?;
+    match current(desktop, id, |ws| status(ws, home)) {
+        Ok(value) => result["status"] = value,
+        Err(_)
+            if matches!(
+                request.action.as_str(),
+                "backup" | "autoBackup" | "removeBackups" | "automatic" | "settings" | "folder"
+            ) =>
+        {
+            if result.get("warning").is_none() {
+                result["warning"] = json!("本机操作已完成，但无法刷新状态，请重新核对。");
+            }
+        }
+        Err(err) => return Err(err),
+    }
     Ok(result)
 }
 
@@ -958,17 +1015,13 @@ pub(crate) fn vault(
         .0
         .try_lock()
         .map_err(|_| "其他备份或同步操作尚未完成")?;
-    let data = window
+    let home = window
         .path()
         .app_local_data_dir()
-        .map_err(|_| "找不到本机设置目录")?;
-    let run = || -> Checked<Value> {
-        check_dirs(&data)?;
-        fs::create_dir_all(&data)?;
-        let home = folder(&data, "sync")?;
-        execute(&state, &mut incoming, &home, request, |title| {
-            picker(&window, title)
-        })
-    };
-    run().map_err(store::describe)
+        .ok()
+        .map(|data| data.join("sync"));
+    execute(&state, &mut incoming, home.as_deref(), request, |title| {
+        picker(&window, title)
+    })
+    .map_err(store::describe)
 }

@@ -872,6 +872,34 @@ test('desktop: crossing ranges require an explicit origin, a single embedded lev
   assert.ok(a!==b)
 })
 
+test('desktop: detaching checks the live target and keeps the embed on a conflicting image definition',async t=>{
+  const {p,click,editor}=await captureWorkspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__,invoke=ipc.invoke
+    ipc.invoke=async(cmd,args)=>{
+      if (cmd==='knowledge' && args.op==='preview'){
+        return {library:'test',...args.args,start:0,end:1,title:'空白页',state:'ok',revision:1,
+          token:'verified',parts:[{text:'来源正文'}]}
+      }
+      if (cmd==='knowledge' && args.op==='detach'){
+        window.detachRequest=args.args
+        throw '转写会改变图片引用，请核对两篇文章中的图片定义'
+      }
+      return invoke(cmd,args)
+    }
+  })
+  const draft='实时草稿🙂\n\n[来源](empty.md "mc:embed")\n\n本页文字'
+  await editor.press('Control+a')
+  await p.keyboard.insertText(draft)
+  await click('转为正文')
+  await click('确认')
+  await p.getByText(/转写会改变图片引用/).waitFor()
+  assert.deepEqual(await p.evaluate(()=>window.detachRequest),{id:'empty',anchor:null,token:'verified',line:2,draft})
+  await click('源码')
+  assert.ok((await editor.innerText()).includes('[来源](empty.md "mc:embed")'))
+  assert.equal(await p.evaluate(()=>window.savedText),undefined)
+})
+
 test('desktop: cancelled citation leaves the draft alone; an uncertain grey point never inserts a delayed marker',async t=>{
   const {p,click,editor}=await captureWorkspace(t)
   await editor.press('Control+End')

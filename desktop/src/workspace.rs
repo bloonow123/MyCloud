@@ -39,7 +39,7 @@ const SCHEMA: &str = "
         note TEXT NOT NULL REFERENCES notes(id), revision INTEGER NOT NULL CHECK(revision>0)
     );";
 
-pub(crate) fn empty_schema(tx: &rusqlite::Transaction<'_>) -> Checked<()> {
+fn empty_schema(tx: &rusqlite::Transaction<'_>) -> Checked<()> {
     tx.pragma_update(None, "application_id", APPLICATION)?;
     tx.execute_batch(SCHEMA)?;
     tx.execute_batch(crate::organize::SCHEMA)?;
@@ -58,6 +58,7 @@ pub(crate) struct Workspace {
     pub db: Connection,
     pub id: String,
     files: [FileKey; 2],
+    schema_version: i64,
     _writer: File,
 }
 
@@ -186,30 +187,38 @@ fn identity(db: &Connection) -> Checked<String> {
     Ok(id)
 }
 
+// Do not select from any incoming object until its entire schema agrees with
+// one built by this executable. Table names alone would admit virtual tables,
+// generated columns, unexpected index expressions and modified constraints.
+fn check_schema(db: &Connection) -> Checked<()> {
+    let mut clean = Connection::open_in_memory()?;
+    let tx = clean.transaction()?;
+    empty_schema(&tx)?;
+    type SchemaObject = (String, String, String, Option<String>);
+    fn schema(conn: &Connection) -> rusqlite::Result<Vec<SchemaObject>> {
+        conn.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name")?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect()
+    }
+    if schema(db)? != schema(&tx)? {
+        return Err("数据库结构与当前版本不符，请保留原件".into());
+    }
+    Ok(())
+}
+
+fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("PRAGMA main.schema_version", [], |r| r.get(0))
+}
+
 pub(crate) fn inspect(db: &Connection) -> Checked<String> {
+    check_schema(db)?;
     let id = identity(db)?;
     if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
         || db.prepare("PRAGMA foreign_key_check")?.exists([])?
-        || db
-            .prepare("SELECT 1 FROM sqlite_schema WHERE type IN ('trigger','view')")?
-            .exists([])?
     {
         return Err("工作区完整性检查未通过".into());
-    }
-    db.prepare("SELECT id,title,revision,digest,content FROM notes LIMIT 0")?;
-    db.prepare("SELECT name,pending FROM assets LIMIT 0")?;
-    db.prepare("SELECT request,fingerprint,note,revision FROM note_operations LIMIT 0")?;
-    db.prepare(
-        "SELECT request,fingerprint,action,note,tree_version,pending FROM tree_operations LIMIT 0",
-    )?;
-    if !db
-        .prepare(
-            "SELECT 1 FROM pragma_index_list('tree_operations')
-                  WHERE name='one_tree_pending' AND [unique] AND partial",
-        )?
-        .exists([])?
-    {
-        return Err("删除凭据索引不完整".into());
     }
     // A parent reference can exist and still be part of a disconnected cycle.
     let valid: bool = db.query_row(
@@ -318,6 +327,7 @@ impl Workspace {
             return Err("不能切换到同一知识库的副本".into());
         }
         let mut workspace = Self {
+            schema_version: schema_version(&db)?,
             index: Default::default(),
             visit_sequences: Default::default(),
             root: root.to_owned(),
@@ -338,6 +348,8 @@ impl Workspace {
         check_dirs(&assets)?;
         if !assets.is_dir()
             || checked_files(&self.root)? != self.files
+            // DDL after opening invalidates the structural check done before recovery.
+            || schema_version(&self.db)? != self.schema_version
             || identity(&self.db)? != self.id
         {
             return Err("工作区已被替换，请重新打开".into());
@@ -353,6 +365,7 @@ impl Workspace {
         if id != self.id {
             return Err("工作区身份已经改变，无法核实上次保存".into());
         }
+        self.schema_version = schema_version(&db)?;
         self.db = db;
         Ok(())
     }
@@ -484,6 +497,27 @@ mod tests {
         let before = fs::read(&path)?;
         assert!(Workspace::open(dir.path(), None).is_err());
         assert_eq!(fs::read(&path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn schema_damage_blocks_writes_and_reopening_without_altering_the_file() -> Checked<()> {
+        for damage in [
+            "DROP TABLE visits",
+            "DROP INDEX sibling_titles",
+            "DROP INDEX one_tree_pending",
+        ] {
+            let dir = tempdir()?;
+            let mut ws = Workspace::create(dir.path())?;
+            ws.db.execute_batch(damage)?;
+            assert!(ws.recover().is_err());
+            assert!(ws.reconnect().is_err());
+            drop(ws);
+            let path = dir.path().join(DB);
+            let before = fs::read(&path)?;
+            assert!(Workspace::open(dir.path(), None).is_err());
+            assert_eq!(fs::read(path)?, before);
+        }
         Ok(())
     }
 

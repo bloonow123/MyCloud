@@ -234,7 +234,7 @@ fn save_note(state: State<'_, Desktop>, request: Save) -> Result<Receipt, Failur
 }
 
 #[tauri::command(async)]
-fn lookup_save(state: State<'_, Desktop>, request: Save) -> Result<Option<Receipt>, String> {
+fn lookup_save(state: State<'_, Desktop>, request: Save) -> Result<store::SaveLookup, String> {
     let mut active = state.active().map_err(store::describe)?;
     let ws = active.as_mut().ok_or("未打开知识库")?;
     ws.lookup(&request).map_err(store::describe)

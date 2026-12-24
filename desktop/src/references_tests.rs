@@ -225,7 +225,7 @@ fn detach_preserves_each_image_but_keeps_nested_markdown_as_a_link() -> Checked<
     let detached = query(
         &ws,
         "detach",
-        &json!({"id":"long","token":preview["token"]}),
+        &json!({"id":"long","token":preview["token"],"draft":"[原文](long.md \"mc:embed\")","line":0}),
     )?;
     assert_eq!(
         detached["text"],
@@ -234,6 +234,65 @@ fn detach_preserves_each_image_but_keeps_nested_markdown_as_a_link() -> Checked<
     // Changing the child must neither re-read it nor affect the copied bytes.
     save(&mut ws, "welcome", "~~~\n代码", 4);
     assert_eq!(query(&ws, "preview", &args)?["token"], preview["token"]);
+    Ok(())
+}
+
+#[test]
+fn detach_checks_both_sides_of_reference_definitions_in_the_live_draft() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["other"])?;
+    let a = b"GIF89a-source";
+    let b = b"GIF89a-receiver";
+    let source_name = format!("{}.gif", digest(a));
+    let receiving_name = format!("{}.gif", digest(b));
+    let text = format!("![原图][k]\n\n[k]: assets/{source_name}");
+    let own = format!("![本页][K]\n\n[K]: assets/{receiving_name}");
+    let embed = "[原文](scratch.md \"mc:embed\")";
+    for (key, id, body, name, data) in [
+        (1, "scratch", text.clone(), source_name, a.as_slice()),
+        (
+            2,
+            "other",
+            format!("{own}\n\n{embed}"),
+            receiving_name,
+            b.as_slice(),
+        ),
+    ] {
+        ws.save(serde_json::from_value(
+            json!({"library":ws.id,"id":id,"base":1,"text":body,
+            "requestId":uuid::Uuid::from_u128(key).to_string(),
+            "assets":[{"name":name,"data":STANDARD.encode(data)}]}),
+        )?)
+        .unwrap();
+    }
+    let preview = query(&ws, "preview", &json!({"id":"scratch"}))?;
+    assert!(preview["token"].is_string());
+    let detach = |draft: &str, line: usize| {
+        query(
+            &ws,
+            "detach",
+            &json!({"id":"scratch","token":preview["token"],"draft":draft,"line":line}),
+        )
+    };
+    // Earlier definitions win, including when only the *receiving* image changes.
+    assert!(
+        detach(&format!("{own}\n\n{embed}"), 4)
+            .unwrap_err()
+            .to_string()
+            .contains("图片引用")
+    );
+    assert!(
+        detach(&format!("{embed}\n\n{own}"), 0)
+            .unwrap_err()
+            .to_string()
+            .contains("图片引用")
+    );
+    // Unicode before the entry and images awaiting their first save are valid.
+    let pending = format!("{}.gif", digest(b"GIF89a-new"));
+    let valid = format!("草稿🙂\n\n{embed}\n\n![新图](assets/{pending})");
+    assert_eq!(detach(&valid, 2)?["text"], text);
+    assert!(detach(&valid, 0).is_err());
+    assert!(detach(&valid, 90).is_err());
     Ok(())
 }
 
@@ -247,7 +306,7 @@ fn one_level_embed_ignores_nested_cycles_and_rejects_missing_images_and_stale_de
     save(&mut ws, "long", "内容", 2);
     let args = json!({"id":"scratch"});
     let first = query(&ws, "preview", &args)?;
-    let detach = json!({"id":"scratch","token":first["token"]});
+    let detach = json!({"id":"scratch","token":first["token"],"draft":"[原文](scratch.md \"mc:embed\")","line":0});
     assert_eq!(
         query(&ws, "detach", &detach)?["text"],
         "序\n[读取](long.md)\n[读取](long.md)\n尾"

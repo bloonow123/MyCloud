@@ -220,7 +220,7 @@ fn archive_and_handoff() -> Checked<()> {
             max
         });
         let start = Instant::now();
-        let result = backup(app, id.as_deref(), &a.home, false);
+        let result = backup(app, id.as_deref(), false);
         let elapsed = start.elapsed();
         done.send(()).unwrap();
         let wait = probe.join().unwrap();

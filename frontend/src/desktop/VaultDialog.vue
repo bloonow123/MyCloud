@@ -130,6 +130,9 @@ defineExpose({open,dismiss})
           </div>
         </template>
 
+        <p v-else-if="!picker && status?.syncUnavailable" class="issue" role="alert">
+          无法核实本机同步配置或缓存目录。已暂停云端操作，未清除待核记录。本机备份和导出仍可用。
+        </p>
         <template v-else>
           <template v-if="linked">
             <strong class="target">{{ status?.repo }} / {{ status?.branch }}</strong>
@@ -207,7 +210,7 @@ defineExpose({open,dismiss})
         <p v-if="!picker && cleanupIssue" class="issue" role="alert">{{ cleanupIssue }}</p>
         <p v-if="remote && !picker && !running && remoteIssue && remoteIssue!==message && remoteIssue!==commandError"
           class="issue" role="alert">{{ remoteIssue }}</p>
-        <button v-if="!picker && !running && !status" @click="props.vault.attach()">重新读取设置</button>
+        <button v-if="!picker && !running && (!status || status.syncUnavailable)" @click="props.vault.attach()">重新读取设置</button>
       </div>
     </section>
   </dialog>

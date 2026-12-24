@@ -669,6 +669,7 @@ fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Check
         "asset_removed",
         "external",
         "external_image",
+        "missing_visits",
         "hardlink",
         "corrupt",
     ] {
@@ -692,6 +693,7 @@ fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Check
         let outside = tempdir()?;
         let alias = outside.path().join("untouched.gif");
         match phase {
+            "missing_visits" => ws.db.execute_batch("DROP TABLE visits")?,
             "hardlink" => fs::hard_link(&img, &alias)?,
             "asset_removed" => fs::remove_file(&img)?,
             "external" => {
@@ -709,7 +711,7 @@ fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Check
         drop(ws);
         if matches!(
             phase,
-            "external" | "external_image" | "hardlink" | "corrupt"
+            "external" | "external_image" | "hardlink" | "corrupt" | "missing_visits"
         ) {
             assert!(Workspace::open(dir.path(), None).is_err(), "{phase}");
             assert!(img.exists());

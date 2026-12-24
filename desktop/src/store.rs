@@ -62,6 +62,20 @@ pub struct Receipt {
     revision: i64,
 }
 
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum SaveLookup {
+    Found(Receipt),
+    Missing,
+    NotAccepted {
+        library: String,
+        id: String,
+        request_id: String,
+        base: i64,
+        not_accepted: String,
+    },
+}
+
 #[derive(Debug, Serialize)]
 pub struct Failure {
     kind: &'static str,
@@ -111,7 +125,7 @@ struct Verified {
 }
 
 impl Save {
-    fn validate(&self, library: &str) -> Checked<Verified> {
+    fn check_identity(&self, library: &str) -> Checked<()> {
         if self.library != library
             || !valid_id(&self.id)
             || !request_valid(&self.request_id)
@@ -120,6 +134,16 @@ impl Save {
         {
             return Err("知识库、页面或保存标识无效".into());
         }
+        Ok(())
+    }
+
+    fn validate(&self, library: &str) -> Checked<Verified> {
+        self.check_identity(library)?;
+        self.payload()
+    }
+
+    // Pure checks only: a failure here prevents save() entering a transaction.
+    fn payload(&self) -> Checked<Verified> {
         if self.text.len() as u64 > TEXT_LIMIT || self.assets.len() > 256 {
             return Err("正文或新增图片数量超出限制".into());
         }
@@ -139,7 +163,7 @@ impl Save {
         }
         let new = digest(self.text.as_bytes());
         let fingerprint = digest(&serde_json::to_vec(&(
-            library,
+            &self.library,
             &self.request_id,
             &self.id,
             self.base,
@@ -300,7 +324,7 @@ impl Workspace {
         })
     }
 
-    fn receipt(&self, request: &Save, verified: &Verified) -> Checked<Option<Receipt>> {
+    fn receipt(&self, request: &Save, verified: Option<&Verified>) -> Checked<Option<Receipt>> {
         if self
             .db
             .prepare(
@@ -329,7 +353,10 @@ impl Workspace {
         let Some((fingerprint, id, revision)) = record else {
             return Ok(None);
         };
-        if fingerprint != verified.fingerprint || id != request.id || revision != request.base + 1 {
+        if !verified.is_some_and(|v| v.fingerprint == fingerprint)
+            || id != request.id
+            || revision != request.base + 1
+        {
             return Err("同一保存标识不能用于不同内容".into());
         }
         Ok(Some(Receipt {
@@ -340,22 +367,36 @@ impl Workspace {
         }))
     }
 
-    pub fn lookup(&mut self, request: &Save) -> Checked<Option<Receipt>> {
-        let verified = request.validate(&self.id)?;
+    pub fn lookup(&mut self, request: &Save) -> Checked<SaveLookup> {
+        request.check_identity(&self.id)?;
         self.reconnect()?;
         self.recover()?;
-        let found = self.receipt(request, &verified)?;
-        if found.is_none() && references::active(&self.db, &request.id)? != request.base {
+        let verified = request.payload();
+        if let Some(receipt) = self.receipt(request, verified.as_ref().ok())? {
+            return Ok(SaveLookup::Found(receipt));
+        }
+        if references::active(&self.db, &request.id)? != request.base {
             return Err("查无凭据且修订已变化，请保留输入并核对，不能重试".into());
         }
-        Ok(found)
+        // Only a verified absence at the original revision can distinguish a
+        // preflight rejection from a lost reply. Lookup errors stay unresolved.
+        Ok(match verified {
+            Ok(_) => SaveLookup::Missing,
+            Err(error) => SaveLookup::NotAccepted {
+                library: self.id.clone(),
+                id: request.id.clone(),
+                request_id: request.request_id.clone(),
+                base: request.base,
+                not_accepted: describe(error),
+            },
+        })
     }
 
     pub fn save(&mut self, request: Save) -> Result<Receipt, Failure> {
         let verified = request.validate(&self.id).map_err(Failure::rejected)?;
         self.recover().map_err(|_| Failure::unknown())?;
         if let Some(receipt) = self
-            .receipt(&request, &verified)
+            .receipt(&request, Some(&verified))
             .map_err(Failure::rejected)?
         {
             return Ok(receipt);
@@ -366,13 +407,12 @@ impl Workspace {
         // A failed commit or missing reply isn't proof of rollback. A receipt
         // becomes visible to the editor only after its images are available.
         if tx.commit().is_err() || (!verified.supplied.is_empty() && self.recover().is_err()) {
-            return self
-                .lookup(&request)
-                .ok()
-                .flatten()
-                .ok_or_else(Failure::unknown);
+            return match self.lookup(&request) {
+                Ok(SaveLookup::Found(receipt)) => Ok(receipt),
+                _ => Err(Failure::unknown()),
+            };
         }
-        self.receipt(&request, &verified)
+        self.receipt(&request, Some(&verified))
             .ok()
             .flatten()
             .ok_or_else(Failure::unknown)

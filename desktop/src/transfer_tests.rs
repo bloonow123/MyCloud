@@ -416,6 +416,93 @@ fn merge_combines_independent_changes_but_only_the_remote_parent_is_confirmed() 
     Ok(())
 }
 
+#[test]
+fn page_conflict_choices_only_replace_the_conflicting_field() -> Checked<()> {
+    // A single edit to the name or body must survive an opposite-side choice
+    // for the other field. When both conflict the two decisions are independent.
+    for (rename_remote, edit_local) in [(false, true), (true, false), (true, true)] {
+        let root = tempdir()?;
+        let mut ws = local(&root)?;
+        let (base, mut remote) = Base::fork(&ws)?;
+        tree(
+            &mut ws,
+            1,
+            json!({"action":"rename","id":"scratch","title":"本机名称"}),
+        )?;
+        if rename_remote {
+            tree(
+                &mut remote,
+                2,
+                json!({"action":"rename","id":"scratch","title":"云端名称"}),
+            )?;
+        }
+        if edit_local {
+            save(&mut ws, 3, "scratch", "# 本机正文", json!([]))?;
+        }
+        save(&mut remote, 4, "scratch", "# 云端正文", json!([]))?;
+        let incoming = base.incoming(&ws, &remote)?;
+        let mut choices = Choices::new();
+        let initial = incoming.preview(&ws, Mode::Merge, &choices)?;
+        assert!(initial["blocked"].is_string());
+        let rows = initial["changes"].as_array().unwrap();
+        let name = rows.iter().find(|v| v["id"] == "title:scratch").unwrap();
+        let body = rows.iter().find(|v| v["id"] == "page:scratch").unwrap();
+        assert_eq!(name["conflict"], rename_remote);
+        assert_eq!(body["conflict"], edit_local);
+        assert_eq!(body["body"], true);
+        if rename_remote {
+            choices.insert("title:scratch".into(), merge::Side::Local);
+        }
+        if edit_local {
+            assert!(incoming.preview(&ws, Mode::Merge, &choices)?["blocked"].is_string());
+            choices.insert("page:scratch".into(), merge::Side::Remote);
+        }
+        let p = incoming.preview(&ws, Mode::Merge, &choices)?;
+        assert!(p["blocked"].is_null(), "{p}");
+        let changes = p["changes"].as_array().unwrap();
+        assert!(
+            changes.iter().any(|c| c["id"] == "title:scratch"
+                && c["result"].as_str().unwrap().starts_with("保留本机"))
+        );
+        assert!(
+            changes.iter().any(|c| c["id"] == "page:scratch"
+                && c["result"].as_str().unwrap().starts_with("采用云端"))
+        );
+        incoming
+            .prepare(&ws, Mode::Merge, &choices, p["token"].as_str().unwrap())?
+            .apply(&mut ws)?;
+        assert!(
+            ws.pages()?
+                .iter()
+                .any(|p| p.id == "scratch" && p.title == "本机名称")
+        );
+        assert_eq!(store::document(&ws, "scratch")?.1, "# 云端正文");
+    }
+    Ok(())
+}
+
+#[test]
+fn whole_snapshot_choice_does_not_preserve_an_independent_rename() -> Checked<()> {
+    let root = tempdir()?;
+    let mut ws = local(&root)?;
+    let (base, mut remote) = Base::fork(&ws)?;
+    tree(
+        &mut ws,
+        1,
+        json!({"action":"rename","id":"scratch","title":"本机名称"}),
+    )?;
+    save(&mut ws, 2, "scratch", "本机正文", json!([]))?;
+    save(&mut remote, 3, "scratch", "云端正文", json!([]))?;
+    let incoming = base.incoming(&ws, &remote)?;
+    let choices = Choices::new();
+    let p = incoming.preview(&ws, Mode::Remote, &choices)?;
+    assert_eq!(p["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(p["changes"][0]["result"], "采用云端，舍弃本机变化");
+    reviewed(&ws, incoming, Mode::Remote, &choices)?.apply(&mut ws)?;
+    assert_eq!(archive::content(&ws.db)?, archive::content(&remote.db)?);
+    Ok(())
+}
+
 fn point(ws: &mut Workspace, n: u128, name: &str, binding: Value) -> Checked<()> {
     let version: i64 = ws
         .db

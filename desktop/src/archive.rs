@@ -168,40 +168,23 @@ pub fn snapshot(ws: &Workspace, lineage: &str) -> Checked<Info> {
     info(&ws.db, lineage, device_name())
 }
 
-// Do not select from any incoming object until its entire schema agrees with
-// one built by this executable. Table names alone would admit virtual tables,
-// generated columns, unexpected index expressions and modified constraints.
-fn check_schema(db: &Connection, portable: Option<&str>) -> Checked<()> {
-    let mut clean = Connection::open_in_memory()?;
-    let tx = clean.transaction()?;
-    workspace::empty_schema(&tx)?;
-    type SchemaObject = (String, String, String, Option<String>);
-    fn schema(conn: &Connection) -> rusqlite::Result<Vec<SchemaObject>> {
-        conn.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name")?
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?
-            .collect()
-    }
-    if schema(db)? != schema(&tx)? {
-        return Err("快照表结构与当前版本不符".into());
-    }
-    if let Some(lineage) = portable {
-        tx.execute("UPDATE vault SET lineage=?", [lineage])?;
-        // Compare the complete row, including any new device preferences.
-        let vault = |conn: &Connection| -> Checked<[u8; 32]> {
-            let mut hash = Sha256::new();
-            hash_rows(conn, &mut hash, "SELECT * FROM vault")?;
-            Ok(hash.finalize().into())
-        };
-        if vault(db)? != vault(&tx)? || db.prepare(
+fn check_portable(db: &Connection, lineage: &str) -> Checked<()> {
+    let clean = Connection::open_in_memory()?;
+    clean.execute_batch(crate::vault::SCHEMA)?;
+    clean.execute("UPDATE vault SET lineage=?", [lineage])?;
+    // Compare the complete row, including any new device preferences.
+    let vault = |conn: &Connection| -> Checked<[u8; 32]> {
+        let mut hash = Sha256::new();
+        hash_rows(conn, &mut hash, "SELECT * FROM vault")?;
+        Ok(hash.finalize().into())
+    };
+    if vault(db)? != vault(&clean)? || db.prepare(
             "SELECT 1 FROM library WHERE id<>?1 OR tree_version<>tree_floor OR point_version<>point_floor
              UNION ALL SELECT 1 FROM note_operations UNION ALL SELECT 1 FROM tree_operations
              UNION ALL SELECT 1 FROM point_operations UNION ALL SELECT 1 FROM assets WHERE pending IS NOT NULL"
         )?.exists([PORTABLE_ID])? {
             return Err("存档含本机状态或未决操作".into());
         }
-    }
     Ok(())
 }
 
@@ -454,7 +437,6 @@ pub(crate) fn export_with(
     {
         return Err("无法安全生成快照，请先完成接收或重新打开知识库".into());
     }
-    check_schema(&ws.db, None)?;
     check_metadata(&ws.db)?;
     let info = info(&ws.db, lineage, device_name())?;
     let images = registered(&ws.db)?;
@@ -505,7 +487,8 @@ pub(crate) fn verified(src: &Path) -> Checked<(Connection, Info)> {
     db.execute_batch(
         "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA foreign_keys=ON; BEGIN;",
     )?;
-    check_schema(&db, Some(&m.info.lineage))?;
+    check_metadata(&db)?;
+    check_portable(&db, &m.info.lineage)?;
     let page_size: u64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
     let page_count: u64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
     if page_size.checked_mul(page_count) != Some(bytes)
@@ -518,7 +501,6 @@ pub(crate) fn verified(src: &Path) -> Checked<(Connection, Info)> {
     {
         return Err("快照文件大小、日志模式或创建时间异常".into());
     }
-    check_metadata(&db)?;
     if registered(&db)? != m.images || info(&db, &m.info.lineage, m.info.device.clone())? != m.info
     {
         return Err("存档数据库与清单不符".into());

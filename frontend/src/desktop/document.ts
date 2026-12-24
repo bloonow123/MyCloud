@@ -11,6 +11,7 @@ type Note = { id: PageId; revision: number; text: string; assets: Asset[] }
 type Submission = { library:string; id:PageId; requestId:string; base:number; text:string; assets:Asset[]; edits?:Edit[]; confirmation?:string }
 type Pending = { request:Submission; digest:string }
 type Receipt = { library:string; id:PageId; requestId:string; revision:number }
+type NotAccepted = Pick<Submission,'library'|'id'|'requestId'|'base'> & {notAccepted:string}
 type Draft = Note & { pending?: Pending; changes?:unknown; tail?:unknown }
 type Impact = {token:string;items:Backlink[]}
 
@@ -92,9 +93,15 @@ async function lookup(library:string, id:PageId, pending:Pending) {
   if (request.library!==library || request.id!==id || pending.digest!==await digest(request)) {
     throw new Error('待核保存记录已损坏，不能重试')
   }
-  const receipt=await invoke<Receipt|null>('lookup_save',{request})
-  if (receipt!==null) checkReceipt(receipt,request)
-  return receipt
+  const result=await invoke<Receipt|NotAccepted|null>('lookup_save',{request})
+  if (result===null) return null
+  if ('notAccepted' in result) {
+    if (result.library!==library || result.id!==id || result.requestId!==request.requestId ||
+        result.base!==request.base || typeof result.notAccepted!=='string' || !result.notAccepted) {
+      throw new Error('未受理结果与原请求不一致')
+    }
+  } else checkReceipt(result,request)
+  return result
 }
 
 function reason(error:unknown) {
@@ -121,8 +128,16 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
   let retry=false
   if (recovery && pending.value) {
     try {
-      const receipt=await lookup(library,id,pending.value)
-      if (receipt) {
+      const result=await lookup(library,id,pending.value)
+      if (result && 'notAccepted' in result) {
+        // The original request was invalid, so changes still refer to the
+        // saved baseline; only the post-submit trace is no longer needed.
+        recovery={...recovery,pending:undefined,tail:undefined}
+        pending.value=undefined
+        warning='上次保存未受理：'+result.notAccepted+'。请恢复草稿后调整。'
+        try { await drafts(library,id,recovery) } catch { warning=storageWarning }
+      } else if (result) {
+        const receipt=result
         const after=loadChanges(recovery.tail,recovery.text.length)
         recovery=recovery.text===pending.value.request.text && unchangedTrace(recovery.tail,after) ? undefined
           : {...recovery,revision:receipt.revision,pending:undefined,changes:recovery.tail,tail:undefined}
@@ -297,7 +312,14 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     try {
       let receipt:Receipt|null=null
       if (pending.value) {
-        receipt=await lookup(library,id,pending.value)
+        const result=await lookup(library,id,pending.value)
+        if (result && 'notAccepted' in result) {
+          pending.value=undefined
+          tail=undefined
+          page.error='上次保存未受理：'+result.notAccepted+'。请核对当前内容后重新保存。'
+          return
+        }
+        receipt=result
         if (!receipt && !retry) {
           page.retry=true
           page.error=retryHint

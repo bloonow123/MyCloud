@@ -324,7 +324,7 @@ fn cyclic_embeds_convert_to_links_without_hidden_or_duplicate_origins() -> Check
     let detached = references::query(
         &ws,
         "detach",
-        &json!({"id":"welcome","token":preview["token"]}),
+        &json!({"id":"welcome","token":preview["token"],"draft":"[原文](welcome.md \"mc:embed\")","line":0}),
     )?;
     assert_eq!(
         detached["text"],

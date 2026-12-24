@@ -2,7 +2,7 @@
 //! anchors are not. The latter change only with a checked binding or save.
 #[path = "anchors.rs"]
 mod anchors;
-use crate::files::{Checked, digest, valid_id, valid_image_name};
+use crate::files::{Checked, TEXT_LIMIT, digest, valid_id, valid_image_name};
 use crate::{points, store, workspace::Workspace};
 use anchors::valid_anchor;
 pub(crate) use anchors::{
@@ -10,7 +10,7 @@ pub(crate) use anchors::{
     verify_ranges,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -555,25 +555,76 @@ fn image(ws: &Workspace, name: &str) -> Checked<Vec<u8>> {
 type ImageUse = (usize, Option<String>);
 
 pub(crate) fn image_uses(text: &str) -> Vec<ImageUse> {
+    image_targets(text)
+        .into_iter()
+        .map(|(at, target)| {
+            let name = target
+                .strip_prefix("assets/")
+                .filter(|name| valid_image_name(name));
+            (at, name.map(str::to_owned))
+        })
+        .collect()
+}
+
+fn image_targets(text: &str) -> Vec<(usize, CowStr<'_>)> {
     let mut uses = Vec::new();
     if text.contains("![") || text.contains('<') {
         for (event, range) in markdown(text) {
-            let name = match event {
-                Event::Start(Tag::Image { dest_url, .. }) => dest_url
-                    .strip_prefix("assets/")
-                    .filter(|name| valid_image_name(name))
-                    .map(str::to_owned),
+            let target = match event {
+                Event::Start(Tag::Image { dest_url, .. }) => dest_url,
                 Event::Html(html) | Event::InlineHtml(html)
                     if html.to_ascii_lowercase().contains("<img") =>
                 {
-                    None
+                    html
                 }
                 _ => continue,
             };
-            uses.push((range.start, name));
+            uses.push((range.start, target));
         }
     }
     uses
+}
+
+// Reference definitions are document-wide. Either side of a splice can
+// silently redirect images on the other side, even without changing counts.
+fn check_detach(draft: &str, line: usize, converted: &str) -> Checked<()> {
+    // CodeMirror supplies LF lines; compute byte offsets here, not from a UTF-16 cursor.
+    let start = draft
+        .split('\n')
+        .take(line)
+        .map(|s| s.len() + 1)
+        .sum::<usize>();
+    let row = draft
+        .get(start..)
+        .and_then(|s| s.split('\n').next())
+        .ok_or("嵌入行不存在")?;
+    let links = occurrences(row);
+    if !links.pages.iter().any(|l| l.embed) && !links.citations.iter().any(|l| l.embed) {
+        return Err("未找到独占一行的嵌入".into());
+    }
+    let end = start + row.len();
+    if (draft.len() - row.len() + converted.len()) as u64 > TEXT_LIMIT {
+        return Err("转写后正文超过 16 MiB".into());
+    }
+    let mut expected = image_targets(draft);
+    let split = expected.partition_point(|(at, _)| *at < start);
+    for (at, _) in &mut expected[split..] {
+        if *at < end {
+            return Err("嵌入行包含无法保留的图片".into());
+        }
+        *at = *at - row.len() + converted.len();
+    }
+    expected.splice(
+        split..split,
+        image_targets(converted)
+            .into_iter()
+            .map(|(at, url)| (start + at, url)),
+    );
+    let joined = [&draft[..start], converted, &draft[end..]].concat();
+    if image_targets(&joined) != expected {
+        return Err("转写会改变图片引用，请核对两篇文章中的图片定义".into());
+    }
+    Ok(())
 }
 
 // Embed exactly one source. Nested entries remain links; neither preview nor
@@ -652,7 +703,11 @@ fn preview(ws: &Workspace, id: &str, args: &Value, detach: bool) -> Checked<Valu
     if source["token"].is_null() || source["token"] != args["token"] {
         return Err("预览不完整或来源已变化，请重新核对".into());
     }
-    Ok(json!({"text":detached.ok_or("缺少转写内容")?}))
+    let converted = detached.ok_or("缺少转写内容")?;
+    let draft = args["draft"].as_str().ok_or("缺少目标草稿")?;
+    let line = args["line"].as_u64().ok_or("缺少嵌入行")?;
+    check_detach(draft, usize::try_from(line)?, &converted)?;
+    Ok(json!({"text":converted}))
 }
 
 // A point's origin belongs to the source, not the page receiving the copy.

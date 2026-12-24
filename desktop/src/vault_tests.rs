@@ -32,7 +32,7 @@ impl Device {
         execute(
             &self.app,
             &mut self.incoming,
-            &self.home,
+            Some(&self.home),
             serde_json::from_value(fields)?,
             |_| Ok(paths.borrow_mut().next().map(|p| p.to_path_buf())),
         )
@@ -63,7 +63,7 @@ impl Device {
     }
     fn capture(&self) -> Checked<Backup> {
         current(&self.app, self.id().as_deref(), |ws| {
-            Backup::capture(ws, &Config::read(ws, &self.home)?, timestamp(ws)?)
+            Backup::capture(ws, &Config::read(ws, &self.home)?.lineage, timestamp(ws)?)
         })
     }
 }
@@ -494,7 +494,7 @@ fn snapshots_are_isolated_and_never_reenable_a_restored_device() -> Checked<()> 
     let copy = Workspace::open(&out.read_dir()?.next().unwrap()?.path(), None)?;
     assert_eq!(store::document(&copy, "scratch")?.1, "只在本地");
     assert_eq!(app.text()?, "后来的输入");
-    assert!(!Config::read(&copy, &app.home)?.automatic);
+    assert_eq!(status(&copy, Some(&app.home))?["automatic"], false);
     Ok(())
 }
 
@@ -686,7 +686,7 @@ fn backup_policies_trim_only_after_matching_success_and_refresh_after_deletion()
         pending.sync_and_verify()?;
         current(&device.app, device.id().as_deref(), |ws| {
             pending.publish(ws, kind)?;
-            backups::trim(ws, kind, &Config::read(ws, &device.home)?.settings)
+            backups::trim(ws, kind, &Settings::read(ws)?)
         })?;
     }
     device.edit(3, "第三版")?;
@@ -738,5 +738,95 @@ fn stale_remote_head_cannot_authorize_an_apply_and_startup_never_pushes() -> Che
     assert_eq!(b.action("backups")?["backups"], json!([]));
     b.receive()?;
     assert_eq!(b.text()?, "确认前云端又改");
+    Ok(())
+}
+
+#[test]
+fn local_rescue_does_not_depend_on_cloud_records_or_cache_access() -> Checked<()> {
+    for damaged in ["base", "outgoing", "cache"] {
+        let root = tempdir()?;
+        let mut device = Device::new(&root.path().join("device"))?;
+        let original = folder(root.path(), "notes")?;
+        device.open_scratch(&original)?;
+        device.edit(10, "本机原文")?;
+        let ws = device.app.active()?.take().unwrap();
+        match damaged {
+            "base" => ws.db.execute_batch("UPDATE vault SET base='{'")?,
+            "outgoing" => ws.db.execute_batch("UPDATE vault SET outgoing='{'")?,
+            _ => {
+                ws.db
+                    .execute_batch("UPDATE vault SET repo='user/repo',enabled=1")?;
+                device.home = root.path().join("not-a-directory");
+                fs::write(&device.home, b"owned elsewhere")?;
+            }
+        }
+        drop(ws);
+        device.app.select(None, Action::Open, &original)?;
+        let backup = device.action("backup")?;
+        assert_eq!(backup["backedUp"], true);
+        assert_eq!(backup["status"]["syncUnavailable"], true);
+        assert_eq!(backup["status"]["pending"], damaged == "outgoing");
+        let snapshot = root
+            .path()
+            .join("notes.backups")
+            .read_dir()?
+            .next()
+            .unwrap()?
+            .path();
+        device.command(json!({"action":"verify"}), &[&snapshot])?;
+        let destination = folder(root.path(), "restored")?;
+        device.command(json!({"action":"restore"}), &[&snapshot, &destination])?;
+        let copy = Workspace::open(&destination.read_dir()?.next().unwrap()?.path(), None)?;
+        assert_eq!(store::document(&copy, "scratch")?.1, "本机原文");
+        let export = folder(root.path(), "markdown")?;
+        let result = device.command(json!({"action":"export"}), &[&export])?;
+        assert!(result["message"].as_str().unwrap().contains("已导出"));
+        assert_eq!(export.read_dir()?.count(), 1);
+        assert!(device.action("sync").is_err());
+        if damaged == "cache" {
+            assert_eq!(fs::read(&device.home)?, b"owned elsewhere");
+        } else {
+            let db = device.app.active()?;
+            assert!(
+                db.as_ref()
+                    .unwrap()
+                    .db
+                    .prepare("SELECT 1 FROM vault WHERE base='{' OR outgoing='{'")?
+                    .exists([])?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_retried_frozen_push_only_acknowledges_its_own_revision() -> Checked<()> {
+    let root = tempdir()?;
+    let (mut a, mut b) = pair(root.path())?;
+    let id = a.id().unwrap();
+    a.edit(2, "先冻结")?;
+    let cfg = current(&a.app, Some(&id), |ws| Config::read(ws, &a.home))?;
+    let remote = Remote::open(&a.home, &cfg.repo, &cfg.branch)?;
+    let batch = prepare(&a.app, &id, &cfg, &remote.git)?.unwrap();
+    let head = batch.head.clone();
+    let pending = serde_json::to_string(&Outgoing {
+        batch,
+        previous: None,
+    })?;
+    current(&a.app, Some(&id), |ws| {
+        ws.db.execute("UPDATE vault SET outgoing=?", [pending])?;
+        Ok(())
+    })?;
+    drop(remote);
+    a.edit(3, "最后一次保存")?;
+    assert_eq!(a.action("check")?["status"]["pending"], true);
+    let first = a.action("sync")?;
+    assert_eq!(first["status"]["base"], head);
+    assert_eq!(first["status"]["pending"], false);
+    assert_eq!(first["changed"], true);
+    let final_sync = a.action("sync")?;
+    assert_eq!(final_sync["changed"], false);
+    b.receive()?;
+    assert_eq!(b.text()?, "最后一次保存");
     Ok(())
 }

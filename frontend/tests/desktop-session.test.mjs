@@ -220,6 +220,76 @@ test('desktop: a definite rejection keeps the draft without a pending request',a
   assert.equal(lib.writes.length,1)
 })
 
+function notAccepted({library,id,requestId,base}) {
+  return {library,id,requestId,base,notAccepted:'图片类型或内容摘要不符'}
+}
+
+test('desktop: a verified preflight rejection after restart retains the full edited draft',async t=>{
+  const lib=setup(t,(cmd,request)=>{
+    if (cmd==='lookup_save') return notAccepted(request)
+    if (lib.writes.length===1) throw new Error('未收到回复')
+    return receipt(request)
+  })
+  const page=await lib.open()
+  const image={name:'bad.png',data:'AA=='}
+  const marker='![图](assets/bad.png)'
+  const paste=ChangeSet.of({from:2,insert:marker},2)
+  const pasted=paste.apply(Text.of(['原文']))
+  page.edit(pasted,paste,image)
+  await page.save()
+  const more=ChangeSet.of({from:2,insert:'续写'},pasted.length)
+  const draft=more.apply(pasted)
+  page.edit(draft,more)
+  await page.flush()
+  const reopened=await lib.open()
+  assert.equal(reopened.pending,false)
+  assert.equal(reopened.retry,false)
+  assert.match(reopened.error,/未受理/)
+  assert.equal(reopened.recovery.text,draft.toString())
+  assert.deepEqual(reopened.recovery.assets,[image])
+  assert.deepEqual(lib.draft().changes,paste.compose(more).toJSON())
+  assert.equal(lib.draft().pending,undefined)
+  assert.equal(lib.draft().tail,undefined)
+  reopened.edit(draft,ChangeSet.of({from:0,to:2,insert:draft},2))
+  reopened.recovery=undefined
+  const remove=ChangeSet.of({from:4,to:draft.length},draft.length)
+  reopened.edit(remove.apply(draft),remove)
+  await reopened.save()
+  assert.equal(lib.writes.length,2)
+  assert.notEqual(lib.writes[1].requestId,lib.writes[0].requestId)
+  assert.equal(lib.writes[1].base,1)
+  assert.deepEqual(lib.writes[1].assets,[])
+  assert.equal(lib.writes[1].text,'原文续写')
+  assert.deepEqual(lib.writes[1].edits,[{from:2,to:2,insert:'续写'}])
+  assert.equal(reopened.dirty,false)
+})
+
+test('desktop: only a matching unaccepted result releases a live request, never resending it',async t=>{
+  let mismatch=true
+  const lib=setup(t,(cmd,request)=>{
+    if (cmd==='lookup_save') return mismatch ? {...notAccepted(request),base:2} : notAccepted(request)
+    throw new Error('未收到回复')
+  })
+  const page=await lib.open()
+  edit(page,'![图](assets/bad.png)',{name:'bad.png',data:'AA=='})
+  await page.save()
+  edit(page,'修正后的正文')
+  await page.save()
+  assert.equal(page.pending,true)
+  assert.equal(page.retry,false)
+  await assert.rejects(page.discard(),/不能丢弃/)
+  mismatch=false
+  await page.save()
+  assert.equal(page.pending,false)
+  assert.equal(page.dirty,true)
+  assert.match(page.error,/未受理/)
+  assert.equal(lib.writes.length,1)
+  assert.equal(lib.draft().text,'修正后的正文')
+  assert.equal(lib.draft().pending,undefined)
+  await page.discard()
+  assert.equal(lib.draft(),undefined)
+})
+
 test('desktop: neither a failed lookup nor a damaged local request allows a fresh write',async t=>{
   const lib=setup(t,cmd=>{
     if (cmd==='lookup_save') throw {kind:'rejected',message:'凭据不匹配'}
