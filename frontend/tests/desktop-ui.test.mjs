@@ -293,6 +293,55 @@ test('desktop: a lost save confirmed on tab reopen invalidates sync and refreshe
   assert.deepEqual(await p.evaluate(()=>window.calls),['status','check','save','lookup','points','sync','destroy'])
 })
 
+for (const scope of ['points','tree']) {
+  test('desktop: a lost '+scope+' receipt invalidates sync without replaying the write on departure',async t=>{
+    const {p,click}=await workspace(t)
+    await p.evaluate(()=>{
+      const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+      window.calls=[]
+      ipc.invoke=async(cmd,args)=>{
+        if(cmd==='vault'){
+          window.calls.push(args.request.library+':'+args.request.action)
+          return {status:{enabled:true,automatic:false,upload:'exit',base:'A'}}
+        }
+        if(cmd==='read_note') return {id:args.id,text:'原文',assets:[],revision:1}
+        if(cmd==='change_tree' || (cmd==='knowledge' && args.op==='points.change')){
+          window.accepted=args.request ?? args.args
+          window.calls.push(window.accepted.action)
+          throw new Error('回执中断')
+        }
+        if(cmd==='plugin:window|destroy') return window.calls.push('destroy')
+        return invoke(cmd,args)
+      }
+    })
+    await click('打开知识库')
+    const badge=p.getByLabel('查看整库同步状态')
+    await badge.filter({hasText:'已同步'}).waitFor()
+    if(scope==='points'){
+      await p.locator('.tools').getByRole('button',{name:'收为知识点'}).click()
+      await click('保存知识点')
+      await p.getByRole('alert').filter({hasText:'知识点变更待核对'}).waitFor()
+    }else{
+      await click('新建页面')
+      await p.getByRole('textbox',{name:'页面标题'}).fill('新页面')
+      await click('创建')
+      await p.getByRole('button',{name:'核对变更',disabled:false}).waitFor()
+    }
+    assert.match(await badge.innerText(),/尚未核对/)
+    if(scope==='points'){
+      await p.evaluate(()=>window.requestClose())
+      await p.waitForFunction(()=>window.calls.includes('destroy'))
+      assert.deepEqual(await p.evaluate(()=>window.calls),['test:status','test:check','put','test:sync','destroy'])
+    }else{
+      await p.getByRole('button',{name:/切换知识库/}).click()
+      await p.getByRole('button',{name:'打开知识库'}).waitFor()
+      assert.deepEqual(await p.evaluate(()=>window.calls),['test:status','test:check','create','test:sync'])
+    }
+    const key='mycloud:desktop:'+scope+':test'
+    assert.equal(await p.evaluate(k=>JSON.parse(localStorage.getItem(k)).command.requestId===window.accepted.requestId,key),true)
+  })
+}
+
 test('desktop: retrying a pending save keeps a restored empty draft and its deletion trace',async t=>{
   const {p,click}=await workspace(t)
   await p.evaluate(()=>{
@@ -344,7 +393,7 @@ test('desktop: stale search results cannot replace the latest hit or the origina
       const old=args.args.q==='标题'
       if(old) await new Promise(resolve=>{window.finishOld=resolve})
       const hit=old ? {id:'a',title:'甲',line:1} : {id:'b',title:'乙',line:3}
-      return {library:args.library,next:null,results:[{...hit,revision:1,snippet:args.args.q}]}
+      return {library:args.library,next:null,partial:!old,results:[{...hit,revision:1,snippet:args.args.q}]}
     }
   })
   await click('打开知识库')
@@ -359,6 +408,7 @@ test('desktop: stale search results cannot replace the latest hit or the origina
   await p.locator('#matches .search-hit[data-id=b]').waitFor()
   await p.evaluate(()=>{window.finishOld(); return new Promise(requestAnimationFrame)})
   assert.equal(await p.getByRole('option').getAttribute('data-id'),'b')
+  await p.getByText(/短词只搜索了部分正文/).waitFor()
   await search.press('Enter')
   await p.getByRole('tab',{name:'乙',selected:true}).waitFor()
   assert.equal(await editor.locator('.lookup-match').innerText(),'原文')
@@ -474,6 +524,40 @@ test('desktop: sidebar wheel updates the drop hint and release target without mo
   await p.mouse.up()
   await p.waitForFunction(()=>window.moves.length===1)
   assert.deepEqual(await p.evaluate(()=>window.moves[0]),{id:'note0',parent:'note12',before:null})
+})
+
+test('desktop: correct a rejected restore title without losing the selected parent',async t=>{
+  const {p,click}=await workspace(t)
+  await click('打开知识库')
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    const note={id:'t',title:'乙',parent:null,revision:2}
+    window.restores=[]
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='knowledge' && args.op==='organize.trash') return {library:'test',treeVersion:1,notes:[note]}
+      if(cmd==='change_tree' && args.request.action==='restore'){
+        const {parent,title}=args.request
+        window.restores.push({parent,title})
+        if(title==='乙') throw {kind:'rejected',message:'同级页面重名'}
+        return {library:'test',requestId:args.request.requestId,action:'restore',id:note.id,treeVersion:2}
+      }
+      if(cmd==='read_tree' && window.restores.length===2){
+        const tree=await invoke(cmd,args)
+        tree.notes.push({...note,...window.restores[1],revision:3})
+        return {...tree,treeVersion:2}
+      }
+      return invoke(cmd,args)
+    }
+  })
+  await click('回收站')
+  await click('恢复：乙')
+  await p.getByLabel('恢复到').selectOption('a')
+  await click('确认恢复')
+  await p.getByRole('alert').filter({hasText:'同级页面重名'}).waitFor()
+  await p.getByRole('textbox',{name:'页面标题'}).fill('新标题')
+  await click('确认恢复')
+  await p.getByRole('dialog',{name:'恢复页面'}).waitFor({state:'hidden'})
+  assert.deepEqual(await p.evaluate(()=>window.restores),[{parent:'a',title:'乙'},{parent:'a',title:'新标题'}])
 })
 
 test('desktop: a dirty buffer not yet in IndexedDB blocks clearing pictures from another page',async t=>{

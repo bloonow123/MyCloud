@@ -40,7 +40,7 @@ export function useMapSearch(model:PointState, visible:()=>boolean) {
         if (signal.aborted) return
         if (!Array.isArray(data.results)) throw new Error()
         hits.value=data.results
-        status.value=data.partial ? '正文索引不完整' : data.next!=null ? '仅显示前 20 条笔记结果' : ''
+        status.value=data.partial ? '短词只搜索了部分正文，试试 3 个字以上的关键词' : data.next!=null ? '仅显示前 20 条笔记结果' : ''
       } catch {
         if (!signal.aborted) status.value='暂时只能查知识点'
       }

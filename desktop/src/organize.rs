@@ -437,12 +437,14 @@ type Uses<T> = Vec<(usize, T)>;
 fn reference_links(text: &str) -> Uses<Tag<'_>> {
     references::markdown(text)
         .filter_map(|(event, range)| match event {
-            Event::Start(
-                link @ Tag::Link {
-                    link_type: LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut,
-                    ..
-                },
-            ) => Some((range.start, link)),
+            Event::Start(link @ (Tag::Link { link_type, .. } | Tag::Image { link_type, .. }))
+                if matches!(
+                    link_type,
+                    LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
+                ) =>
+            {
+                Some((range.start, link))
+            }
             _ => None,
         })
         .collect()

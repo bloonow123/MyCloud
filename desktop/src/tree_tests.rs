@@ -481,6 +481,7 @@ fn extraction_requires_reference_links_to_keep_their_destinations() -> Checked<(
         "[k]: https://example.org/first\n# 章节\n[参考][k]\n\n[k]: https://example.org/second",
         // The surviving page must not silently fall back to a later definition either.
         "[参考][k]\n# 章节\n[k]: https://example.org/first\n\n# 结语\n[k]: https://example.org/second",
+        "![图][k]\n# 章节\n[k]: https://example.org/a.png\n\n# 结语\n[k]: https://example.org/b.png",
     ];
     for (n, text) in split_cases.into_iter().enumerate() {
         change_text(&mut ws, 100 + n as u128, "scratch", text)?;

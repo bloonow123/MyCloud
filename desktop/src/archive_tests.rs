@@ -55,6 +55,12 @@ fn restore_keeps_authoritative_data_but_not_device_state() -> Checked<()> {
         "visit",
         &json!({"kind":"point","id":key(7),"sequence":1,"source":key(8),"elapsedMs":1900}),
     )?;
+    // A visit split at UTC+08:00 midnight continues without a second entry.
+    ws.db.execute(
+        "INSERT INTO visits VALUES ('page','scratch',0,57599999,57600000,1,1),
+                                   ('page','scratch',1,57600000,57600001,0,1)",
+        [],
+    )?;
     let graph = points::query(&mut ws, "points.list", &Value::Null)?;
     let dir = tempdir()?;
     let info = export(&ws, dir.path(), &ws.id)?;
@@ -258,6 +264,10 @@ fn checksums_alone_cannot_authorize_sql_objects_device_data_or_invalid_metadata(
         "UPDATE library SET note_count=0",
         "INSERT INTO anchors VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','scratch','range',0,900,1,'ok')",
         "INSERT INTO visits VALUES('page','missing',0,1,2,1,1)",
+        "INSERT INTO visits VALUES('page','scratch',0,1,1,1,1)",
+        "INSERT INTO visits VALUES('page','scratch',0,'a','b',1,1)",
+        "INSERT INTO visits VALUES('page','scratch',0,1,2,'unknown',1)",
+        "INSERT INTO visits VALUES('page','scratch',0,1,2,1,'unknown')",
         "INSERT INTO note_links VALUES('scratch','missing',0,NULL,0)",
     ] {
         let dir = tempdir()?;

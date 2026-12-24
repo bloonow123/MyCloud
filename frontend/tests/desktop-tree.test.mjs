@@ -33,9 +33,10 @@ async function setup(t,handle,initial=snapshot,beforePurgeRetry) {
     }
     return handle(cmd,args.request)
   })
-  const tree=useDesktopTree(beforePurgeRetry)
+  const outcomes=[]
+  const tree=useDesktopTree(beforePurgeRetry,(library,result)=>outcomes.push([library,result]))
   await tree.attach(initial)
-  return {tree,writes,storage}
+  return {tree,writes,storage,outcomes}
 }
 
 test('desktop tree: lost acknowledgement checks the original library and never creates twice',async t=>{
@@ -105,7 +106,7 @@ test('desktop tree: guard a purge retry only after looking up the original recei
 
 test('desktop tree: the last page can be removed, reconciled and restored from an empty active tree',async t=>{
   let current={...snapshot,treeVersion:2,notes:[]}
-  const {tree,writes,storage}=await setup(t,(cmd,request)=>{
+  const {tree,writes,storage,outcomes}=await setup(t,(cmd,request)=>{
     if (cmd==='read_tree') return current
     if (cmd==='change_tree' && request.action==='delete') throw new Error('丢失确认')
     return receipt(request)
@@ -121,6 +122,7 @@ test('desktop tree: the last page can be removed, reconciled and restored from a
   assert.equal(result.id,'root')
   assert.equal(writes.length,2)
   assert.equal(writes[1].release,writes[0].requestId)
+  assert.deepEqual(outcomes,[['a','unknown'],['a','confirmed'],['a','confirmed']])
 })
 
 test('desktop tree: extraction receipts identify the new child, never the original page',async t=>{
@@ -158,17 +160,19 @@ test('desktop tree: a rejected lookup or damaged command cannot clear an unresol
 
 test('desktop tree: a stale version refreshes after rejection and wrong receipts stay pending',async t=>{
   let reject=true
-  const {tree,storage}=await setup(t,(cmd,request)=>{
+  const {tree,storage,outcomes}=await setup(t,(cmd,request)=>{
     if (cmd==='read_tree') return updated
     if (reject) throw {kind:'rejected',message:'页面树已变化'}
     return {...receipt(request),requestId:'另一个请求'}
   })
   await assert.rejects(tree.submit(create),/页面树已变化/)
   assert.equal(tree.version.value,2)
+  assert.deepEqual(outcomes,[])
   assert.equal(storage.size,0)
   reject=false
   await tree.submit({...create,title:'不同页面'})
   assert.ok(tree.pending.value)
+  assert.deepEqual(outcomes,[['a','unknown']])
   assert.match(tree.warning.value,/凭据/)
 })
 

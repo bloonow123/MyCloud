@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onDeactivated, onUnmounted, ref, shallowRef } from 'vue'
+import { computed, onDeactivated, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, RotateCcw, Trash2, X } from '@lucide/vue'
 import { desktopCall, desktopLibrary } from './desktop/api'
 import { checkPurgeDrafts } from './desktop/document'
@@ -38,6 +38,9 @@ const parent = ref<string|null>()
 const title = ref('')
 const loading = ref(false)
 const error = ref('')
+const rejection = ref('')
+// Editing a rejected form can correct a name or destination, never a failed preview.
+watch([title,parent],()=>{ rejection.value = '' })
 let request:AbortController|undefined
 
 const heading = computed(()=>restoring.value ? '恢复页面' : purgeTarget.value ? '彻底删除' : intent.value &&
@@ -82,7 +85,7 @@ async function load(recheck=false) {
   if (!task || unsafe.value) return
   request?.abort()
   const {signal} = request = new AbortController()
-  error.value = ''
+  error.value = rejection.value = ''
   loading.value = true
   extraction.value = undefined
   try {
@@ -165,7 +168,7 @@ function backToTrash() {
   restoring.value = undefined
   purgeTarget.value = undefined
   purging.value = undefined
-  error.value = ''
+  error.value = rejection.value = ''
   if (stale.value || !trash.value) void load()
 }
 
@@ -213,7 +216,10 @@ async function confirm() {
     dismiss()
     if (result) emit('completed',change,result.id)
   } catch (e) {
-    if (task===intent.value) error.value = e instanceof Error ? e.message : '操作失败，请重新核对。'
+    if (task!==intent.value) return
+    const message = e instanceof Error ? e.message : '操作失败，请重新核对。'
+    if (change.action==='purge' || stale.value) error.value = message
+    else rejection.value = message
   }
 }
 </script>
@@ -313,12 +319,13 @@ async function confirm() {
           </template>
           <p v-if="loading" role="status">正在核对…</p>
           <p v-else-if="error || stale" class="problem" role="alert">{{ error || '页面树已变化，请重新核对。' }}</p>
+          <p v-else-if="rejection" class="problem" role="alert">{{ rejection }}</p>
         </template>
       </div>
       <div class="row">
         <button v-if="restoring || purgeTarget" :disabled="busy" @click="backToTrash"><ArrowLeft/>回收站</button>
         <button :disabled="busy" @click="dismiss">取消</button>
-        <button v-if="!unsafe && (error || stale)" class="primary" :disabled="busy || loading" @click="load(true)">重新核对</button>
+        <button v-if="!unsafe && (error || stale || rejection)" class="primary" :disabled="busy || loading" @click="load(true)">重新核对</button>
         <button v-else-if="!unsafe && (preview || restoring || purging)" :class="deletion || purging ? 'danger' : 'primary'" :disabled="!command" @click="confirm">
           {{ busy ? '正在处理…' : deletion ? '移入回收站' : purging ? '确认彻底删除' : restoring ? '确认恢复' : '确认提取' }}
         </button>

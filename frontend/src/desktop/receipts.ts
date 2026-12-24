@@ -1,3 +1,5 @@
+export type WriteObserver=(library:string,result:'confirmed'|'unknown')=>void
+
 export function pendingKey(library:string,scope:'tree'|'points') {
   return 'mycloud:desktop:'+scope+':'+library
 }

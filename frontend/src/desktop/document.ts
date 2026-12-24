@@ -19,12 +19,27 @@ type Impact = {token:string;items:Backlink[]}
 // are not unique: two independent libraries can both contain "scratch".
 let database: Promise<IDBDatabase> | undefined
 function openDrafts() {
-  return database ??= new Promise<IDBDatabase>((resolve,reject)=>{
+  if (database) return database
+  const opening=new Promise<IDBDatabase>((resolve,reject)=>{
     const open=indexedDB.open('mycloud-desktop',1)
     open.onupgradeneeded=()=>open.result.createObjectStore('drafts')
-    open.onsuccess=()=>resolve(open.result)
+    open.onsuccess=()=>{
+      const db=open.result
+      // A blocked open can still succeed after callers have given up.
+      if (database!==opening) return db.close()
+      db.onclose=reset
+      db.onversionchange=()=>{reset();db.close()}
+      resolve(db)
+    }
+    open.onblocked=()=>reject(new Error('本机草稿库被占用'))
     open.onerror=()=>reject(open.error)
   })
+  function reset() {
+    if (database===opening) database=undefined
+  }
+  database=opening
+  opening.catch(reset)
+  return opening
 }
 
 // Receiving a remote tree may hide a locally drafted page. Check closed tabs
@@ -110,6 +125,7 @@ function reason(error:unknown) {
 
 const retryHint='未找到凭据。重试只会提交上次保存的内容，后续输入仍需另存。'
 const storageWarning='无法更新本机草稿，未保存的输入可能只在内存中，请勿直接退出。'
+const cleanupWarning='无法清除重复的本机草稿，请重试。'
 const traceWarning='正文与草稿相同，但无法核实编辑轨迹。'
 
 // A decodable trace with the right length can still describe a different draft.
@@ -144,6 +160,7 @@ export async function openDocument(library:string, id:PageId, {drafts=draft,onSa
   })
   const pending=shallowRef(recovery?.pending)
   let retry=false
+  let confirmedCopy=false
   if (recovery && pending.value) {
     let confirmed=false
     try {
@@ -159,13 +176,14 @@ export async function openDocument(library:string, id:PageId, {drafts=draft,onSa
         const receipt=result
         confirmed=true
         const after=draftTrace(recovery.tail,recovery.text,pending.value.request.text)
-        recovery=recovery.text===pending.value.request.text && unchangedTrace(recovery.tail,after) ? undefined
-          : {...recovery,revision:receipt.revision,pending:undefined,changes:recovery.tail,tail:undefined}
+        confirmedCopy=recovery.text===pending.value.request.text && unchangedTrace(recovery.tail,after)
+        recovery={...recovery,revision:receipt.revision,pending:undefined,changes:recovery.tail,tail:undefined}
         pending.value=undefined
         try {
-          await drafts(library,id,recovery ?? null)
+          await drafts(library,id,confirmedCopy ? null : recovery)
+          if (confirmedCopy) recovery=undefined
           acknowledge(library,'note:'+id,receipt.requestId)
-        } catch { warning=storageWarning }
+        } catch { warning=confirmedCopy ? cleanupWarning : storageWarning }
       } else {
         retry=true
         warning=retryHint
@@ -190,13 +208,13 @@ export async function openDocument(library:string, id:PageId, {drafts=draft,onSa
   // or a moved (or unreadable) edit trace. Don't hide a slot until its
   // removal succeeds: it also guards remote reception and page organization.
   let reviewTrace=false
-  if (readable && recovery && !pending.value && recovery.text===saved.text) {
+  if (readable && recovery && !pending.value && !confirmedCopy && recovery.text===saved.text) {
     if (unchangedTrace(recovery.changes,trace)) {
       try {
         await drafts(library,id,null)
         recovery=undefined
       } catch {
-        warning='无法清除重复的本机草稿，请重试。'
+        warning=cleanupWarning
       }
     } else if (!restored) {
       // Dispatching identical bytes without their trace would make flush()

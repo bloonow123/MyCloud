@@ -170,6 +170,12 @@ fn check_format(app: i64, version: i64) -> Checked<()> {
     Ok(())
 }
 
+// SQLite header bytes 18 and 19 are the write and read format versions.
+// WAL (2) can create companion files before a journal_mode query returns.
+pub(crate) fn rollback_header(header: &[u8]) -> bool {
+    header.starts_with(b"SQLite format 3\0") && matches!(header.get(18..20), Some([1, 1]))
+}
+
 fn open_database(path: &Path) -> Checked<(Connection, String)> {
     // Even a PRAGMA on a writable connection can recover a hot rollback journal.
     // Read SQLite's big-endian user_version and application_id before that can
@@ -180,6 +186,9 @@ fn open_database(path: &Path) -> Checked<(Connection, String)> {
         i32::from_be_bytes(header[68..72].try_into()?).into(),
         i32::from_be_bytes(header[60..64].try_into()?).into(),
     )?;
+    if !rollback_header(&header) {
+        return Err("工作区文件头不符，仅支持使用回滚日志的 SQLite 数据库".into());
+    }
     let db = connect(path)?;
     let id = inspect(&db)?;
     if id == crate::archive::PORTABLE_ID {
@@ -495,6 +504,30 @@ mod tests {
             assert!(Workspace::open(&root, None).is_err());
             assert_eq!(fs::read(&path)?, before);
             assert!(!dir.path().join("library.backups").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_magic_and_wal_are_rejected_before_sqlite_opens_the_workspace() -> Checked<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        let ws = Workspace::create(root)?;
+        let path = root.join(DB);
+        let mut bad_magic = fs::read(&path)?;
+        bad_magic[0] = 0;
+        let mode: String = ws
+            .db
+            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        assert_eq!(mode, "wal");
+        drop(ws);
+        for bytes in [fs::read(&path)?, bad_magic] {
+            fs::write(&path, &bytes)?;
+            assert!(Workspace::open(root, None).is_err_and(|e| e.to_string().contains("文件头")));
+            assert_eq!(fs::read(&path)?, bytes);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                assert!(!root.join(format!("{DB}{suffix}")).try_exists()?);
+            }
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, ref, shallowRef } from 'vue'
-import { acknowledge, pendingKey, previousReceipt } from './receipts.ts'
+import { acknowledge, pendingKey, previousReceipt, type WriteObserver } from './receipts.ts'
 import type { Change, Page } from '../tree'
 
 type Snapshot = { library:string; treeVersion:number; notes:Page[] }
@@ -18,7 +18,7 @@ function reason(error:unknown) {
   return error && typeof error==='object' && 'message' in error ? String(error.message) : String(error)
 }
 
-export function useDesktopTree(beforePurgeRetry:(library:string,id:string)=>Promise<void>) {
+export function useDesktopTree(beforePurgeRetry:(library:string,id:string)=>Promise<void>,onWrite?:WriteObserver) {
   const notes=shallowRef<Page[]>([])
   const byId=computed(()=>new Map(notes.value.map(page=>[page.id,page])))
   const version=ref(0)
@@ -86,6 +86,7 @@ export function useDesktopTree(beforePurgeRetry:(library:string,id:string)=>Prom
   async function submit(change?:Change,base=version.value) {
     if (busy.value || (change && pending.value) || (!change && !pending.value)) return
     const resend=retry.value
+    let sent=false
     busy.value=true
     retry.value=false
     warning.value=''
@@ -122,6 +123,7 @@ export function useDesktopTree(beforePurgeRetry:(library:string,id:string)=>Prom
       }
       if (receipt===null) {
         try {
+          sent=true
           receipt=await invoke<Receipt>('change_tree',{request})
         } catch (error) {
           // A failed lookup cannot reject the earlier write.
@@ -143,8 +145,10 @@ export function useDesktopTree(beforePurgeRetry:(library:string,id:string)=>Prom
       }
       finish()
       acknowledge(library,'tree',receipt.requestId)
+      onWrite?.(library,'confirmed')
       return {command:request,id:receipt.id}
     } catch (error) {
+      if (sent && pending.value) onWrite?.(library,'unknown')
       if (change && !pending.value) throw new Error(reason(error))
       warning.value=reason(error)
     } finally {

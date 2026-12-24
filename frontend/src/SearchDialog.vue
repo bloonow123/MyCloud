@@ -181,7 +181,7 @@ function choose(row:Page|Hit|Visit|PointHit) {
       </div>
       <div ref="list" class="matches">
         <div v-if="error" role="alert" class="problem">{{ error }}<button @click="load(next ?? 0)">重试</button></div>
-        <p v-if="partial" class="problem">索引不完整，部分页面可能未列出。</p>
+        <p v-if="partial" class="problem">短词只搜索了部分正文。输入至少 3 个字符可搜索全部正文。</p>
         <div id="matches" role="listbox" :aria-busy="loading" aria-label="搜索结果">
           <template v-for="(row,i) in rows" :key="i">
             <div v-if="i===0 && points.length" class="category">知识点</div>

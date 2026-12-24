@@ -200,9 +200,11 @@ fn check_metadata(db: &Connection) -> Checked<()> {
             OR typeof(point_version)<>'integer' OR tree_version>?1 OR point_version>?1
         UNION ALL SELECT 1 FROM visits v WHERE
             v.kind NOT IN ('point','page')
+            OR typeof(v.day)<>'integer' OR typeof(v.first_ms)<>'integer' OR typeof(v.last_ms)<>'integer'
+            OR typeof(v.entries)<>'integer' OR typeof(v.duration_ms)<>'integer'
             OR (v.kind='page' AND NOT EXISTS(SELECT 1 FROM notes n WHERE n.id=v.subject))
             OR (v.kind='point' AND NOT EXISTS(SELECT 1 FROM points p WHERE p.id=v.subject AND p.merged_into IS NULL))
-            OR v.first_ms>v.last_ms OR v.duration_ms<1 OR v.entries<0
+            OR v.first_ms>=v.last_ms OR v.duration_ms<1 OR v.entries<0
             OR v.day<>(v.first_ms+28800000)/86400000 OR v.day<>(v.last_ms-1+28800000)/86400000"
     )?.exists([MAX_VERSION])? {
         return Err("快照的页面、定位、知识点或访问记录不一致".into());
@@ -354,7 +356,7 @@ fn hash_database(path: &Path) -> Checked<(u64, String)> {
     // anything other than a self-contained rollback-mode image before SQLite.
     let mut header = [0; 20];
     f.read_exact(&mut header)?;
-    if !header.starts_with(b"SQLite format 3\0") || header[18..20] != [1, 1] {
+    if !workspace::rollback_header(&header) {
         return Err("快照不是独立的 SQLite 数据库".into());
     }
     let mut hash = Sha256::new();

@@ -35,7 +35,9 @@ function setup(t,handle) {
     const data=await handle(op,args)
     return {library,...data}
   })
-  return {writes,storage,points:useDesktopPoints('home')}
+  const outcomes=[]
+  const points=useDesktopPoints('home',(library,result)=>outcomes.push([library,result]))
+  return {writes,storage,points,outcomes}
 }
 
 test('desktop points: a lost merge receipt survives reopening without publishing twice',async t=>{
@@ -60,7 +62,7 @@ test('desktop points: a lost merge receipt survives reopening without publishing
 
 test('desktop points: lookup failure and absent receipt require a separate checked retry',async t=>{
   let lookups=0,attempts=0
-  const {points,writes,storage}=setup(t,(op,args)=>{
+  const {points,writes,storage,outcomes}=setup(t,(op,args)=>{
     if (op==='points.lookup') {
       if (!lookups++) throw '无法核实'
       return {found:false}
@@ -80,6 +82,7 @@ test('desktop points: lookup failure and absent receipt require a separate check
   assert.equal(lookups,3)
   assert.equal(storage.size,0)
   assert.deepEqual(writes[0],writes[1])
+  assert.deepEqual(outcomes,[['home','unknown']])
 })
 
 test('desktop points: late read of an earlier binding at the same version cannot replace a newer one',async t=>{

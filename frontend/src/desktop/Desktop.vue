@@ -43,7 +43,7 @@ const tree=useDesktopTree(async (library,id)=>{
   const info=await desktopCall<{id:string;orphanAssets:number}>(library,'organize.purge',{id})
   if (info.id!==id) throw new Error('页面已变化。')
   await checkPurgeDrafts(library,id,info.orphanAssets,()=>unsafe.value,key=>byId.value.get(key)?.title)
-})
+},changeSaved)
 const {notes,byId,busy,pending,retry,warning}=tree
 const pageDialog=ref<InstanceType<typeof PageDialog>>()
 const citation=ref<InstanceType<typeof CitationDialog>>()
@@ -742,6 +742,8 @@ const vault=useVault({
 })
 const {locked,running,badge,unverified,transferring}=vault
 const waitingForVault=computed(()=>!!running.value && !transferring.value)
+const switchBlocked=computed(()=>switching.value || waitingForVault.value || locked.value ||
+  opening.value || saving.value || busy.value || points.value?.busy.value || recovering.value)
 const uploadNotice=ref<HTMLDialogElement>()
 const deferred=ref(false)
 watch(vault.incoming,()=>{deferred.value=false})
@@ -759,12 +761,16 @@ function noteSaved(result:'confirmed'|'unknown') {
   refreshPointModel()
   refreshVisible()
 }
+// A snapshot can change on receive, or stay unchanged after a lost reply.
+// Only a local operation's outcome tells us whether to discard the last sync check.
+function changeSaved(id:string,result:'confirmed'|'unknown') {
+  if (id!==library.value?.id || locked.value || switching.value) return
+  if (result==='unknown') return vault.invalidate()
+  vault.committed()
+}
 watch(()=>points.value?.points.value,refreshVisible,{flush:'post'})
-watch([tree.version,()=>points.value?.version.value],([version,graph],[before,previous])=>{
-  if (!locked.value && !switching.value && (version!==before || (previous && graph!==previous))) {
-    vault.committed()
-    if (version!==before) refreshPointModel()
-  }
+watch(tree.version,()=>{
+  if (!locked.value && !switching.value) refreshPointModel()
 })
 
 async function showLibrary(selected:Library) {
@@ -792,7 +798,7 @@ async function showLibrary(selected:Library) {
   selectedPoint.value=undefined
   previousPage.value=undefined
   desktopLibrary.value=selected.id
-  points.value=useDesktopPoints(selected.id)
+  points.value=useDesktopPoints(selected.id,changeSaved)
   // A receive replaces the dialogs' model without changing the library ID.
   pointSession.value++
   refreshPointModel()
@@ -829,7 +835,7 @@ async function finishVault(switching:boolean) {
 }
 
 async function switchLibrary() {
-  if (switching.value || waitingForVault.value || locked.value) return
+  if (switchBlocked.value) return
   switching.value=true
   try {
     await keepDrafts()
@@ -844,7 +850,7 @@ async function switchLibrary() {
 }
 
 async function choose(action:'open'|'create') {
-  if (switching.value || waitingForVault.value || locked.value || opening.value || saving.value || busy.value || recovering.value) return
+  if (switchBlocked.value) return
   switching.value=true
   selectionError.value=''
   try {
@@ -970,7 +976,7 @@ onUnmounted(()=>{
 
 <template>
   <div class="workspace desktop" :class="{configuring:settingsOpen}">
-    <LibraryPicker v-if="picking" :current="library?.name" :busy="switching || waitingForVault || locked" :error="selectionError"
+    <LibraryPicker v-if="picking" :current="library?.name" :busy="switchBlocked" :error="selectionError"
       @recover="vaultDialog?.open($event)"
       @choose="choose" @back="picking=false; selectionError=''; editor?.view.focus()"/>
     <Knowledge ref="knowledgeView" v-if="library && mountedKnowledge && points" :key="'map-'+library.id" v-show="knowledge"
@@ -1029,7 +1035,7 @@ onUnmounted(()=>{
         <Cloud/><span>备份与同步</span>
         <small :class="{issue:vault.conflict.value || vault.remoteIssue.value || vault.error.value}">{{ badge }}</small>
       </button>
-      <button class="device" :disabled="opening || saving || busy || recovering || waitingForVault || switching" :title="library.name" @click="switchLibrary">
+      <button class="device" :disabled="switchBlocked" :title="library.name" @click="switchLibrary">
         <HardDrive/><span>{{ library.name }}</span>切换知识库
       </button>
     </aside>

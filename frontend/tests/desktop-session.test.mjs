@@ -395,6 +395,27 @@ test('desktop: cleanup failure keeps an identical draft visible until the slot c
   assert.equal(lib.draft(),undefined)
 })
 
+test('desktop: a confirmed save stays visible when its old pending slot cannot be removed',async t=>{
+  let removals=0
+  const lib=setup(t,(cmd,request)=>{
+    if (cmd==='lookup_save') return receipt(request)
+    Object.assign(lib.note,{text:request.text,revision:request.base+1})
+    throw {kind:'unknown',message:'回执中断'}
+  },value=>{if (value===null && ++removals===1) throw Error('无法清理')})
+  const old=await lib.open()
+  edit(old,'已提交')
+  await old.save()
+  const reopened=await lib.open()
+  assert.equal(reopened.pending,false)
+  assert.equal(reopened.recovery.text,'已提交')
+  assert.match(reopened.error,/清除/)
+  assert.equal(await reopened.flush(),false)
+  assert.deepEqual(lib.draft().pending.request,lib.writes[0])
+  await reopened.discard()
+  assert.equal(lib.draft(),undefined)
+  assert.equal(lib.writes.length,1)
+})
+
 test('desktop: matching bytes cannot resolve an unconfirmed save or erase an intentional move',async t=>{
   const lib=setup(t,()=>{throw {kind:'unknown',message:'尚未核实'}})
   const old=await lib.open()
@@ -547,4 +568,59 @@ test('desktop: an unreadable slot is not erased or overwritten by a later flush'
   assert.equal(page.dirty,true)
   assert.equal(page.text,'只在内存中的文字')
   assert.deepEqual(writes,[])
+})
+
+test('desktop: later reads reopen failed or closed draft storage without overwriting an unread slot',async t=>{
+  setup(t,assert.fail)
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'indexedDB')
+  const requests=[]
+  Object.defineProperty(globalThis,'indexedDB',{configurable:true,value:{
+    open(){const request={};requests.push(request);return request},
+  }})
+  t.after(()=>{
+    if (previous) Object.defineProperty(globalThis,'indexedDB',previous)
+    else delete globalThis.indexedDB
+  })
+  let writes=0
+  function connected(request) {
+    const db=request.result={
+      close(){this.closed=true},
+      transaction(_store,mode){
+        if (mode!=='readonly') writes++
+        const tx={objectStore:()=>({get:()=>({result:{revision:1,text:'原草稿',assets:[]}})})}
+        queueMicrotask(()=>tx.oncomplete())
+        return tx
+      },
+    }
+    request.onsuccess()
+    return db
+  }
+  const open=()=>openDocument('home','scratch')
+  const first=open()
+  requests[0].error=new Error('存储暂不可用')
+  requests[0].onerror()
+  const unread=await first
+  assert.match(unread.error,/无法读取/)
+  const blocked=open()
+  requests[1].onblocked()
+  assert.match((await blocked).error,/无法读取/)
+  const next=open()
+  const db=connected(requests[2])
+  assert.equal(connected(requests[1]).closed,true)
+  assert.equal((await next).recovery.text,'原草稿')
+  edit(unread,'新输入')
+  assert.equal(await unread.flush(),false)
+  assert.equal(unread.text,'新输入')
+  assert.equal(writes,0)
+  assert.equal((await open()).recovery.text,'原草稿')
+  db.onclose()
+  const again=open()
+  const reopened=connected(requests[3])
+  assert.equal((await again).recovery.text,'原草稿')
+  reopened.onversionchange()
+  assert.equal(reopened.closed,true)
+  const last=open()
+  const current=connected(requests[4])
+  assert.equal((await last).recovery.text,'原草稿')
+  current.onclose()
 })

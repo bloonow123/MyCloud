@@ -1,5 +1,5 @@
 import { computed, ref, shallowRef } from 'vue'
-import { acknowledge, pendingKey, previousReceipt } from './receipts.ts'
+import { acknowledge, pendingKey, previousReceipt, type WriteObserver } from './receipts.ts'
 import { desktopCall } from './api.ts'
 import type { KnowledgePoint, PointChange, Link } from '../points'
 
@@ -14,7 +14,7 @@ async function checksum(command:Command) {
   return btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))))
 }
 
-export function useDesktopPoints(library:string) {
+export function useDesktopPoints(library:string,onWrite?:WriteObserver) {
   const key=pendingKey(library,'points')
   const points=shallowRef<KnowledgePoint[]>([])
   const redirects=shallowRef<Record<string,string>>({})
@@ -63,6 +63,7 @@ export function useDesktopPoints(library:string) {
     busy.value=true
     warning.value=''
     const resend=retry.value
+    let sent=false
     retry.value=false
     try {
       if (change) {
@@ -87,6 +88,7 @@ export function useDesktopPoints(library:string) {
         }
       }
       if (!receipt) {
+        sent=true
         const result=await desktopCall<Receipt|{rejected:string}>(library,'points.change',command)
         if ('rejected' in result) {
           finish()
@@ -102,9 +104,11 @@ export function useDesktopPoints(library:string) {
       if (version.value<receipt.version) throw new Error('变更已确认，请重新读取云图。')
       finish()
       acknowledge(library,'points',receipt.requestId)
+      onWrite?.(library,'confirmed')
       return {id,command}
     } catch(error) {
       if (!pending.value) throw error
+      if (sent) onWrite?.(library,'unknown')
       warning.value=error instanceof Error ? error.message : '未核实知识点变更。'
     } finally {
       busy.value=false
