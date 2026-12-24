@@ -470,6 +470,44 @@ fn extracting_a_section_does_not_move_a_knowledge_reference_outside_its_origin()
 }
 
 #[test]
+fn extraction_requires_reference_links_to_keep_their_destinations() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
+    let split_cases = [
+        "[k]: https://example.org\n# 章节\n[参考][k]",
+        "[k][]\n# 章节\n[k]: https://example.org",
+        "# 前言\n# 章节\n[k]: https://example.org\n\n# 结语\n[k]",
+        // The moved link would resolve to the second URL, not become plain text.
+        "[k]: https://example.org/first\n# 章节\n[参考][k]\n\n[k]: https://example.org/second",
+        // The surviving page must not silently fall back to a later definition either.
+        "[参考][k]\n# 章节\n[k]: https://example.org/first\n\n# 结语\n[k]: https://example.org/second",
+    ];
+    for (n, text) in split_cases.into_iter().enumerate() {
+        change_text(&mut ws, 100 + n as u128, "scratch", text)?;
+        let error = extraction(&mut ws)
+            .err()
+            .expect("definition split across pages");
+        assert!(error.to_string().contains("引用式链接"), "{error}: {text}");
+        assert_eq!(crate::store::document(&ws, "scratch")?.1, text);
+        assert_eq!(ws.tree_version()?, 1);
+        assert_eq!(ws.pages()?.len(), 1);
+    }
+
+    let child = "# 章节🙂\r\n[参考][k]\r\n\r\n[k]: https://example.org/source";
+    let suffix = "# 结语\n[parent][]\n\n[parent]: https://example.org/parent";
+    let text = format!("[parent]\r\n{child}\r\n\r\n{suffix}");
+    change_text(&mut ws, 200, "scratch", &text)?;
+    let change = extraction(&mut ws)?;
+    let id = ws.change_tree(change).unwrap().id;
+    assert_eq!(crate::store::document(&ws, &id)?.1, child);
+    assert_eq!(
+        crate::store::document(&ws, "scratch")?.1,
+        format!("[parent]\r\n[子\\[一\\]]({id}.md)\r\n\r\n{suffix}")
+    );
+    Ok(())
+}
+
+#[test]
 fn extraction_reuses_registered_images_but_not_out_of_section_definitions() -> Checked<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let dir = tempdir()?;

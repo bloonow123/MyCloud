@@ -23,9 +23,12 @@ const error=ref('')
 const search=ref<HTMLInputElement>()
 const sourceName=ref<HTMLInputElement>()
 const matches=computed(()=>{
-  const candidates=points.value.filter(p=>p.id!==origin.value && matchesPoint(p,query.value))
-  const exact=candidates.findIndex(p=>p.name===query.value.trim())
-  if (exact>0) candidates.unshift(...candidates.splice(exact,1))
+  const term=query.value.trim()
+  const candidates=points.value.filter(p=>matchesPoint(p,term))
+  const exact=candidates.findIndex(p=>p.name===term)
+  // Keep Enter aimed at another point unless this is the only or exact match.
+  const first=exact>=0 ? exact : candidates.findIndex(p=>p.id!==origin.value)
+  if (first>0) candidates.unshift(...candidates.splice(first,1))
   return candidates.slice(0,60)
 })
 const duplicate=computed(()=>points.value.find(p=>p.name===name.value.trim()))
@@ -132,14 +135,17 @@ function insert(target:KnowledgePoint) {
         </div>
         <div ref="list" class="results" role="listbox" aria-label="选择引用终点">
           <button v-for="(p,i) in matches" :key="p.id" :disabled="busy || !origin" role="option"
-            :aria-selected="selected===i" :aria-label="'引用终点：'+p.name" @click="insert(p)">
+            :aria-selected="selected===i" :aria-label="'引用终点：'+p.name+(p.id===origin?'（自引）':'')" @click="insert(p)">
             <i :class="{lit:isLit(p)}"></i>
-            <span>{{ p.name }}<small>{{ p.description || (p.binding ? bindingLabel(p.binding) : '暂无原文') }}</small></span>
+            <span>{{ p.name }}<small>
+              <template v-if="p.id===origin">自引，不画连线 · </template>
+              {{ p.description || (p.binding ? bindingLabel(p.binding) : '暂无原文') }}
+            </small></span>
           </button>
           <p v-if="origin && !matches.length">没有匹配的知识</p>
         </div>
         <button v-if="canCreate" class="create" :disabled="!origin || busy" @click="create(null)"><Plus/>创建灰点「{{ query.trim() }}」并引用</button>
-        <small>新灰点立即保存；引用在按 Ctrl+S 后连线。{{ embed?'只展开一层，灰点绑定原文后可展开。':'' }}</small>
+        <small>新灰点立即保存；引用在按 Ctrl+S 后生效。{{ embed?'只展开一层，灰点绑定原文后可展开。':'' }}</small>
       </template>
       <p v-if="error" role="alert">{{ error }}</p>
     </section>

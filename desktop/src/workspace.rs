@@ -75,13 +75,26 @@ pub(crate) fn file_key(path: &Path) -> Checked<FileKey> {
             .read(true)
             .custom_flags(0x02000000)
             .open(path)?;
-        let info = winapi_util::file::information(&file)?;
-        Ok((info.volume_serial_number(), info.file_index()))
+        opened_key(&file)
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let info = path.symlink_metadata()?;
+        Ok((info.dev(), info.ino()))
+    }
+}
+
+pub(crate) fn opened_key(file: &File) -> Checked<FileKey> {
+    #[cfg(windows)]
+    {
+        let info = winapi_util::file::information(file)?;
+        Ok((info.volume_serial_number(), info.file_index()))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let info = file.metadata()?;
         Ok((info.dev(), info.ino()))
     }
 }

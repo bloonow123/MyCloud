@@ -45,7 +45,7 @@ const incident=computed(()=>{
   })
   return byId
 })
-function visibleEdges(centers:Map<string,Position>,focus?:string) {
+function visibleEdges(centers:Map<string,Position>) {
   const all=pointEdges.value
   if (all.length<256) return all
   const visible=new Set<number>()
@@ -57,7 +57,10 @@ function visibleEdges(centers:Map<string,Position>,focus?:string) {
       }
     }
   }
-  if (focus) for (const index of incident.value.get(focus) ?? []) visible.add(index)
+  // Hover adds a neighbourhood; the selection keeps its offscreen links.
+  for (const id of [props.selected,hovered?.id]) {
+    if (id) for (const index of incident.value.get(id) ?? []) visible.add(index)
+  }
   if (hovered?.edge) {
     const index=all.indexOf(hovered.edge)
     if (index>=0) visible.add(index)
@@ -400,12 +403,11 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
   // inspected through the complete citation list.
   const occupied:Position[]=[]
   if (grouped) for (const p of centers.values()) occupied.push(p)
-  for (const edge of grouped ? edgesHere : visibleEdges(centers,focus)) {
+  for (const edge of grouped ? edgesHere : visibleEdges(centers)) {
     if (edge.from===edge.to) continue
     const active=edge.from===focus || edge.to===focus || hovered?.edge===edge
     if (active) {nearby.add(edge.from);nearby.add(edge.to)}
-    // Hovering a direct point adds emphasis, not a new visibility filter.
-    const inContext=grouped && (edge.from===context || edge.to===context)
+    const inContext=edge.from===context || edge.to===context
     if (!active && !inContext && ((crowded && context) || centers.size>120)) continue
     const source=centers.get(edge.from),target=centers.get(edge.to)
     if (!source && !target || !active && !inContext && (!source || !target)) continue

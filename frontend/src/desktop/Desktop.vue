@@ -246,6 +246,7 @@ function toggleReplace() {
 async function recover(useDraft:boolean) {
   if (recovering.value) return
   const page=active.value!, view=editor.value!.view
+  if (useDraft && page.reviewTrace) return
   const draft=page.recovery!
   recovering.value=true
   try {
@@ -1088,8 +1089,9 @@ onUnmounted(()=>{
           </div>
           <div v-if="active?.recovery" class="restore">
             <div class="card">
-              <h2>发现上次未保存的草稿</h2>
-              <p v-if="active.pending">上次保存待核。恢复输入后可继续核对，不会自动提交。</p>
+              <h2>{{ active.reviewTrace ? '正文相同，编辑轨迹无法恢复' : '发现上次未保存的草稿' }}</h2>
+              <p v-if="active.reviewTrace">草稿可能移动过知识点的位置。稍后核对会关闭标签并保留草稿；丢弃轨迹会删除草稿，保留已保存的正文和知识点位置。</p>
+              <p v-else-if="active.pending">上次保存待核。恢复输入后可继续核对，不会自动提交。</p>
               <p v-else>{{ active.recovery.revision===active.revision ? '恢复后仍需手动保存。' : '正文修订已变化。请先对照，恢复仅替换编辑区。' }}</p>
               <div class="drafts">
                 <section v-if="active.recovery.revision!==active.revision">
@@ -1102,8 +1104,9 @@ onUnmounted(()=>{
                 </section>
               </div>
               <div class="row" :inert="recovering">
-                <button :disabled="active.pending" @click="recover(false)">丢弃草稿</button>
-                <button class="primary" @click="recover(true)">{{ active.recovery.revision===active.revision?'恢复草稿':'采用草稿替换编辑区' }}</button>
+                <button v-if="active.reviewTrace" class="primary" :disabled="opening" @click="removeTab(active)">稍后核对</button>
+                <button :disabled="active.pending" @click="recover(false)">{{ active.reviewTrace ? '保留正文，丢弃轨迹' : '丢弃草稿' }}</button>
+                <button v-if="!active.reviewTrace" class="primary" @click="recover(true)">{{ active.recovery.revision===active.revision?'恢复草稿':'采用草稿替换编辑区' }}</button>
               </div>
             </div>
           </div>

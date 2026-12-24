@@ -1,15 +1,20 @@
 //! Bodies, ranges, links and receipts commit in one SQLite transaction.
 //! Only newly supplied image bytes cross a filesystem publication boundary.
 use crate::files::{
-    Checked, IMAGE_LIMIT, TEXT_LIMIT, check_image, checked, create, digest, images, publish_new,
-    read_file, sync_dir, valid_id, valid_image_name,
+    Checked, IMAGE_LIMIT, TEXT_LIMIT, check_dirs, check_image, checked, digest, images,
+    publish_new, read_file, sync_dir, valid_id, valid_image_name,
 };
 use crate::references::{self, Edit};
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, file_key, opened_key};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::Write,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -122,6 +127,50 @@ struct Verified {
     fingerprint: String,
     new: String,
     supplied: BTreeMap<String, Vec<u8>>,
+}
+
+// Keep the exclusive create handles until commit, including on partial writes.
+// An unregistered path by itself is never authority to remove an image.
+#[derive(Default)]
+struct StagedImages(Vec<(PathBuf, File)>);
+
+impl StagedImages {
+    fn write(&mut self, path: PathBuf, bytes: &[u8]) -> Checked<()> {
+        let file = File::create_new(&path)?;
+        self.0.push((path, file));
+        let (_, file) = self.0.last_mut().unwrap();
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    }
+}
+
+impl Drop for StagedImages {
+    fn drop(&mut self) {
+        for (path, file) in &self.0 {
+            if path.parent().is_some_and(|dir| check_dirs(dir).is_ok())
+                && matches!(checked(path, false), Ok(true))
+                && let Ok(original) = opened_key(file)
+                && file_key(path).is_ok_and(|current| current == original)
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+struct PreparedSave<'a> {
+    tx: Transaction<'a>,
+    stages: StagedImages,
+}
+
+impl PreparedSave<'_> {
+    fn commit(mut self) -> rusqlite::Result<()> {
+        // From here on, even a reported commit error may leave durable
+        // pending rows. Only recovery can decide what to do with the files.
+        self.stages.0.clear();
+        self.tx.commit()
+    }
 }
 
 impl Save {
@@ -418,7 +467,7 @@ impl Workspace {
             .ok_or_else(Failure::unknown)
     }
 
-    fn prepare(&mut self, request: &Save, verified: &Verified) -> Checked<Transaction<'_>> {
+    fn prepare(&mut self, request: &Save, verified: &Verified) -> Checked<PreparedSave<'_>> {
         let tx = self.db.unchecked_transaction()?;
         references::active(&tx, &request.id)?;
         let (revision, previous) = document(self, &request.id)?;
@@ -482,6 +531,7 @@ impl Workspace {
                 params![release, request.id, request.base],
             )?;
         }
+        let mut stages = StagedImages::default();
         if !added.is_empty() {
             self.check()?;
             let batch: String =
@@ -489,7 +539,7 @@ impl Workspace {
             for (name, bytes) in added {
                 // Before commit, only private stage names can exist. A rejected
                 // save never creates a loose file at an official image path.
-                create(&folder.join(format!(".{batch}-{name}")), bytes)?;
+                stages.write(folder.join(format!(".{batch}-{name}")), bytes)?;
                 tx.execute(
                     "INSERT INTO assets(name,pending) VALUES(?,?)",
                     params![name, batch],
@@ -497,7 +547,7 @@ impl Workspace {
             }
             sync_dir(&folder)?;
         }
-        Ok(tx)
+        Ok(PreparedSave { tx, stages })
     }
 
     pub fn recover(&mut self) -> Checked<()> {

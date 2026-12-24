@@ -14,10 +14,10 @@ pub(super) enum Kind {
     Upgrade,
 }
 
-#[derive(Serialize, Deserialize)]
-pub(super) struct Entry {
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Entry {
     id: String,
-    pub time: String,
+    time: String,
     kind: Kind,
     bytes: u64,
     pages: usize,
@@ -28,7 +28,7 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    fn path(&self, ws: &Workspace) -> Checked<PathBuf> {
+    fn location(&self, parent: &Path) -> Checked<PathBuf> {
         // IDs are generated here, never paths from a manifest or the UI.
         if self.id.len() != 32
             || !self.id.bytes().all(|c| matches!(c,b'0'..=b'9'|b'a'..=b'f'))
@@ -40,11 +40,14 @@ impl Entry {
         {
             return Err("本机备份登记无效".into());
         }
-        let path = backup_dir(ws)?.join(format!(
+        Ok(parent.join(format!(
             "MyCloud-{}-{}",
             self.time.replace([' ', ':', '.'], "-"),
             self.id
-        ));
+        )))
+    }
+    fn path(&self, ws: &Workspace) -> Checked<PathBuf> {
+        let path = self.location(&backup_dir(ws)?)?;
         self.check(&path)?;
         Ok(path)
     }
@@ -73,19 +76,27 @@ fn registered(ws: &Workspace) -> Checked<Vec<Entry>> {
     Ok(serde_json::from_str(&raw)?)
 }
 
-pub(super) fn list(ws: &Workspace) -> Checked<Vec<Entry>> {
-    let mut entries = registered(ws)?;
-    entries.retain(|e| e.path(ws).is_ok());
-    Ok(entries)
+// Scan in publication order. Status and automatic backup only need the
+// first available copy, not a manifest read for every historical snapshot.
+fn accessible(ws: &Workspace) -> Checked<impl Iterator<Item = (Entry, PathBuf)> + '_> {
+    Ok(registered(ws)?.into_iter().filter_map(|entry| {
+        let path = entry.path(ws).ok()?;
+        Some((entry, path))
+    }))
+}
+
+pub(super) fn latest_time(ws: &Workspace) -> Checked<Option<String>> {
+    Ok(accessible(ws)?.next().map(|(entry, _)| entry.time))
 }
 
 pub(super) fn view(ws: &Workspace) -> Checked<Value> {
-    Ok(json!({"backups":list(ws)?.iter().map(Entry::summary).collect::<Vec<_>>()}))
+    let entries: Vec<_> = accessible(ws)?.map(|(entry, _)| entry.summary()).collect();
+    Ok(json!({"backups":entries}))
 }
 
 pub(super) fn locate(ws: &Workspace, id: &str) -> Checked<PathBuf> {
-    list(ws)?
-        .iter()
+    registered(ws)?
+        .into_iter()
         .find(|e| e.id == id)
         .ok_or("所选备份不可用")?
         .path(ws)
@@ -210,31 +221,52 @@ pub(super) fn remove(ws: &Workspace, ids: &[String]) -> Checked<Value> {
     Ok(result)
 }
 
-pub(super) fn trim(ws: &Workspace, kind: Kind, settings: &Settings) -> Checked<()> {
+fn retention(ws: &Workspace, kind: Kind) -> Checked<Option<(PathBuf, Vec<Entry>, usize)>> {
+    let settings = Settings::read(ws)?;
     if !settings.cleanup {
-        return Ok(());
+        return Ok(None);
     }
     let keep = match kind {
         Kind::Auto => settings.keep_auto,
         Kind::Sync => settings.keep_sync,
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
-    let entries = registered(ws)?;
-    // Publication order is independent of wall clock changes. Never drop
-    // older copies if even the newest member has become inaccessible.
-    let group: Vec<_> = entries.iter().filter(|e| e.kind == kind).collect();
+    // Publication order is independent of wall clock changes.
+    let group: Vec<_> = registered(ws)?
+        .into_iter()
+        .filter(|e| e.kind == kind)
+        .collect();
     if group.len() <= keep {
+        return Ok(None);
+    }
+    Ok(Some((backup_dir(ws)?, group, keep)))
+}
+
+pub(super) fn trim(desktop: &Desktop, id: Option<&str>, kind: Kind) -> Checked<()> {
+    let Some(plan) = current(desktop, id, |ws| retention(ws, kind))? else {
         return Ok(());
-    }
+    };
+    let (ref parent, ref group, keep) = plan;
+    // The vault service serializes publications. Checking immutable survivors
+    // need not block edits, but recheck the plan and ownership before erasing.
     for e in &group[..keep] {
-        archive::verify(&e.path(ws)?)?;
+        let path = e.location(parent)?;
+        e.check(&path)?;
+        archive::verify(&path)?;
     }
-    let ids: Vec<_> = group[keep..].iter().map(|e| e.id.clone()).collect();
-    let result = remove(ws, &ids)?;
-    if result["warning"].is_string() {
-        return Err("部分旧备份未清理".into());
-    }
-    Ok(())
+    current(desktop, id, |ws| {
+        if retention(ws, kind)?.as_ref() != Some(&plan) {
+            return Err("备份保留策略或登记已变化，未清理".into());
+        }
+        for e in &group[..keep] {
+            e.path(ws)?;
+        }
+        let ids: Vec<_> = group[keep..].iter().map(|e| e.id.clone()).collect();
+        if remove(ws, &ids)?["warning"].is_string() {
+            return Err("部分旧备份未清理".into());
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn record(
@@ -263,15 +295,44 @@ pub(super) fn record(
         return Err("备份位置不一致".into());
     }
     let mut entries = registered(ws)?;
+    // A newly published copy establishes that the backup parent is accessible.
+    // Forget only absent names: a locked, unreadable or substituted entry is
+    // not proof of deletion, and must still block unsafe automatic cleanup.
+    let parent = path.parent().ok_or("无效备份路径")?;
+    entries.retain(|old| {
+        let Ok(location) = old.location(parent) else { return true };
+        !matches!(fs::symlink_metadata(location), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    });
     entries.insert(0, entry);
     update(ws, &entries)
 }
 
-pub(super) fn covered(ws: &Workspace, content: &str) -> Checked<bool> {
-    let entries = list(ws)?;
-    Ok(entries.first().is_some_and(|e| {
-        e.content == content && e.path(ws).and_then(|p| archive::verify(&p)).is_ok()
-    }))
+pub(super) fn automatic_due(desktop: &Desktop, id: Option<&str>) -> Checked<bool> {
+    let (enabled, candidate) = current(desktop, id, |ws| {
+        let enabled: bool = ws
+            .db
+            .query_row("SELECT automatic FROM vault", [], |r| r.get(0))?;
+        if !enabled {
+            return Ok((false, None));
+        }
+        Settings::read(ws)?;
+        let content = archive::content(&ws.db)?;
+        let candidate = accessible(ws)?
+            .next()
+            .filter(|(entry, _)| entry.content == content);
+        Ok((true, candidate))
+    })?;
+    let Some((entry, path)) = candidate else {
+        return Ok(enabled);
+    };
+    if archive::verify(&path).is_err() {
+        return Ok(true);
+    }
+    // A save during verification must not be mistaken for a covered version.
+    current(desktop, id, |ws| {
+        Ok(entry.path(ws).as_ref().ok() != Some(&path)
+            || entry.content != archive::content(&ws.db)?)
+    })
 }
 
 #[cfg(test)]

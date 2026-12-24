@@ -685,9 +685,9 @@ fn backup_policies_trim_only_after_matching_success_and_refresh_after_deletion()
         let pending = device.capture()?;
         pending.sync_and_verify()?;
         current(&device.app, device.id().as_deref(), |ws| {
-            pending.publish(ws, kind)?;
-            backups::trim(ws, kind, &Settings::read(ws)?)
+            pending.publish(ws, kind)
         })?;
+        backups::trim(&device.app, device.id().as_deref(), kind)?;
     }
     device.edit(3, "第三版")?;
     device.action("autoBackup")?;
@@ -828,5 +828,66 @@ fn a_retried_frozen_push_only_acknowledges_its_own_revision() -> Checked<()> {
     assert_eq!(final_sync["changed"], false);
     b.receive()?;
     assert_eq!(b.text()?, "最后一次保存");
+    Ok(())
+}
+
+fn two_automatic_copies(root: &Path) -> Checked<(Device, PathBuf, PathBuf)> {
+    let mut device = Device::new(&root.join("device"))?;
+    device.open_scratch(&folder(root, "notes")?)?;
+    device.command(
+        json!({"action":"settings","backupMinutes":30,"keepAuto":2,"keepSync":1,
+        "cleanup":true,"upload":"exit","uploadMinutes":60}),
+        &[],
+    )?;
+    device.command(json!({"action":"automatic","enabled":true}), &[])?;
+    device.action("autoBackup")?;
+    device.edit(1, "第二份")?;
+    device.action("autoBackup")?;
+    let list = device.action("backups")?;
+    let copy = |id: &Value| {
+        current(&device.app, device.id().as_deref(), |ws| {
+            backups::locate(ws, id.as_str().unwrap())
+        })
+    };
+    let latest = copy(&list["backups"][0]["id"])?;
+    let older = copy(&list["backups"][1]["id"])?;
+    Ok((device, latest, older))
+}
+
+#[test]
+fn moved_copies_do_not_consume_retention_slots_or_block_later_cleanup() -> Checked<()> {
+    let root = tempdir()?;
+    let (mut device, latest, older) = two_automatic_copies(root.path())?;
+    let moved = root.path().join("moved");
+    fs::rename(latest, &moved)?;
+    for version in 2..=3 {
+        device.edit(version, &format!("版本 {version}"))?;
+        let reply = device.action("autoBackup")?;
+        assert_eq!(reply["backedUp"], true);
+        assert_eq!(older.exists(), version == 2);
+        assert!(reply.get("warning").is_none(), "{reply}");
+        assert_eq!(
+            device.action("backups")?["backups"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    archive::verify(&moved)?;
+    Ok(())
+}
+
+#[test]
+fn a_damaged_retained_copy_neither_covers_changes_nor_authorizes_cleanup() -> Checked<()> {
+    let root = tempdir()?;
+    let (mut device, latest, older) = two_automatic_copies(root.path())?;
+    // Leave the manifest and directory in place, but damage the payload.
+    fs::write(latest.join(archive::DATABASE), b"damaged")?;
+    let reply = device.action("autoBackup")?;
+    assert_eq!(reply["backedUp"], true);
+    assert!(reply["warning"].is_string(), "{reply}");
+    archive::verify(&older)?;
+    assert_eq!(fs::read(latest.join(archive::DATABASE))?, b"damaged");
     Ok(())
 }

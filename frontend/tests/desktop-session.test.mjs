@@ -414,6 +414,12 @@ test('desktop: matching bytes cannot resolve an unconfirmed save or erase an int
   const restored=await lib.open('home','another')
   assert.equal(restored.recovery.text,lib.note.text)
   assert.deepEqual(restored.recovery.changes,move.toJSON())
+  assert.equal(restored.reviewTrace,false)
+  restored.edit(Text.of(['甲','甲']),ChangeSet.of({from:0,to:3,insert:'甲\n甲'},3))
+  restored.recovery=undefined
+  await restored.flush()
+  assert.equal(restored.dirty,true)
+  assert.deepEqual((await lib.open('home','another')).recovery.changes,move.toJSON())
 })
 
 test('desktop: confirming a lost receipt preserves an unreadable same-text edit trace for review',async t=>{
@@ -435,10 +441,63 @@ test('desktop: confirming a lost receipt preserves an unreadable same-text edit 
   assert.equal(reopened.recovery.text,lib.note.text)
   assert.equal(reopened.recovery.revision,2)
   assert.match(reopened.error,/轨迹/)
+  assert.equal(reopened.reviewTrace,true)
+  await reopened.flush()
+  await reopened.save()
   assert.deepEqual(lib.draft().changes,['损坏'])
   assert.equal(lib.writes.length,1)
   await reopened.discard()
+  assert.equal(reopened.reviewTrace,false)
   assert.equal(lib.draft(),undefined)
+})
+
+test('desktop: a decodable trace cannot discard a draft if replay would produce different bytes',async t=>{
+  const lib=setup(t,assert.fail)
+  const page=await lib.open()
+  edit(page,'暂存')
+  await page.flush()
+  lib.draft().text=lib.note.text
+  lib.draft().changes=[[2,'别处']]
+  const reopened=await lib.open()
+  assert.equal(reopened.reviewTrace,true)
+  assert.deepEqual(lib.draft().changes,[[2,'别处']])
+  lib.draft().changes=[[2,lib.note.text]]
+  assert.equal((await lib.open()).recovery,undefined)
+  assert.equal(lib.draft(),undefined)
+})
+
+test('desktop: delayed confirmation keeps a damaged tail but never replaces newer typing',async t=>{
+  let offline=true
+  const lib=setup(t,(cmd,request)=>{
+    if (cmd==='lookup_save' && !offline) return receipt(request)
+    if (cmd==='save_note') Object.assign(lib.note,{text:request.text,revision:request.base+1})
+    throw new Error('回执中断')
+  })
+  for (const more of [false,true]) {
+    offline=true
+    const page=await lib.open()
+    edit(page,'已提交'+page.revision)
+    await page.save()
+    lib.draft().tail=['破损']
+    const reopened=await lib.open()
+    assert.equal(reopened.pending,true)
+    edit(reopened,reopened.recovery.text)
+    reopened.recovery=undefined
+    await reopened.flush()
+    assert.deepEqual(lib.draft().tail,['破损'])
+    if (more) edit(reopened,'后续输入')
+    offline=false
+    await reopened.save()
+    assert.equal(reopened.pending,false)
+    assert.equal(reopened.reviewTrace,!more)
+    if (more) assert.equal(lib.draft().text,'后续输入')
+    else {
+      assert.deepEqual(lib.draft().changes,['破损'])
+      assert.ok((await lib.open()).reviewTrace)
+    }
+    await reopened.discard()
+  }
+  assert.equal(lib.writes.length,2)
 })
 
 test('desktop: a failed draft removal keeps the recovery choice and permits another attempt',async t=>{

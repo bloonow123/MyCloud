@@ -3,6 +3,7 @@
 use crate::files::{Checked, TEXT_LIMIT, checked, digest, images, sync_dir, valid_image_name};
 use crate::workspace::Workspace;
 use crate::{points, references, store};
+use pulldown_cmark::{Event, LinkType, Tag};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -431,6 +432,43 @@ fn span(text: &str, start: usize, end: usize) -> Checked<(usize, usize)> {
     Ok((first, pos))
 }
 
+type Uses<T> = Vec<(usize, T)>;
+
+fn reference_links(text: &str) -> Uses<Tag<'_>> {
+    references::markdown(text)
+        .filter_map(|(event, range)| match event {
+            Event::Start(
+                link @ Tag::Link {
+                    link_type: LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut,
+                    ..
+                },
+            ) => Some((range.start, link)),
+            _ => None,
+        })
+        .collect()
+}
+
+// Compare each resolved use at its new byte position. A later definition
+// can take over after a split even if the number of links stays the same.
+fn split_uses<T>(
+    uses: Uses<T>,
+    cut: std::ops::Range<usize>,
+    suffix_start: usize,
+) -> (Uses<T>, Uses<T>) {
+    let mut moved = Vec::new();
+    let mut retained = Vec::new();
+    for (at, target) in uses {
+        if cut.contains(&at) {
+            moved.push((at - cut.start, target));
+        } else if at >= cut.end {
+            retained.push((suffix_start + (at - cut.end), target));
+        } else {
+            retained.push((at, target));
+        }
+    }
+    (moved, retained)
+}
+
 fn extract(
     ws: &Workspace,
     id: &str,
@@ -467,19 +505,15 @@ fn extract(
 
     let mapping = references::extraction(&ws.db, id, &original, &updated, start, end)?;
     let targets = check_links(ws, id, &original, &updated, &child, child_id, start..end)?;
-    // Reference definitions may sit on either side of the cut. Compare
-    // occurrences on each output, shifting the suffix past the new link.
-    let mut moved = Vec::new();
-    let mut retained = Vec::new();
-    for (at, name) in references::image_uses(&original) {
-        if (first..last).contains(&at) {
-            moved.push((at - first, name));
-        } else if at >= last {
-            retained.push((updated.len() - (original.len() - at), name));
-        } else {
-            retained.push((at, name));
-        }
+    let suffix_start = updated.len() - (original.len() - last);
+    let (moved, retained) = split_uses(reference_links(&original), first..last, suffix_start);
+    if moved != reference_links(&child) || retained != reference_links(&updated) {
+        return Err(
+            "提取会改变引用式链接，请把链接和定义放在同一篇文章内，或先改用内联链接".into(),
+        );
     }
+    let (moved, retained) =
+        split_uses(references::image_uses(&original), first..last, suffix_start);
     if moved.iter().any(|(_, name)| name.is_none()) || moved != references::image_uses(&child) {
         return Err("章节含无法独立读取的图片，请检查图片路径和引用定义".into());
     }

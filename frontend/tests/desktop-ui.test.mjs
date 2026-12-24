@@ -824,6 +824,46 @@ test('desktop: cite at the cursor, create a grey destination and later light it 
   assert.doesNotMatch(await point.getAttribute('class'),/mc-grey/)
 })
 
+test('desktop: the origin can be cited explicitly, and a saved self-embed stops at one level',async t=>{
+  const {p,click,editor}=await captureWorkspace(t)
+  const id=await p.evaluate(()=>{
+    const id=crypto.randomUUID()
+    const binding={note:'a',title:'甲',state:'ok',revision:1,kind:'page',anchor:null,start:0,end:4}
+    window.fixturePoints.push(
+      {id,name:'全篇',description:'',binding,references:[],visits:null},
+      {id:crypto.randomUUID(),name:'全篇摘要',description:'',binding:null,references:[],visits:null})
+    const ipc=window.__TAURI_INTERNALS__,invoke=ipc.invoke
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='knowledge' && args.op==='preview'){
+        const page=await invoke('read_note',{id:args.args.id})
+        return {library:'test',...args.args,...binding,parts:[{text:page.text}]}
+      }
+      const result=await invoke(cmd,args)
+      if(cmd==='save_note'){
+        binding.revision=result.revision
+        binding.end=args.request.text.split('\n').length
+      }
+      return result
+    }
+    return id
+  })
+  await editor.press('Control+End')
+  await click('引用知识')
+  const dialog=p.getByRole('dialog',{name:'引用知识'})
+  assert.equal(await dialog.getByRole('option',{selected:true}).getAttribute('aria-label'),'引用终点：全篇摘要')
+  await dialog.getByLabel('引用终点',{exact:true}).fill('全篇')
+  const option=dialog.getByRole('option',{name:'引用终点：全篇（自引）',selected:true})
+  assert.equal(await option.count(),1)
+  assert.match(await option.innerText(),/自引/)
+  await click('动态嵌入')
+  await option.click()
+  await editor.press('Control+s')
+  await p.getByText('已保存到本机').waitFor()
+  assert.ok((await p.evaluate(()=>window.savedText)).includes('[全篇](mc:'+id+'/'+id+' "mc:embed")'))
+  await p.locator('.mc-embed-body').getByRole('button',{name:'全篇'}).waitFor()
+  assert.equal(await p.locator('.mc-embed-node').count(),1)
+})
+
 test('desktop: crossing ranges require an explicit origin, a single embedded level stays navigable after renaming',async t=>{
   const {p,click,editor}=await captureWorkspace(t)
   const [a,b,c]=await p.evaluate(()=>{
@@ -1108,4 +1148,36 @@ test('desktop: switching can stop waiting on a network check without disabling l
   await p.evaluate(()=>window.release())
   await p.waitForFunction(()=>window.newSettings)
   assert.equal(await p.getByText(/云端有变更/).count(),0)
+})
+
+test('desktop: a damaged same-text trace can be postponed across reopen or explicitly discarded',async t=>{
+  const {p,click}=await workspace(t)
+  await p.evaluate(async()=>{
+    const note=await window.__TAURI_INTERNALS__.invoke('read_note',{id:'a'})
+    await new Promise((resolve,reject)=>{
+      const open=indexedDB.open('mycloud-desktop',1)
+      open.onupgradeneeded=()=>open.result.createObjectStore('drafts')
+      open.onsuccess=()=>{
+        const tx=open.result.transaction('drafts','readwrite')
+        tx.objectStore('drafts').put({...note,changes:['损坏']},['test',note.id])
+        tx.oncomplete=()=>{open.result.close();resolve()}
+        tx.onabort=()=>reject(tx.error)
+      }
+      open.onerror=()=>reject(open.error)
+    })
+  })
+  await click('打开知识库')
+  await p.getByText('正文相同，编辑轨迹无法恢复').waitFor()
+  assert.equal(await p.getByRole('button',{name:'恢复草稿'}).count(),0)
+  await click('稍后核对')
+  await p.getByText('从侧栏打开已有笔记').waitFor()
+  await p.reload()
+  await click('打开知识库')
+  await click('保留正文，丢弃轨迹')
+  await p.getByText('已保存到本机').waitFor()
+  await p.reload()
+  await click('打开知识库')
+  await p.getByText('已保存到本机').waitFor()
+  assert.equal(await p.locator('.restore').count(),0)
+  assert.match(await p.locator('.cm-content:visible').innerText(),/原文/)
 })

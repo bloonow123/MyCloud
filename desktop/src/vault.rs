@@ -262,39 +262,23 @@ impl Backup {
 }
 
 fn backup(desktop: &Desktop, id: Option<&str>, automatic: bool) -> Checked<Value> {
+    if automatic && !backups::automatic_due(desktop, id)? {
+        return Ok(json!({}));
+    }
     let pending = current(desktop, id, |ws| {
         // A rescue copy needs the shared lineage, never the Git cache or checkpoint.
         let lineage: String = ws
             .db
             .query_row("SELECT lineage FROM vault", [], |row| row.get(0))?;
-        let cleanup = if automatic {
-            if !ws.db.query_row("SELECT automatic FROM vault", [], |row| {
-                row.get::<_, bool>(0)
-            })? || backups::covered(ws, &archive::content(&ws.db)?)?
-            {
-                return Ok(None);
-            }
-            Some(Settings::read(ws)?)
-        } else {
-            None
-        };
-        Backup::capture(ws, &lineage, timestamp(ws)?).map(|b| Some((b, cleanup)))
+        Backup::capture(ws, &lineage, timestamp(ws)?)
     })?;
-    let Some((pending, settings)) = pending else {
-        return Ok(json!({}));
-    };
     pending.sync_and_verify()?;
-    current(desktop, id, |ws| {
-        let kind = if automatic { Kind::Auto } else { Kind::Manual };
-        let mut result = pending.publish(ws, kind)?;
-        if let Some(settings) = settings
-            && result.get("warning").is_none()
-            && backups::trim(ws, kind, &settings).is_err()
-        {
-            result["warning"] = json!("本机备份已完成，但未能清理全部旧备份。")
-        }
-        Ok(result)
-    })
+    let kind = if automatic { Kind::Auto } else { Kind::Manual };
+    let mut result = current(desktop, id, |ws| pending.publish(ws, kind))?;
+    if automatic && result.get("warning").is_none() && backups::trim(desktop, id, kind).is_err() {
+        result["warning"] = json!("本机备份已完成，但未能清理全部旧备份。")
+    }
+    Ok(result)
 }
 
 // Database settings alone must never cause an arbitrary library received
@@ -326,7 +310,7 @@ fn status(ws: &Workspace, home: Option<&Path>) -> Checked<Value> {
         ws.db
             .query_row("SELECT automatic FROM vault", [], |r| r.get::<_, bool>(0))?
     );
-    status["lastBackup"] = json!(backups::list(ws)?.first().map(|e| &e.time));
+    status["lastBackup"] = json!(backups::latest_time(ws)?);
     // Damaged cloud state disables exchange, not local backups. Never reset or
     // acknowledge an unreadable outgoing batch in order to display the panel.
     match home.map(|path| Config::read(ws, path)).transpose() {
@@ -891,7 +875,7 @@ fn execute(
                     *incoming = None;
                     return Err("云端已有新变化，请重新检查差异".into());
                 }
-                current(desktop, id, |ws| {
+                let mut reply = current(desktop, id, |ws| {
                     let config = Config::read(ws, home)?;
                     if !config.enabled {
                         return Err("请先启用同步".into());
@@ -912,17 +896,14 @@ fn execute(
                     let version = Config::read(ws, home)?;
                     let changed = version.base.as_ref().ok_or("接收基线缺失")?.content
                         != archive::content(&ws.db)?;
-                    let mut reply = json!({"library":describe(ws)?,"backedUp":replace,"changed":changed,
+                    let reply = json!({"library":describe(ws)?,"backedUp":replace,"changed":changed,
                         "message":if changed{"已应用到本机，云端待上传。"}else{"已接收云端变更，原版本已在库旁备份。"}});
-                    if replace
-                        && Settings::read(ws)
-                            .and_then(|s| backups::trim(ws, Kind::Sync, &s))
-                            .is_err()
-                    {
-                        reply["warning"] = json!("本机已应用，但旧保护备份未全部清理。");
-                    }
                     Ok(reply)
-                })?
+                })?;
+                if reply["backedUp"] == true && backups::trim(desktop, id, Kind::Sync).is_err() {
+                    reply["warning"] = json!("本机已应用，但旧保护备份未全部清理。");
+                }
+                reply
             } else {
                 current(desktop, id, |ws| {
                     if request.action == "diff" {

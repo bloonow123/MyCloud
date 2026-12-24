@@ -110,8 +110,22 @@ function reason(error:unknown) {
 
 const retryHint='未找到凭据。重试只会提交上次保存的内容，后续输入仍需另存。'
 const storageWarning='无法更新本机草稿，未保存的输入可能只在内存中，请勿直接退出。'
+const traceWarning='正文与草稿相同，但无法核实编辑轨迹。'
 
-// Unreadable edits may still represent a move, even if the text matches.
+// Identical text can still move a binding. Check that a decoded trace can
+// actually reproduce those bytes before treating it as a no-op or a move.
+function draftTrace(raw:unknown,text:string,base:string) {
+  const trace=loadChanges(raw,text.length)
+  if (!trace || text!==base) return trace
+  if (trace.length!==base.length) return
+  const doc=Text.of(base.split('\n'))
+  try {
+    if (trace.apply(doc).eq(doc)) return trace
+  } catch {
+    // Keep the raw draft for review, just like an unreadable JSON trace.
+  }
+}
+
 function unchangedTrace(raw:unknown, trace:ChangeSet|undefined) {
   return raw===undefined || (trace!==undefined && !shifted(trace))
 }
@@ -138,7 +152,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
         try { await drafts(library,id,recovery) } catch { warning=storageWarning }
       } else if (result) {
         const receipt=result
-        const after=loadChanges(recovery.tail,recovery.text.length)
+        const after=draftTrace(recovery.tail,recovery.text,pending.value.request.text)
         recovery=recovery.text===pending.value.request.text && unchangedTrace(recovery.tail,after) ? undefined
           : {...recovery,revision:receipt.revision,pending:undefined,changes:recovery.tail,tail:undefined}
         pending.value=undefined
@@ -158,21 +172,32 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
   saved.text=saved.text.replace(/\r\n?/g,'\n')
   let changes:ChangeSet|undefined=ChangeSet.empty(saved.text.length)
   let tail:ChangeSet|undefined
-  const trace=recovery && loadChanges(recovery.changes,recovery.text.length)
+  const trace=recovery && draftTrace(recovery.changes,recovery.text,saved.text)
   const restored=recovery?.revision===saved.revision ? trace : undefined
   if (recovery?.changes!==undefined && !trace && !warning) warning='草稿编辑轨迹损坏，恢复后请核对引用位置。'
   // A byte-identical copy is not a draft unless it still carries a request
   // or a moved (or unreadable) edit trace. Don't hide a slot until its
   // removal succeeds: it also guards remote reception and page organization.
-  if (readable && recovery && !pending.value && recovery.text===saved.text && unchangedTrace(recovery.changes,trace)) {
-    try {
-      await drafts(library,id,null)
-      recovery=undefined
-    } catch {
-      warning='无法清除重复的本机草稿，请重试。'
+  let reviewTrace=false
+  if (readable && recovery && !pending.value && recovery.text===saved.text) {
+    if (unchangedTrace(recovery.changes,trace)) {
+      try {
+        await drafts(library,id,null)
+        recovery=undefined
+      } catch {
+        warning='无法清除重复的本机草稿，请重试。'
+      }
+    } else if (!restored) {
+      // Dispatching identical bytes without their trace would make flush()
+      // erase the only evidence of a move. Require an explicit choice.
+      reviewTrace=true
+      warning=traceWarning
     }
   }
   let baseline:Text|undefined
+  // A failed startup lookup leaves two possible baselines. Preserve unreadable
+  // same-text evidence until we know which one the next lookup confirms.
+  let rawChanges:unknown, rawTail:unknown
   const current=shallowRef<Text>()
   let serialized:string|undefined
   let timer:number|undefined
@@ -185,7 +210,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     get text(){ return current.value ? (serialized ??= current.value.toString()) : saved.text },
     get pending(){ return !!pending.value },
     dirty:false, writing:false, draftSaved:false, error:warning,
-    retry,recovery,
+    retry,recovery,reviewTrace,
     impact:undefined as Impact|undefined,
     edit, save, flush, discard, bindingRange,
   })
@@ -215,7 +240,13 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     // Restoring replaces the whole buffer in the view, not in the original edit trace.
     if (page.recovery) {
       changes=restored
-      tail=loadChanges(page.recovery.tail,doc.length)
+      if (pending.value?.request) {
+        const draft=page.recovery
+        const sent=pending.value.request.text
+        tail=draftTrace(draft.tail,draft.text,sent)
+        if (!trace && draft.text===saved.text) rawChanges=draft.changes
+        if (!tail && draft.text===sent) rawTail=draft.tail
+      }
     } else {
       changes=delta ? changes?.compose(delta) : undefined
       tail=delta ? tail?.compose(delta) : undefined
@@ -252,7 +283,19 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     const note=snapshot()
     page.dirty=!!pending.value || note.text!==saved.text || shifted(changes)
     if (!page.dirty) changes=ChangeSet.empty(saved.text.length)
-    const buffer=page.dirty ? {...note,pending:pending.value,changes:changes?.toJSON(),tail:tail?.toJSON()} : null
+    let buffer:Draft|null=page.dirty ? {...note,pending:pending.value,changes:changes?.toJSON(),tail:tail?.toJSON()} : null
+    if (pending.value && buffer) {
+      if (rawChanges!==undefined && note.text===saved.text) buffer.changes=rawChanges
+      if (rawTail!==undefined && note.text===pending.value.request.text) buffer.tail=rawTail
+    } else {
+      if (!buffer && rawChanges!==undefined) {
+        buffer={...note,changes:rawChanges}
+        page.recovery=buffer
+        page.reviewTrace=true
+        page.error=traceWarning
+      }
+      rawChanges=rawTail=undefined
+    }
     const write=persist(buffer)
     try {
       await write
@@ -294,6 +337,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     tail=undefined
     page.impact=undefined
     page.recovery=undefined
+    page.reviewTrace=false
     page.assets=saved.assets.slice()
     page.dirty=false
     page.draftSaved=false
@@ -359,6 +403,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
       // very revision we confirm now. Its post-submit edits are still valid.
       if (receipt.revision===saved.revision && request.text===saved.text) {
         changes=tail
+        rawChanges=rawTail
       }
       tail=undefined
       pending.value=undefined

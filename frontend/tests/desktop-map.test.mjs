@@ -82,14 +82,15 @@ async function recordCurves(canvas) {
   })
 }
 
-async function checkHover(canvas,position) {
+async function checkHover(canvas,position,selectionOnly=false) {
   const before=await canvas.evaluate(el=>el.curves)
   await canvas.hover({position})
   const after=await canvas.evaluate(el=>new Promise(resolve=>requestAnimationFrame(()=>resolve(el.curves))))
   const keys=Object.keys(before)
   assert.ok(keys.every(k=>k in after))
   assert.ok(keys.some(k=>before[k]!==after[k]))
-  assert.ok(keys.some(k=>before[k]===after[k]))
+  if (selectionOnly) assert.ok(Object.keys(after).length>keys.length)
+  else assert.ok(keys.some(k=>before[k]===after[k]))
 }
 
 test('map: hovering a point highlights its citations without removing the other visible curves',async t=>{
@@ -103,6 +104,28 @@ test('map: hovering a point highlights its citations without removing the other 
   await mapSettled(p,'point')
   const box=await canvas.boundingBox()
   await checkHover(canvas,{x:box.width/2,y:(box.height-44)/2})
+})
+
+test('map: hovering a second point preserves offscreen and density-filtered citations',async t=>{
+  const {p,click,canvas}=await openMap(t)
+  await p.setViewportSize({width:2660,height:1560})
+  await recordCurves(canvas)
+  await click('查看知识点：线性张成 · 4')
+  await mapSettled(p,'point')
+  const {labels,curves,width,height}=await canvas.evaluate(el=>({
+    labels:el.labels,curves:Object.keys(el.curves),width:el.clientWidth,height:el.clientHeight,
+  }))
+  // In the dense view only point 4's three links should show, including a distant island.
+  const points=Object.entries(labels).filter(([name])=>name.includes(' · '))
+  assert.ok(points.length>120)
+  assert.equal(curves.length,3)
+  assert.ok(curves.some(key=>{
+    const [,,x,y]=key.split(',').map(Number)
+    return x < -130 || x > width+130 || y < -94 || y > height+94
+  }))
+  const [,{x,y}]=points.find(([name,{x,y}])=>!name.endsWith(' · 4') &&
+    x>50 && x<width-50 && y>65 && y<height-65)
+  await checkHover(canvas,{x,y:y-20},true)
 })
 
 test('map: hovering a direct point at the direction layer keeps the unrelated citation visible',async t=>{

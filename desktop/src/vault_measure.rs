@@ -194,15 +194,7 @@ fn fetch(root: &Path, probe: &Path, label: &str) -> Checked<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "isolated v10 snapshot and Git measurements"]
-fn archive_and_handoff() -> Checked<()> {
-    let root = tempdir()?;
-    let dir = root.path();
-    let mut a = Device::new(&dir.join("A"))?;
-    a.open_scratch(&folder(dir, "sample")?)?;
-    current(&a.app, a.id().as_deref(), seed)?;
-
+fn measure_backup(a: &Device, automatic: bool) -> Checked<()> {
     let (done, rx) = mpsc::channel::<()>();
     let app = &a.app;
     let id = a.id();
@@ -220,14 +212,53 @@ fn archive_and_handoff() -> Checked<()> {
             max
         });
         let start = Instant::now();
-        let result = backup(app, id.as_deref(), false);
+        let result = backup(app, id.as_deref(), automatic);
         let elapsed = start.elapsed();
         done.send(()).unwrap();
         let wait = probe.join().unwrap();
-        result?;
-        eprintln!("backup={elapsed:?} sampled_max_writer_wait={wait:?}");
+        let status = result?;
+        assert!(status.get("warning").is_none(), "{status}");
+        eprintln!(
+            "published={} backup={elapsed:?} sampled_max_writer_wait={wait:?}",
+            status["backedUp"] == true
+        );
         Ok(())
-    })?;
+    })
+}
+
+#[test]
+#[ignore = "isolated automatic backup and retention measurements"]
+fn automatic_retention() -> Checked<()> {
+    let root = tempdir()?;
+    let mut a = Device::new(&root.path().join("A"))?;
+    a.open_scratch(&folder(root.path(), "sample")?)?;
+    current(&a.app, a.id().as_deref(), seed)?;
+    a.command(
+        json!({"action":"settings","backupMinutes":30,"keepAuto":5,"keepSync":3,
+        "cleanup":true,"upload":"exit","uploadMinutes":60}),
+        &[],
+    )?;
+    a.command(json!({"action":"automatic","enabled":true}), &[])?;
+    for seq in 0..7 {
+        if seq != 1 {
+            edit(&a, 1_000_000 + seq, false)?;
+        }
+        measure_backup(&a, true)?;
+    }
+    assert_eq!(a.action("backups")?["backups"].as_array().unwrap().len(), 5);
+    Ok(())
+}
+
+#[test]
+#[ignore = "isolated v10 snapshot and Git measurements"]
+fn archive_and_handoff() -> Checked<()> {
+    let root = tempdir()?;
+    let dir = root.path();
+    let mut a = Device::new(&dir.join("A"))?;
+    a.open_scratch(&folder(dir, "sample")?)?;
+    current(&a.app, a.id().as_deref(), seed)?;
+
+    measure_backup(&a, false)?;
 
     let snap = dir
         .join("sample.backups")

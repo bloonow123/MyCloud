@@ -124,7 +124,7 @@ fn only_an_acknowledged_save_of_the_same_page_is_released_on_commit() -> Checked
     next.request_id = SECOND.into();
     next.release = Some(REQUEST.into());
     let verified = next.validate(&ws.id)?;
-    ws.prepare(&next, &verified)?.rollback()?;
+    drop(ws.prepare(&next, &verified)?);
     assert!(matches!(
         ws.lookup(&edit(&ws, "第一稿"))?,
         SaveLookup::Found(_)
@@ -216,9 +216,10 @@ fn unpublished_images_do_not_change_the_page_before_commit() -> Checked<()> {
     let request = illustrated(&ws);
     let verified = request.validate(&ws.id)?;
     let target = ws.root.join("assets").join(&request.assets[0].name);
-    let tx = ws.prepare(&request, &verified)?;
-    assert_eq!(document_at(&tx, "scratch")?.1, request.text);
-    tx.rollback()?;
+    let prepared = ws.prepare(&request, &verified)?;
+    assert_eq!(document_at(&prepared.tx, "scratch")?.1, request.text);
+    drop(prepared);
+    assert_eq!(fs::read_dir(ws.root.join("assets"))?.count(), 0);
     drop(ws);
     let mut ws = Workspace::open(dir.path(), None)?;
     assert_eq!(ws.lookup(&request)?, SaveLookup::Missing);
@@ -227,6 +228,56 @@ fn unpublished_images_do_not_change_the_page_before_commit() -> Checked<()> {
     assert!(!target.exists());
     ws.save(request).unwrap();
     assert_eq!(fs::read(target)?, b"GIF89a-test");
+    Ok(())
+}
+
+#[test]
+fn a_rejected_second_image_removes_both_uncommitted_stages() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
+    let mut request = illustrated(&ws);
+    let bytes = b"GIF89a-second";
+    let name = format!("{}.gif", digest(bytes));
+    request
+        .text
+        .push_str(&format!("\n\n![second](assets/{name})"));
+    request.assets.push(Asset {
+        name,
+        data: STANDARD.encode(bytes),
+    });
+    ws.db.execute_batch(
+        "CREATE TEMP TRIGGER reject_second BEFORE INSERT ON assets
+         WHEN EXISTS(SELECT 1 FROM assets)
+         BEGIN SELECT RAISE(ABORT,'second image'); END;",
+    )?;
+    let error = ws.save(request).unwrap_err();
+    assert_eq!(error.kind, "rejected");
+    assert_eq!(fs::read_dir(ws.root.join("assets"))?.count(), 0);
+    assert_eq!(document(&ws, "scratch")?, (1, String::new()));
+    assert_eq!(
+        ws.db
+            .query_row("SELECT count(*) FROM assets", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn stage_cleanup_preserves_replacements_and_names_it_did_not_create() -> Checked<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join(".stage");
+    let moved = dir.path().join(".moved");
+    let occupied = dir.path().join(".occupied");
+    fs::write(&occupied, b"existing")?;
+    let mut stages = StagedImages::default();
+    stages.write(path.clone(), b"created")?;
+    fs::rename(&path, &moved)?;
+    fs::write(&path, b"replacement")?;
+    assert!(stages.write(occupied.clone(), b"other").is_err());
+    drop(stages);
+    assert_eq!(fs::read(path)?, b"replacement");
+    assert_eq!(fs::read(moved)?, b"created");
+    assert_eq!(fs::read(occupied)?, b"existing");
     Ok(())
 }
 
@@ -308,7 +359,7 @@ fn text_and_reference_updates_are_atomic_and_replay_once() -> Checked<()> {
         {"from":0,"to":0,"insert":"标题\n"}
     ]))?);
     let verified = req.validate(&ws.id)?;
-    ws.prepare(&req, &verified)?.rollback()?;
+    drop(ws.prepare(&req, &verified)?);
     assert_eq!(ws.read("scratch")?.text, "原文");
     assert_eq!(ws.lookup(&req)?, SaveLookup::Missing);
     assert_eq!(references::query(&ws, "preview", &target)?["start"], 0);
