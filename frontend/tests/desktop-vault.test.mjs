@@ -428,3 +428,40 @@ test('desktop vault: an unknown in-flight push does not start another exit reque
   assert.deepEqual(actions(),['status','check','sync','status'])
   assert.notEqual(vault.badge.value,'已同步')
 })
+
+test('desktop vault: exit waits for the current backup before uploading the last save',async t=>{
+  const backup=Promise.withResolvers()
+  const status={...linked,automatic:true,upload:'timed',uploadMinutes:1}
+  let started=false
+  const {vault,advance,actions}=setup(t,({action})=>{
+    if (action==='autoBackup' && started) return backup.promise
+    return {status}
+  })
+  await vault.attach()
+  started=true
+  await advance(60_000)
+  vault.committed()
+  const leaving=vault.finish()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(vault.action.value,'autoBackup')
+  assert.deepEqual(actions(),['status','autoBackup','check','autoBackup'])
+  backup.resolve({status,backedUp:true})
+  assert.equal(await leaving,false)
+  assert.deepEqual(actions(),['status','autoBackup','check','autoBackup','sync'])
+  assert.equal(vault.badge.value,'已同步')
+})
+
+test('desktop vault: a failed startup backup does not skip or race the exit upload',async t=>{
+  const backup=Promise.withResolvers()
+  const status={...linked,automatic:true}
+  const {vault,actions}=setup(t,({action})=>action==='autoBackup'?backup.promise:{status})
+  const opening=vault.attach()
+  await new Promise(resolve=>setImmediate(resolve))
+  vault.committed()
+  const leaving=vault.finish()
+  backup.reject('空间不足')
+  await opening
+  assert.equal(await leaving,false)
+  assert.deepEqual(actions(),['status','autoBackup','sync'])
+  assert.match(vault.error.value,/空间不足/)
+})

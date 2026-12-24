@@ -133,6 +133,33 @@ fn orphan_branch_round_trip_and_simultaneous_publication() -> Checked<()> {
     remote.git(&["update-ref", "-d", "refs/heads/knowledge", &left], &[])?;
     assert!(b.push(&right, Some(&first)).is_err());
     assert!(b.fetch()?.is_none());
+
+    // Restore the parent on the test remote and publish its other child.
+    // A must observe this fork on the first fetch without changing the remote.
+    remote.git(&["update-ref", "refs/heads/knowledge", &first], &[])?;
+    b.push(&right, Some(&first))?;
+    assert_eq!(a.fetch()?.as_deref(), Some(right.as_str()));
+    assert!(!a.ancestor(&left, &right)?);
+    assert_eq!(a.history(&right)?, [right.clone(), first]);
+    assert_eq!(a.head()?, Some(right));
+    Ok(())
+}
+
+#[test]
+fn payload_failure_takes_precedence_over_a_broken_input_pipe() -> Checked<()> {
+    let dir = tempdir()?;
+    let git = station(dir.path(), "cache")?;
+    // Single-blob mode exits without consuming stdin. A batch-sized request
+    // then fails in the writer even while the reader rejects the bad payload.
+    let blob = git.git(&["hash-object", "-w", "--stdin"], b"not a block manifest")?;
+    let input = blob.repeat(50_000);
+    let error = git.run(
+        &git.cache,
+        &["cat-file", "blob", blob.trim()],
+        input.as_bytes(),
+        |output| serde_json::from_reader::<_, Blocks>(output).map_err(|_| INVALID.into()),
+    );
+    assert_eq!(error.err().unwrap().to_string(), INVALID);
     Ok(())
 }
 

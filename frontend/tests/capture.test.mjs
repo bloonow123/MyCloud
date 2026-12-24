@@ -127,7 +127,7 @@ test('capture: blank selection returns blank flag and heading names sanitize con
   const blank = resolveCapture(sampleSource, '相对论', selectLines(sampleSource, 3, 4), anchor)
   assert.deepEqual(blank, { blank: true })
 
-  const longHeading = '# ' + '甲'.repeat(130) + '\t\u0007'
+  const longHeading = '# ' + '甲'.repeat(119) + '🙂末尾\t\u0007'
   const res = resolveCapture(
     { id: 'note-3', revision: 1, text: longHeading + '\n正文\n补充', choices: [] },
     '标题',
@@ -135,6 +135,6 @@ test('capture: blank selection returns blank flag and heading names sanitize con
     anchor,
   )
   assert.equal('blank' in res, false)
-  assert.equal([...res.name].length, 120)
+  assert.equal(res.name, '甲'.repeat(119) + '🙂')
   assert.equal(/[\x00-\x1f\x7f]/.test(res.name), false)
 })

@@ -4,7 +4,7 @@ import type { PointSeed } from './PointDialog.vue'
 export type CaptureChoice = { kind: 'section' | 'element'; label: string; start: number; end: number }
 export type CaptureSource = { id: string; revision: number; text: string; choices: CaptureChoice[] }
 
-function cleanName(raw: string, fallback: string) {
+export function cleanName(raw: string, fallback: string) {
   const text = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
   return [...text].slice(0, 120).join('') || fallback
 }

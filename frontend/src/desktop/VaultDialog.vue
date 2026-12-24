@@ -45,6 +45,9 @@ function dismiss() {
 function closed() {
   if (modal.value?.open) return
   visible.value=comparing.value=manage.value=false
+  // Dismiss only this dialog's command error, not a failed background
+  // backup, pending hand-off, or an error reported after the dialog closed.
+  if (!running.value && !props.vault.unverified.value) commandError.value=''
   props.vault.diff.value=undefined
 }
 

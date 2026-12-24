@@ -212,7 +212,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     dirty:false, writing:false, draftSaved:false, error:warning,
     retry,recovery,reviewTrace,
     impact:undefined as Impact|undefined,
-    edit, save, flush, discard, bindingRange,
+    edit, restore, save, flush, discard, bindingRange,
   })
 
   // Preview one-based inclusive lines for both the margin and the citation
@@ -233,24 +233,33 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     return {first:doc.lineAt(from).number,last:doc.lineAt(to).number}
   }
 
+  // A full-buffer replacement is not a user edit. In particular, replacing
+  // empty text with empty text emits no change, but may still restore a tail.
+  function restore(replace:(text:string)=>Text) {
+    const draft=page.recovery
+    if (!draft || page.reviewTrace) return
+    // Inline images are resolved while the editor installs the draft.
+    for (const item of draft.assets) if (!page.assets.some(a=>a.name===item.name)) page.assets.push(item)
+    current.value=replace(draft.text)
+    serialized=undefined
+    changes=restored
+    if (pending.value?.request) {
+      const sent=pending.value.request.text
+      tail=draftTrace(draft.tail,draft.text,sent)
+      if (!trace && draft.text===saved.text) rawChanges=draft.changes
+      if (!tail && draft.text===sent) rawTail=draft.tail
+    }
+    page.recovery=undefined
+    return flush()
+  }
+
   // Keep CodeMirror's immutable document until a draft or Ctrl+S needs bytes.
   function edit(doc:Text, delta:ChangeSet, image?:Asset) {
+    if (page.recovery) return
     current.value=doc
     serialized=undefined
-    // Restoring replaces the whole buffer in the view, not in the original edit trace.
-    if (page.recovery) {
-      changes=restored
-      if (pending.value?.request) {
-        const draft=page.recovery
-        const sent=pending.value.request.text
-        tail=draftTrace(draft.tail,draft.text,sent)
-        if (!trace && draft.text===saved.text) rawChanges=draft.changes
-        if (!tail && draft.text===sent) rawTail=draft.tail
-      }
-    } else {
-      changes=delta ? changes?.compose(delta) : undefined
-      tail=delta ? tail?.compose(delta) : undefined
-    }
+    changes=delta ? changes?.compose(delta) : undefined
+    tail=delta ? tail?.compose(delta) : undefined
     page.impact=undefined
     if (image && !page.assets.some(item=>item.name===image.name)) page.assets.push(image)
     page.dirty=true

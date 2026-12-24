@@ -14,14 +14,15 @@ export type KnowledgePoint = {
   visits:{firstAt:string; lastAt:string; count:number; seconds:number}|null
 }
 export type PointDraft = Pick<KnowledgePoint,'id'|'name'|'description'|'binding'>
+type Detaching = {note:string; revision:number; lines:number[]}
 export type PointChange =
-  | Omit<PointDraft,'binding'> & {action:'put'; binding:Omit<Binding,'title'|'state'>|null}
+  | Omit<PointDraft,'binding'> & {action:'put'; binding:Omit<Binding,'title'|'state'>|null; detaching?:Detaching}
   | {action:'merge'; id:string; target:string; token:string}
 
-export function putPoint({id,name,description,binding}:PointDraft):PointChange {
+export function putPoint({id,name,description,binding}:PointDraft,detaching?:Detaching):PointChange {
   const evidence=binding && {note:binding.note,anchor:binding.anchor,revision:binding.revision,
     kind:binding.kind,start:binding.start,end:binding.end}
-  return {action:'put',id,name:name.trim(),description:description.trim(),binding:evidence}
+  return {action:'put',id,name:name.trim(),description:description.trim(),binding:evidence,detaching}
 }
 
 export type MergePreview = {

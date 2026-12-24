@@ -34,6 +34,27 @@ fn write(ws: &mut Workspace, n: u128, note: &str, text: &str) -> Checked<()> {
 }
 
 #[test]
+fn point_receipt_dispatch_reconnects_before_recovery() -> Checked<()> {
+    let dir = tempdir()?;
+    let ws = Workspace::create(dir.path())?;
+    let library = ws.id.clone();
+    let request = point(&ws, 1, "待核知识", Value::Null);
+    let state = crate::Desktop::default();
+    *state.active()? = Some(ws);
+    let receipt = crate::dispatch_knowledge(&state, &library, "points.change", &request)?;
+    assert_eq!(receipt["id"], id(1));
+
+    // Simulate an unusable handle after commit without altering the real file.
+    state.active()?.as_mut().unwrap().db = Connection::open_in_memory()?;
+    assert!(crate::dispatch_knowledge(&state, &library, "points.list", &json!({})).is_err());
+    assert_eq!(
+        crate::dispatch_knowledge(&state, &library, "points.lookup", &request)?,
+        receipt
+    );
+    Ok(())
+}
+
+#[test]
 fn release_one_point_receipt_without_invalidating_an_unacknowledged_operation() -> Checked<()> {
     let dir = tempdir()?;
     let mut ws = Workspace::create(dir.path())?;
@@ -335,5 +356,45 @@ fn cyclic_embeds_convert_to_links_without_hidden_or_duplicate_origins() -> Check
     assert_eq!(query(&mut ws, "points.change", &rename)?["id"], id(2));
     assert_eq!(document(&ws, "welcome")?.1, text);
     assert_eq!(load(&ws)?.points[0].references[0].target, id(2));
+    Ok(())
+}
+
+#[test]
+fn changing_a_binding_checks_only_origins_that_will_detach_and_their_note_revision() -> Checked<()>
+{
+    let dir = tempdir()?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["welcome"])?;
+    add(&mut ws, 1, "起点", whole("welcome", 1))?;
+    add(&mut ws, 2, "终点", Value::Null)?;
+    let link = format!("[终点](mc:{}/{})", id(1), id(2));
+    let text = format!("{link}\n{link} {link}");
+    write(&mut ws, 201, "welcome", &text)?;
+    let mut range = local("d", 0, 1);
+    range["note"] = json!("welcome");
+    let mut narrow = point(&ws, 1, "起点", range);
+    narrow["requestId"] = json!(id(202));
+    assert!(query(&mut ws, "points.change", &narrow)?["rejected"].is_string());
+    assert!(!ws.db.prepare("SELECT 1 FROM anchors")?.exists([])?);
+    narrow["detaching"] = json!({"note":"welcome","revision":2,"lines":[1,1]});
+    let receipt = query(&mut ws, "points.change", &narrow)?;
+    assert_eq!(receipt["id"], id(1));
+    assert_eq!(query(&mut ws, "points.lookup", &narrow)?, receipt);
+    assert_eq!(load(&ws)?.detached.len(), 2);
+
+    let mut unbind = point(&ws, 1, "起点", Value::Null);
+    unbind["requestId"] = json!(id(203));
+    unbind["detaching"] = json!({"note":"welcome","revision":2,"lines":[0]});
+    let extra = "\n尾注";
+    let pos = text.encode_utf16().count();
+    let request = json!({"library":ws.id,"id":"welcome","base":2,"assets":[],
+        "requestId":id(204),"text":format!("{text}{extra}"),
+        "edits":[{"from":pos,"to":pos,"insert":extra}]});
+    ws.save(serde_json::from_value(request)?).unwrap();
+    assert!(query(&mut ws, "points.change", &unbind)?["rejected"].is_string());
+    assert_eq!(load(&ws)?.detached.len(), 2);
+    unbind["detaching"]["revision"] = json!(3);
+    assert_eq!(query(&mut ws, "points.change", &unbind)?["id"], id(1));
+    assert_eq!(load(&ws)?.detached.len(), 3);
+    assert_eq!(document(&ws, "welcome")?.1, format!("{text}{extra}"));
     Ok(())
 }

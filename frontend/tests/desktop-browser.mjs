@@ -40,8 +40,11 @@ export async function workspace(t,{extraPage=false,atlas=false}={}) {
     const binding={note:'b',title:'乙',kind:'page',revision:1,anchor:null,start:0,end:3,state:'ok'}
     const point={id:'n',name:'精度',description:'',visits:null,binding,references:[]}
     window.__TAURI_INTERNALS__={
-      metadata:{currentWindow:{label:'main'}},transformCallback:()=>1,
+      metadata:{currentWindow:{label:'main'}},transformCallback:handler=>handler,
       async invoke(cmd,args){
+        if(cmd==='plugin:event|listen' && args.event==='tauri://close-requested') {
+          window.requestClose=()=>args.handler({event:args.event,id:1})
+        }
         if(cmd.startsWith('plugin:')) return 1
         if(cmd==='current_library') return null
         if(cmd==='select_library' && args.action==='open') return {id:library,name:'样例库',pages,treeVersion:1}

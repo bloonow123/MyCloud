@@ -325,8 +325,12 @@ impl Station {
                 .join()
                 .map_err(|_| GIT_FAILED)?
                 .ok_or("Git 操作超时或中断，请联网后核对")?;
-            writer.join().map_err(|_| GIT_FAILED)??;
-            Ok((code, value?))
+            // Rejecting a bad payload closes stdout early and can break the
+            // input pipe. Join both workers without hiding the validation error.
+            let sent = writer.join().map_err(|_| GIT_FAILED)?;
+            let value = value?;
+            sent?;
+            Ok((code, value))
         })
     }
 
@@ -385,6 +389,8 @@ impl Station {
             &[],
         )?;
         if missing != 0 {
+            // Only this local observation may move sideways. Sync must still
+            // check ancestry against its own checkpoint before accepting it.
             self.git(
                 &[
                     "fetch",
@@ -394,7 +400,7 @@ impl Station {
                     "--no-recurse-submodules",
                     "--no-auto-maintenance",
                     &self.url,
-                    &format!("{}:refs/mycloud/fetched", self.reference),
+                    &format!("+{}:refs/mycloud/fetched", self.reference),
                 ],
                 &[],
             )?;

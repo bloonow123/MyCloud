@@ -246,6 +246,47 @@ test('desktop: lost receipt and further typing survive reload without republishi
   assert.equal(next.text,'已经提交，继续写')
 })
 
+test('desktop: retrying a pending save keeps a restored empty draft and its deletion trace',async t=>{
+  const {p,click}=await workspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    const note={id:'a',text:'',revision:1,assets:[]}
+    window.writes=[]
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='read_note') return {...note}
+      if(cmd==='lookup_save') return null
+      if(cmd!=='save_note') return invoke(cmd,args)
+      window.writes.push(args.request)
+      if(window.writes.length===1) throw new Error('回执中断')
+      const {library,id,requestId,text,base}=args.request
+      Object.assign(note,{text,revision:base+1})
+      return {library,id,requestId,revision:note.revision}
+    }
+  })
+  await click('打开知识库')
+  const editor=p.locator('.cm-content:visible')
+  await editor.press('A')
+  await editor.press('Control+s')
+  await p.getByRole('button',{name:'核对保存'}).waitFor()
+  await editor.press('Backspace')
+  await click('关闭：甲')
+  await click('保留草稿')
+  await p.locator('.node').getByText('甲',{exact:true}).click()
+  await click('恢复草稿')
+  await click('重试原保存')
+  await p.locator('.stat').filter({hasText:'修订 2'}).waitFor()
+  await p.locator('.status').filter({hasText:'草稿已保留'}).waitFor()
+  await editor.locator('.cm-placeholder').waitFor()
+  await editor.press('Control+s')
+  await p.locator('.stat').filter({hasText:'修订 3'}).waitFor()
+  const [first,retry,cleared]=await p.evaluate(()=>window.writes)
+  assert.equal(first.text,'A')
+  assert.deepEqual(retry,first)
+  assert.equal(cleared.base,2)
+  assert.equal(cleared.text,'')
+  assert.deepEqual(cleared.edits,[{from:0,to:1,insert:''}])
+})
+
 test('desktop: stale search results cannot replace the latest hit or the original unsaved tab',async t=>{
   const {p,click}=await workspace(t)
   await p.evaluate(()=>{
@@ -1180,4 +1221,131 @@ test('desktop: a damaged same-text trace can be postponed across reopen or expli
   await p.getByText('已保存到本机').waitFor()
   assert.equal(await p.locator('.restore').count(),0)
   assert.match(await p.locator('.cm-content:visible').innerText(),/原文/)
+})
+
+test('desktop: the close prompt defers periodic backup and saves before the exit upload',async t=>{
+  const {p,click}=await workspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke, interval=window.setInterval
+    window.setInterval=(fn,ms,...args)=>{
+      if(ms!==60000) return interval(fn,ms,...args)
+      window.tick=fn
+      return 0
+    }
+    window.calls=[]
+    ipc.invoke=async(cmd,args)=>{
+      if (cmd==='vault') {
+        window.calls.push(args.request.action)
+        return {status:{enabled:true,automatic:true,backupMinutes:1,upload:'exit',base:'A'}}
+      }
+      if (cmd==='save_note') {
+        const {library,id,requestId,base}=args.request
+        window.calls.push('save')
+        return {library,id,requestId,revision:base+1}
+      }
+      if (cmd==='plugin:window|destroy') return window.calls.push('destroy')
+      return invoke(cmd,args)
+    }
+  })
+  await click('打开知识库')
+  await p.getByLabel('查看整库同步状态').filter({hasText:'已同步'}).waitFor()
+  await p.locator('.cm-content:visible').press('A')
+  await p.evaluate(()=>window.requestClose())
+  await p.getByRole('button',{name:'保存并退出'}).waitFor()
+  await p.evaluate(()=>window.tick())
+  await click('保存并退出')
+  await p.waitForFunction(()=>window.calls.includes('destroy'))
+  assert.deepEqual(await p.evaluate(()=>window.calls),['status','autoBackup','check','save','sync','destroy'])
+})
+
+test('desktop: repairing a shared embed immediately updates the knowledge sidebar',async t=>{
+  const {p,click}=await workspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__,invoke=ipc.invoke
+    const anchor='a'.repeat(32)
+    const text='# 甲\n\n内容\n\n# 乙\n\n[共用](a.md#mc-'+anchor+' "mc:embed")'
+    let state='missing'
+    ipc.invoke=async(cmd,args)=>{
+      const binding={note:'a',title:'甲',anchor,revision:1,kind:'range',start:0,end:3,state}
+      if(cmd==='read_note') return {id:'a',revision:1,assets:[],text}
+      if(cmd==='knowledge'){
+        const lib={library:'test'}
+        if(args.op==='targets') return {...lib,id:'a',revision:1,text,choices:[{kind:'section',start:0,end:3,label:'甲'}]}
+        if(args.op==='points.list') return {...lib,version:1,redirects:{},detached:[],
+          points:[{id:'p',name:'共用位置',description:'',binding,references:[]}]}
+        if(args.op==='preview') return {...lib,...binding,id:'a',parts:[]}
+        if(args.op==='anchors' && args.args.repair && args.args.anchor===anchor && args.args.kind==='section') {
+          state='ok'
+          return {...lib,...binding,id:'a',state}
+        }
+      }
+      return invoke(cmd,args)
+    }
+  })
+  await click('打开知识库')
+  const point=p.locator('.page-points button',{hasText:'共用位置'})
+  await point.filter({hasText:'待定位'}).waitFor()
+  await click('重新定位')
+  await p.getByLabel('引用范围').selectOption('section')
+  await click('确认重新定位')
+  await point.filter({hasText:'1–3'}).waitFor()
+  assert.ok(await point.isEnabled())
+  await p.locator('.mc-embed-node[data-state=ok]').waitFor()
+})
+
+test('desktop: removing evidence lists and confirms the exact outgoing occurrences',async t=>{
+  const {p,click}=await workspace(t)
+  await p.setViewportSize({width:1360,height:850})
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__,invoke=ipc.invoke
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='knowledge' && args.op==='points.list'){
+        const data=await invoke(cmd,args)
+        const [from]=data.points
+        const target={...from,id:'grey',name:'疑问',binding:null}
+        const references=window.change ? [] : [0,2,2].map(line=>({target:'grey',line,embed:false}))
+        return {...data,version:window.change?2:1,points:[{...from,references,binding:window.change?null:from.binding},target]}
+      }
+      if(cmd==='knowledge' && args.op==='points.change'){
+        window.change=args.args
+        return {...args.args,version:2}
+      }
+      return invoke(cmd,args)
+    }
+  })
+  await click('打开知识库')
+  await click('知识云图')
+  await click('查看知识点：精度')
+  await click('编辑知识点')
+  await click('移除原文绑定')
+  const dialog=p.getByRole('dialog',{name:'编辑知识点'})
+  await dialog.getByText(/第 1、3 行的\s*3 处引用将停止连线/).waitFor()
+  assert.equal(await p.evaluate(()=>window.change),undefined)
+  await click('确认调整原文')
+  await dialog.waitFor({state:'hidden'})
+  const request=await p.evaluate(()=>window.change)
+  assert.equal(request.binding,null)
+  assert.deepEqual(request.detaching,{note:'b',revision:1,lines:[0,2,2]})
+})
+
+test('desktop: a dismissed command error does not hide a persistent backup failure',async t=>{
+  const {p,click}=await workspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__,invoke=ipc.invoke
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='vault' && args.request.action==='backup') throw '磁盘空间不足'
+      if(cmd==='vault' && args.request.action==='verify') throw '不是有效快照'
+      return invoke(cmd,args)
+    }
+  })
+  await click('打开知识库')
+  await click('备份与同步')
+  await click('立即备份')
+  await p.getByText('本机备份失败：磁盘空间不足').waitFor()
+  await click('核验备份')
+  await p.getByText('不是有效快照').waitFor()
+  await click('关闭备份与同步')
+  await click('备份与同步')
+  await p.getByText('本机备份失败：磁盘空间不足').waitFor()
+  assert.equal(await p.getByText('不是有效快照').count(),0)
 })

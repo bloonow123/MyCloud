@@ -133,6 +133,35 @@ fn empty_library_survives_local_restore_and_git_before_the_first_page() -> Check
 }
 
 #[test]
+fn replaced_data_branch_stops_sync_but_keeps_the_new_history_readable() -> Checked<()> {
+    let root = tempdir()?;
+    let (mut a, b) = pair(root.path())?;
+    let base = a.action("status")?["status"]["base"].clone();
+    a.edit(2, "本机尚未上传")?;
+
+    // Recreate a branch with an unrelated root at the exact same destination.
+    let repo = root.path().join("test.git");
+    fs::rename(&repo, root.path().join("original.git"))?;
+    fs::create_dir(&repo)?;
+    let url = repo.to_str().unwrap();
+    Station::new(&repo, url, "knowledge")?;
+    b.edit(3, "新历史")?;
+    let snapshot = b.capture()?;
+    snapshot.sync_and_verify()?;
+    let remote = Remote::open(&b.home, url, "knowledge")?;
+    let head = remote.git.prepare(snapshot.temp.path(), None)?;
+    remote.git.push(&head, None)?;
+
+    let reply = a.action("sync")?;
+    assert_eq!(reply["conflict"], true);
+    assert_eq!(reply["status"]["base"], base);
+    assert_eq!(a.text()?, "本机尚未上传");
+    assert_eq!(a.action("history")?["history"], json!([head]));
+    assert_eq!(remote.git.head()?, Some(head));
+    Ok(())
+}
+
+#[test]
 fn two_devices_fast_forward_then_diverge_without_overwriting() -> Checked<()> {
     let root = tempdir()?;
     let (mut a, mut b) = pair(root.path())?;

@@ -415,7 +415,7 @@ pub(crate) fn bind(db: &Connection, id: &str, text: &str, args: &Value) -> Check
     let fields = params![kind, start, end, s.revision, s.anchor, id];
     match existing {
         Some(a)
-            if a.kind == s.kind
+            if a.kind == kind
                 && a.start == start
                 && a.end == end
                 && a.state == "ok"

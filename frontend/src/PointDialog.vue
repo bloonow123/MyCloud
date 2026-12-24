@@ -37,6 +37,14 @@ const heading = computed(()=>merging.value ? '合并知识点' : original.value 
 const existing=computed(()=>points.value.find(p=>p.id!==draft.value?.id && p.name===draft.value?.name.trim()))
 const attachGrey=computed(()=>!original.value && draft.value?.binding && existing.value && !existing.value.binding)
 const stale = computed(()=>version.value!==base.value && editing.value)
+const detaching = computed(()=>{
+  const point=original.value, next=draft.value?.binding
+  if (!point?.binding || merging.value || !draft.value) return
+  const {note,revision}=point.binding
+  const lines=point.references.filter(({line})=>
+    next?.note!==note || line<next.start || line>=next.end).map(link=>link.line)
+  if (lines.length) return {note,revision,lines}
+})
 
 async function open(point?:KnowledgePoint,merge=false,seed?:PointSeed) {
   if (editing.value || pending.value || busy.value) return
@@ -118,7 +126,7 @@ async function save() {
     if (existing.value) {
       if (!attachGrey.value) return
       command=putPoint({...existing.value,binding:form.binding})
-    } else command=putPoint(form)
+    } else command=putPoint(form,detaching.value)
   }
   error.value = ''
   try {
@@ -179,16 +187,16 @@ async function save() {
             <button type="button" aria-label="移除原文绑定" @click="draft.binding=null"><X/>解除绑定</button>
           </div>
           <p v-else>没有原文的知识显示为岛外灰点，绑定已保存的原文后自动点亮。</p>
-          <p v-if="original?.references.length && (draft.binding?.note!==original.binding?.note ||
-              draft.binding?.anchor!==original.binding?.anchor)" class="seed-notice">
-            调整后不在新范围内的知识引用将停止连线，正文保留。</p>
+          <p v-if="detaching" class="seed-notice">
+            「{{ original?.binding?.title }}」第 {{ [...new Set(detaching.lines)].map(line=>line+1).join('、') }} 行的
+            {{ detaching.lines.length }} 处引用将停止连线，正文保留，可在云图中核对。</p>
         </template>
       </fieldset></div>
       <p v-if="error || stale" role="alert">{{ error }}{{ stale ? ' 知识点已更新，已保留填写内容。请核对后重新打开。' : '' }}</p>
       <div class="row">
         <button type="button" @click="close" :disabled="busy">取消</button>
         <button class="primary" type="submit" :disabled="busy || stale || (merging ? !preview : !draft.name.trim() || (!!existing && !attachGrey))">
-          {{ busy ? '正在保存…' : merging ? '确认合并' : attachGrey ? '关联已有灰点' : '保存知识点' }}
+          {{ busy ? '正在保存…' : merging ? '确认合并' : detaching ? '确认调整原文' : attachGrey ? '关联已有灰点' : '保存知识点' }}
         </button>
       </div>
     </form>

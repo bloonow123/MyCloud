@@ -4,7 +4,8 @@ import { ChangeSet, Text } from '@codemirror/state'
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks'
 import { openDocument } from '../src/desktop/document.ts'
 
-const edit=(page,text,asset)=>page.edit(Text.of(text.split('\n')),undefined,asset)
+const asText=text=>Text.of(text.split('\n'))
+const edit=(page,text,asset)=>page.edit(asText(text),undefined,asset)
 const receipt=({library,id,requestId,base})=>({library,id,requestId,revision:base+1})
 
 // Exercise the same Vue session as WebView2. The backend and the durable
@@ -150,8 +151,7 @@ test('desktop: delayed lookup keeps UTF-16 edits relative to the confirmed revis
   const reopened=await lib.open()
   assert.equal(reopened.pending,true)
   assert.equal(reopened.revision,2)
-  reopened.edit(result,ChangeSet.of({from:0,to:4,insert:result},4))
-  reopened.recovery=undefined
+  await reopened.restore(asText)
   await reopened.save()
   assert.equal(reopened.pending,false)
   assert.equal(reopened.dirty,true)
@@ -250,8 +250,8 @@ test('desktop: a verified preflight rejection after restart retains the full edi
   assert.deepEqual(lib.draft().changes,paste.compose(more).toJSON())
   assert.equal(lib.draft().pending,undefined)
   assert.equal(lib.draft().tail,undefined)
-  reopened.edit(draft,ChangeSet.of({from:0,to:2,insert:draft},2))
-  reopened.recovery=undefined
+  await reopened.restore(asText)
+  assert.deepEqual(lib.draft().assets,[image])
   const remove=ChangeSet.of({from:4,to:draft.length},draft.length)
   reopened.edit(remove.apply(draft),remove)
   await reopened.save()
@@ -415,9 +415,7 @@ test('desktop: matching bytes cannot resolve an unconfirmed save or erase an int
   assert.equal(restored.recovery.text,lib.note.text)
   assert.deepEqual(restored.recovery.changes,move.toJSON())
   assert.equal(restored.reviewTrace,false)
-  restored.edit(Text.of(['甲','甲']),ChangeSet.of({from:0,to:3,insert:'甲\n甲'},3))
-  restored.recovery=undefined
-  await restored.flush()
+  await restored.restore(asText)
   assert.equal(restored.dirty,true)
   assert.deepEqual((await lib.open('home','another')).recovery.changes,move.toJSON())
 })
@@ -442,6 +440,7 @@ test('desktop: confirming a lost receipt preserves an unreadable same-text edit 
   assert.equal(reopened.recovery.revision,2)
   assert.match(reopened.error,/轨迹/)
   assert.equal(reopened.reviewTrace,true)
+  await reopened.restore(assert.fail)
   await reopened.flush()
   await reopened.save()
   assert.deepEqual(lib.draft().changes,['损坏'])
@@ -481,9 +480,7 @@ test('desktop: delayed confirmation keeps a damaged tail but never replaces newe
     lib.draft().tail=['破损']
     const reopened=await lib.open()
     assert.equal(reopened.pending,true)
-    edit(reopened,reopened.recovery.text)
-    reopened.recovery=undefined
-    await reopened.flush()
+    await reopened.restore(asText)
     assert.deepEqual(lib.draft().tail,['破损'])
     if (more) edit(reopened,'后续输入')
     offline=false

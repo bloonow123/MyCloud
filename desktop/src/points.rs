@@ -88,6 +88,13 @@ struct Command {
     action: Action,
 }
 
+#[derive(Deserialize, Serialize, PartialEq)]
+struct Detaching {
+    note: String,
+    revision: i64,
+    lines: Vec<usize>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Action {
@@ -96,6 +103,9 @@ enum Action {
         description: String,
         #[serde(deserialize_with = "Option::deserialize")]
         binding: Option<Evidence>,
+        // Preserve the fingerprint of existing v10 requests without a preview.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detaching: Option<Detaching>,
     },
     Merge {
         target: String,
@@ -381,7 +391,7 @@ fn label(value: &str, limit: usize, optional: bool) -> Checked<String> {
     Ok(text.to_owned())
 }
 
-fn validate_binding(ws: &Workspace, id: &str, selected: &Evidence) -> Checked<()> {
+fn validate_binding(ws: &Workspace, id: &str, selected: &Evidence) -> Checked<Value> {
     let Evidence {
         note,
         anchor,
@@ -421,7 +431,44 @@ fn validate_binding(ws: &Workspace, id: &str, selected: &Evidence) -> Checked<()
     {
         return Err("原文范围与预览不符，请重新选择".into());
     }
-    Ok(())
+    Ok(bound)
+}
+
+// Only outgoing occurrences covered before but not after the change lose
+// their lines. A note edit alone need not advance the point collection version.
+fn detaching(ws: &Workspace, id: &str, next: Option<&Value>) -> Checked<Option<Detaching>> {
+    let db = &ws.db;
+    let old = db
+        .query_row(
+            "SELECT p.note,p.anchor FROM points p JOIN notes n ON n.id=p.note
+             WHERE p.id=? AND n.deleted_at IS NULL",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    let Some((note, anchor)) = old else {
+        return Ok(None);
+    };
+    if next.is_some_and(|b| b["note"] == note && b["anchor"].as_str() == anchor.as_deref()) {
+        return Ok(None);
+    }
+    let (revision, text) = document(ws, &note)?;
+    let before = references::binding(db, &note, anchor.as_deref(), &text)?;
+    let mut lines = Vec::new();
+    for link in references::citations(&text) {
+        if covers(&before, &note, link.line)
+            && !next.is_some_and(|b| covers(b, &note, link.line))
+            && resolve(db, &link.from)?.as_deref() == Some(id)
+            && resolve(db, &link.target)?.is_some()
+        {
+            lines.push(link.line);
+        }
+    }
+    Ok((!lines.is_empty()).then_some(Detaching {
+        note,
+        revision,
+        lines,
+    }))
 }
 
 fn put(
@@ -430,6 +477,7 @@ fn put(
     name: &str,
     description: &str,
     binding: Option<&Evidence>,
+    confirmed: Option<&Detaching>,
 ) -> Checked<()> {
     let db = &ws.db;
     if db
@@ -446,8 +494,9 @@ fn put(
     {
         return Err("已有同名知识点，请选择已有知识点或更换名称".into());
     }
-    if let Some(selected) = binding {
-        validate_binding(ws, id, selected)?
+    let bound = binding.map(|b| validate_binding(ws, id, b)).transpose()?;
+    if detaching(ws, id, bound.as_ref())?.as_ref() != confirmed {
+        return Err("引用影响已变化，请重新打开知识点核对原文范围".into());
     }
     db.execute(
         "INSERT INTO points(id,name,description,note,anchor) VALUES(?,?,?,?,?)
@@ -525,8 +574,16 @@ fn apply(ws: &Workspace, request: &Command, hash: &str) -> Checked<Value> {
             name,
             description,
             binding,
+            detaching,
         } => {
-            put(ws, &request.id, name, description, binding.as_ref())?;
+            put(
+                ws,
+                &request.id,
+                name,
+                description,
+                binding.as_ref(),
+                detaching.as_ref(),
+            )?;
             ("put", &request.id)
         }
         Action::Merge { target, token } => {

@@ -110,7 +110,7 @@ export function useVault(host:Host) {
   let periodic:number|undefined
   let edits=0
   let closing=false
-  let network:Promise<void>|undefined
+  let inFlight:Promise<void>|undefined
   let endWait:(()=>void)|undefined
 
   function clearReview() {
@@ -153,7 +153,7 @@ export function useVault(host:Host) {
         backup=0
         await run({action:'autoBackup'})
       }
-      if (host.current()===library && !host.paused() && canExchange() && s.upload==='timed' && upload>=s.uploadMinutes) {
+      if (!endWait && host.current()===library && !host.paused() && canExchange() && s.upload==='timed' && upload>=s.uploadMinutes) {
         upload=0
         await run({action:'sync'})
       }
@@ -174,13 +174,14 @@ export function useVault(host:Host) {
     reset()
     // A library can be opened locally before a previous network request ends.
     // Wait for the shared vault command only here, not in the editor.
-    if (network) await network
-    if (host.current()!==library || closing) return
+    if (inFlight) await inFlight
+    const interrupted=()=>host.current()!==library || closing || !!endWait
+    if (interrupted()) return
     await run({action:'status'})
-    if (host.current()!==library || closing) return
+    if (interrupted()) return
     schedule()
     if (status.value?.automatic) await run({action:'autoBackup'})
-    if (host.current()!==library || closing) return
+    if (interrupted()) return
     if (status.value?.enabled) await run({action:'check'})
     else if (status.value?.pending) remoteIssue.value='请先核对上次推送的结果。'
   }
@@ -251,9 +252,8 @@ export function useVault(host:Host) {
 
   function run(command:Command):Promise<void> {
     if (closing || action.value || unverified.value) return Promise.resolve()
-    const task=execute(command)
-    if (command.action==='check' || command.action==='sync') network=task
-    return task
+    inFlight=execute(command)
+    return inFlight
   }
 
   async function execute(command:Command):Promise<void> {
@@ -330,7 +330,7 @@ export function useVault(host:Host) {
       }
     } finally {
       action.value=undefined
-      network=undefined
+      inFlight=undefined
     }
     if (unverified.value) return recheck()
     if (!success || closing) return
@@ -355,7 +355,9 @@ export function useVault(host:Host) {
       const library=host.current()
       const syncing=action.value==='sync'
       const allowed=()=>!skipped && host.current()===library && canExchange() && status.value?.upload!=='manual'
-      if (network) await network
+      // Local backups use the same command slot as uploads. Wait for it
+      // before deciding what to send, including saves made during the backup.
+      if (inFlight) await inFlight
       if (!allowed()) return
       if (!syncing && (changed.value || status.value?.pending || !confirmed.value)) {
         await run({action:'sync'})

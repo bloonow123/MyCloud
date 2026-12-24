@@ -145,32 +145,44 @@ fn knowledge(
     op: String,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let mut guard = state.active().map_err(store::describe)?;
+    dispatch_knowledge(&state, &library, &op, &args).map_err(store::describe)
+}
+
+fn dispatch_knowledge(
+    state: &Desktop,
+    library: &str,
+    op: &str,
+    args: &serde_json::Value,
+) -> Checked<serde_json::Value> {
+    let mut guard = state.active()?;
     let ws = guard
         .as_mut()
         .filter(|ws| ws.id == library)
         .ok_or("知识库已切换")?;
-    ws.recover().map_err(store::describe)?;
-    let mut result = match op.as_str() {
-        "visit" | "recent" => discovery::visit(ws, &op, &args),
+    // A lost point receipt may leave the previous connection unusable.
+    // Its lookup reconnects before recovery, just like note and tree lookups.
+    if op != "points.lookup" {
+        ws.recover()?;
+    }
+    let mut result = match op {
+        "visit" | "recent" => discovery::visit(ws, op, args),
         "search" | "rebuild" => {
             if op == "rebuild" {
                 let tx = ws.db.transaction().map_err(|_| "无法准备重建")?;
-                references::rebuild(&tx).map_err(store::describe)?;
+                references::rebuild(&tx)?;
                 tx.commit().map_err(|_| "未能确认反链重建结果")?;
             }
             let index = ws.index.clone();
             drop(guard);
-            discovery::search(&state, &library, index, &op, &args)
+            discovery::search(state, library, index, op, args)
         }
         "targets" | "anchors" | "preview" | "detach" | "image" | "backlinks" => {
-            references::query(ws, &op, &args)
+            references::query(ws, op, args)
         }
-        name if name.starts_with("points.") => points::query(ws, &op, &args),
-        name if name.starts_with("organize.") => organize::query(ws, &op, &args),
+        name if name.starts_with("points.") => points::query(ws, op, args),
+        name if name.starts_with("organize.") => organize::query(ws, op, args),
         _ => return Err("未知的知识库操作".into()),
-    }
-    .map_err(store::describe)?;
+    }?;
     result["library"] = library.into();
     Ok(result)
 }

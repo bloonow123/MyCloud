@@ -8,7 +8,7 @@ import {
 } from '@lucide/vue'
 import { createEditor, outline, pageLink, pointLink, type Heading } from '../editor'
 import { setPagePoints, type PagePoint } from '../knowledgeMargin'
-import { resolveCapture, type CaptureSource } from '../capture'
+import { cleanName, resolveCapture, type CaptureSource } from '../capture'
 import type { Binding } from '../points'
 import EditorTools from './EditorTools.vue'
 import PageTree from '../PageTree.vue'
@@ -246,15 +246,13 @@ function toggleReplace() {
 async function recover(useDraft:boolean) {
   if (recovering.value) return
   const page=active.value!, view=editor.value!.view
-  if (useDraft && page.reviewTrace) return
-  const draft=page.recovery!
   recovering.value=true
   try {
     if (useDraft) {
-      for (const item of draft.assets) if (!page.assets.some(a=>a.name===item.name)) page.assets.push(item)
-      view.dispatch({changes:{from:0,to:view.state.doc.length,insert:draft.text},userEvent:'input'})
-      page.recovery=undefined
-      await page.flush()
+      await page.restore(text=>{
+        view.dispatch({changes:{from:0,to:view.state.doc.length,insert:text},userEvent:'input'})
+        return view.state.doc
+      })
     } else await page.discard()
     await nextTick()
     view.focus()
@@ -332,7 +330,7 @@ async function pickCitation() {
       for (const item of source.choices) {
         if (item.kind!=='section' || item.start>start || item.end<=start ||
             choices.some(c=>c.binding.start===item.start && c.binding.end===item.end)) continue
-        choices.push({label:item.label,name:item.label.slice(0,120),binding:{
+        choices.push({label:item.label,name:cleanName(item.label,title),binding:{
           title, note:page.id, anchor:crypto.randomUUID().replaceAll('-',''), kind:'range',
           revision,state:'ok',start:item.start,end:item.end,
         }})
@@ -484,6 +482,8 @@ function refreshVisible() {
 }
 
 function repaired() {
+  // An ordinary link can share its anchor with a knowledge point.
+  refreshPointModel()
   refreshVisible()
   vault.committed()
 }
@@ -713,7 +713,7 @@ const vault=useVault({
     vaultDialog.value?.dismiss()
     await showLibrary(selected)
   },
-  paused:()=>picking.value || switching.value || leaving.value || !!document.querySelector('dialog.vault-dialog[open]'),
+  paused:()=>picking.value || switching.value || leaving.value || !!closing.value?.open || !!document.querySelector('dialog.vault-dialog[open]'),
   blocked() {
     if (unsafe.value.size) return '请先保存或处理本机草稿，再接收远端变更。'
     if (busy.value || pending.value || warning.value || points.value?.busy.value || points.value?.pending.value || points.value?.warning.value) {

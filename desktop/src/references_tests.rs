@@ -388,3 +388,36 @@ fn destructive_preview_repairs_missing_or_substituted_rows_without_changing_anch
     assert_eq!(backlinks(&ws.db, "scratch")?.len(), 1);
     Ok(())
 }
+
+#[test]
+fn repairing_a_shared_point_anchor_replays_the_same_section_or_element_only() -> Checked<()> {
+    for (kind, start, end) in [("section", 0, 6), ("element", 3, 6)] {
+        let dir = tempdir()?;
+        let mut ws = Workspace::with_scratch(dir.path(), &["long"])?;
+        let text = "# 标题\n内容\n\n~~~\n代码\n~~~\n\n# 其他\n末段";
+        save(&mut ws, "scratch", text, 1);
+        bind_line(&ws, 1)?;
+        save(&mut ws, "long", &format!("[引用](scratch.md#mc-{KEY})"), 2);
+        // A detached embed can leave an ordinary link and a point sharing
+        // the same lost anchor. Repair is initiated from the ordinary link.
+        ws.db.execute(
+            "INSERT INTO points VALUES(?, '示例', '', 'scratch', ?, NULL)",
+            params![uuid::Uuid::from_u128(3).to_string(), KEY],
+        )?;
+        ws.db
+            .execute("UPDATE anchors SET state='missing' WHERE id=?", [KEY])?;
+        let args = json!({"id":"scratch","base":2,"anchor":KEY,"repair":true,"kind":kind,
+            "start":start,"end":end});
+        let saved = query(&ws, "anchors", &args)?;
+        assert_eq!(saved["kind"], "range");
+        assert_eq!(saved["start"], start);
+        assert_eq!(saved["end"], end);
+        assert_eq!(query(&ws, "anchors", &args)?, saved);
+        let other = json!({"id":"scratch","base":2,"anchor":KEY,"repair":true,"kind":"section",
+            "start":7,"end":9});
+        assert!(query(&ws, "anchors", &other).is_err());
+        assert_eq!(query(&ws, "anchors", &args)?, saved);
+        assert_eq!(store::document(&ws, "scratch")?.1, text);
+    }
+    Ok(())
+}
