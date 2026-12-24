@@ -1,5 +1,5 @@
 import { computed, ref, shallowRef } from 'vue'
-import { acknowledge, previousReceipt } from './receipts.ts'
+import { acknowledge, pendingKey, previousReceipt } from './receipts.ts'
 import { desktopCall } from './api.ts'
 import type { KnowledgePoint, PointChange, Link } from '../points'
 
@@ -15,7 +15,7 @@ async function checksum(command:Command) {
 }
 
 export function useDesktopPoints(library:string) {
-  const key='mycloud:desktop:points:'+library
+  const key=pendingKey(library,'points')
   const points=shallowRef<KnowledgePoint[]>([])
   const redirects=shallowRef<Record<string,string>>({})
   const detached=shallowRef<Detached[]>([])

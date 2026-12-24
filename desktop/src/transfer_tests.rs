@@ -29,19 +29,25 @@ fn tree(ws: &mut Workspace, key: u128, mut command: Value) -> Checked<()> {
     Ok(())
 }
 
+fn recycle(ws: &mut Workspace, note: &str) -> Checked<()> {
+    let preview = organize::query(ws, "organize.deletion", &json!({"id":note}))?;
+    tree(
+        ws,
+        100,
+        json!({"id":note,"action":"delete","parent":null,
+        "revision":preview["revision"],"token":preview["token"]}),
+    )
+}
+
 fn purge(ws: &mut Workspace, note: &str) -> Checked<()> {
-    for (key, op, action) in [
-        (100, "organize.deletion", "delete"),
-        (101, "organize.purge", "purge"),
-    ] {
-        let preview = organize::query(ws, op, &json!({"id":note}))?;
-        let mut command = json!({"id":note,"action":action,"revision":preview["revision"],"token":preview["token"]});
-        if action == "delete" {
-            command["parent"] = Value::Null
-        }
-        tree(ws, key, command)?;
-    }
-    Ok(())
+    recycle(ws, note)?;
+    let preview = organize::query(ws, "organize.purge", &json!({"id":note}))?;
+    tree(
+        ws,
+        101,
+        json!({"id":note,"action":"purge",
+        "revision":preview["revision"],"token":preview["token"]}),
+    )
 }
 
 // Create one exact comparison base and an independent second installation.
@@ -619,6 +625,80 @@ fn individually_valid_edits_cannot_create_broken_dependencies_or_invalid_trees()
         assert_eq!(archive::content(&ws.db)?, before);
         assert_eq!(read_base(&ws.db)?.head, base.checkpoint.head);
     }
+    Ok(())
+}
+
+#[test]
+fn merge_cannot_bind_new_knowledge_to_a_recycled_or_empty_page() -> Checked<()> {
+    for (local_binding, clear) in [(true, false), (false, false), (true, true)] {
+        let root = tempdir()?;
+        let mut ws = local(&root)?;
+        save(&mut ws, 1, "other", "依据", json!([]))?;
+        let (base, mut remote) = Base::fork(&ws)?;
+        let (binding, removal) = if local_binding {
+            (&mut ws, &mut remote)
+        } else {
+            (&mut remote, &mut ws)
+        };
+        point(
+            binding,
+            10,
+            "新知识",
+            json!({"note":"other","anchor":null,"revision":2}),
+        )?;
+        if clear {
+            save(removal, 2, "other", "  ", json!([]))?;
+        } else {
+            recycle(removal, "other")?;
+        }
+        let before = archive::content(&ws.db)?;
+        let incoming = base.incoming(&ws, &remote)?;
+        let choices = Choices::new();
+        let preview = incoming.preview(&ws, Mode::Merge, &choices)?;
+        assert!(
+            preview["blocked"]
+                .as_str()
+                .is_some_and(|s| s.contains("新知识")),
+            "{preview}"
+        );
+        for mode in [Mode::Local, Mode::Remote] {
+            assert!(incoming.preview(&ws, mode, &choices)?["blocked"].is_null());
+        }
+        assert!(
+            incoming
+                .prepare(
+                    &ws,
+                    Mode::Merge,
+                    &choices,
+                    preview["token"].as_str().unwrap()
+                )
+                .is_err()
+        );
+        assert_eq!(archive::content(&ws.db)?, before);
+        assert_eq!(read_base(&ws.db)?.head, base.checkpoint.head);
+    }
+    Ok(())
+}
+
+#[test]
+fn merge_keeps_a_binding_already_recycled_on_one_side() -> Checked<()> {
+    let root = tempdir()?;
+    let mut ws = local(&root)?;
+    save(&mut ws, 1, "other", "依据", json!([]))?;
+    point(
+        &mut ws,
+        10,
+        "已有知识",
+        json!({"note":"other","anchor":null,"revision":2}),
+    )?;
+    let (base, mut remote) = Base::fork(&ws)?;
+    recycle(&mut remote, "other")?;
+    save(&mut ws, 2, "scratch", "独立修改", json!([]))?;
+    let incoming = base.incoming(&ws, &remote)?;
+    reviewed(&ws, incoming, Mode::Merge, &Choices::new())?.apply(&mut ws)?;
+    let list = points::query(&mut ws, "points.list", &json!({}))?;
+    assert_eq!(list["points"][0]["binding"]["state"], "deleted");
+    assert_eq!(store::document(&ws, "scratch")?.1, "独立修改");
     Ok(())
 }
 

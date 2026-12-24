@@ -162,6 +162,86 @@ fn replaced_data_branch_stops_sync_but_keeps_the_new_history_readable() -> Check
 }
 
 #[test]
+fn observed_update_survives_reopen_and_cannot_be_hidden_by_a_rewind_or_fork() -> Checked<()> {
+    let root = tempdir()?;
+    let (mut a, mut b) = pair(root.path())?;
+    let repo = root.path().join("test.git");
+    let url = repo.to_str().unwrap();
+    let remote = Station::new(&repo, url, "knowledge")?;
+    let base = remote.head()?.unwrap();
+    a.edit(2, "待接收的云端版本")?;
+    a.action("sync")?;
+    let seen = remote.head()?.unwrap();
+    assert_eq!(b.action("check")?["incoming"], seen);
+    b.edit(3, "稍后处理期间的本机修改")?;
+    b.incoming = None;
+    let path = b.app.active()?.take().unwrap().root.clone();
+    b.app.select(None, Action::Open, &path)?;
+
+    remote.reset_test_branch(&seen, &base)?;
+    assert_eq!(b.action("history")?["history"], json!([base]));
+    let parent = folder(root.path(), "独立恢复")?;
+    b.command(json!({"action":"recover","commit":base}), &[&parent])?;
+    for action in ["check", "sync"] {
+        let reply = b.action(action)?;
+        assert_eq!(reply["conflict"], true, "{reply}");
+        assert_eq!(reply["status"]["base"], base);
+        assert_eq!(remote.head()?.as_deref(), Some(base.as_str()));
+    }
+
+    // A sibling is newer than the common base but omits the observed update.
+    let snapshot = b.capture()?;
+    snapshot.sync_and_verify()?;
+    let fork = remote.prepare(snapshot.temp.path(), Some(&base))?;
+    remote.reset_test_branch(&base, &fork)?;
+    assert_eq!(b.action("history")?["history"][0], fork);
+    assert_eq!(b.action("sync")?["conflict"], true);
+    assert_eq!(b.action("status")?["status"]["base"], base);
+    assert_eq!(b.text()?, "稍后处理期间的本机修改");
+
+    remote.reset_test_branch(&fork, &seen)?;
+    assert_eq!(b.action("check")?["incoming"], seen);
+    assert_eq!(b.action("status")?["status"]["base"], base);
+    Ok(())
+}
+
+#[test]
+fn another_join_can_invalidate_a_review_even_if_the_branch_returns_to_its_head() -> Checked<()> {
+    let root = tempdir()?;
+    let (mut a, mut b) = pair(root.path())?;
+    let repo = root.path().join("test.git");
+    let remote = Station::new(&repo, repo.to_str().unwrap(), "knowledge")?;
+    a.edit(2, "第一次更新")?;
+    a.action("sync")?;
+    let review = b.action("check")?;
+    let first = review["incoming"].as_str().unwrap();
+
+    a.edit(3, "第二次更新")?;
+    a.action("sync")?;
+    let latest = remote.head()?.unwrap();
+    let mut window = Device {
+        app: Desktop::default(),
+        home: b.home.clone(),
+        incoming: None,
+    };
+    let join = json!({"action":"join","repo":repo,"branch":"knowledge"});
+    window.command(join.clone(), &[root.path()])?;
+    assert_eq!(window.text()?, "第二次更新");
+    remote.reset_test_branch(&latest, first)?;
+    let apply =
+        json!({"action":"apply","mode":"remote","commit":first,"token":review["preview"]["token"]});
+    assert!(b.command(apply, &[]).is_err());
+    assert!(b.command(join, &[root.path()]).is_err());
+    assert_eq!(b.text()?, "独立测试正文\r\n");
+    assert_eq!(b.action("backups")?["backups"], json!([]));
+
+    remote.reset_test_branch(first, &latest)?;
+    b.receive()?;
+    assert_eq!(b.text()?, "第二次更新");
+    Ok(())
+}
+
+#[test]
 fn two_devices_fast_forward_then_diverge_without_overwriting() -> Checked<()> {
     let root = tempdir()?;
     let (mut a, mut b) = pair(root.path())?;
@@ -407,6 +487,21 @@ fn lost_push_receipt_acknowledges_only_the_frozen_snapshot() -> Checked<()> {
     let path = a.app.active()?.take().unwrap().root.clone();
     a.app.select(None, Action::Open, &path)?;
     assert_eq!(a.action("status")?["status"]["pending"], true);
+    let checked = a.action("check")?;
+    assert_eq!(checked["status"]["base"], sent.batch.head);
+    assert_eq!(checked["changed"], true);
+    // The second installation starts sharing A's cache with its own older
+    // comparison base. It must see the confirmation before A's next upload.
+    b.home = a.home.clone();
+    b.command(
+        json!({"action":"connect","repo":config.repo,"branch":config.branch}),
+        &[],
+    )?;
+    let server = Station::new(Path::new(&config.repo), &config.repo, &config.branch)?;
+    let base = config.head().unwrap();
+    server.reset_test_branch(&sent.batch.head, base)?;
+    assert_eq!(b.action("check")?["conflict"], true);
+    server.reset_test_branch(base, &sent.batch.head)?;
     assert_eq!(a.action("sync")?["status"]["pending"], false);
     let history = b.action("history")?;
     assert_eq!(history["history"][1], sent.batch.head);

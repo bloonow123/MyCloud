@@ -246,6 +246,53 @@ test('desktop: lost receipt and further typing survive reload without republishi
   assert.equal(next.text,'已经提交，继续写')
 })
 
+test('desktop: a lost save confirmed on tab reopen invalidates sync and refreshes knowledge before exit',async t=>{
+  const {p,click}=await workspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
+    window.calls=[]
+    let saved,confirmed=false
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='vault'){
+        window.calls.push(args.request.action)
+        return {status:{enabled:true,automatic:false,upload:'exit',base:'A'}}
+      }
+      if(cmd==='save_note'){
+        saved=args.request
+        window.calls.push('save')
+        throw new Error('回执中断')
+      }
+      if(cmd==='lookup_save'){
+        window.calls.push('lookup')
+        confirmed=true
+        const {library,id,requestId,base}=saved
+        return {library,id,requestId,revision:base+1}
+      }
+      if(cmd==='read_note' && saved) return {id:saved.id,text:saved.text,revision:2,assets:[]}
+      if(cmd==='knowledge' && args.op==='points.list' && confirmed) window.calls.push('points')
+      if(cmd==='plugin:window|destroy') return window.calls.push('destroy')
+      return invoke(cmd,args)
+    }
+  })
+  await click('打开知识库')
+  const badge=p.getByLabel('查看整库同步状态')
+  await badge.filter({hasText:'已同步'}).waitFor()
+  const editor=p.locator('.cm-content:visible')
+  await editor.press('Control+End')
+  await p.keyboard.insertText('已落盘')
+  await editor.press('Control+s')
+  await p.getByRole('button',{name:'核对保存'}).waitFor()
+  assert.doesNotMatch(await badge.innerText(),/已同步/)
+  await click('关闭：甲')
+  await click('保留草稿')
+  await p.locator('.node').getByText('甲',{exact:true}).click()
+  await p.locator('.stat').filter({hasText:'修订 2'}).waitFor()
+  await badge.filter({hasText:'待同步'}).waitFor()
+  await p.evaluate(()=>window.requestClose())
+  await p.waitForFunction(()=>window.calls.includes('destroy'))
+  assert.deepEqual(await p.evaluate(()=>window.calls),['status','check','save','lookup','points','sync','destroy'])
+})
+
 test('desktop: retrying a pending save keeps a restored empty draft and its deletion trace',async t=>{
   const {p,click}=await workspace(t)
   await p.evaluate(()=>{
@@ -1059,14 +1106,26 @@ test('desktop: trace revalidates the exact citation and opens the source line, n
   const dialog=p.getByRole('dialog',{name:'引用清单'})
   await dialog.getByText('嵌入 · 第 3 行').waitFor()
   await dialog.getByRole('button',{name:/打开出处/}).click()
-  await p.locator('.stat').filter({hasText:'第 3 行'}).waitFor()
+  async function checkSourceLine() {
+    await p.locator('.cm-content:focus').waitFor()
+    // The counter can briefly be correct before the browser's selectionchange
+    // following focus reaches the previously hidden editor.
+    await p.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    assert.match(await p.locator('.stat').innerText(),/第 3 行/)
+  }
+  await checkSourceLine()
   const request=await p.evaluate(()=>window.traceRequest)
   assert.equal(request.id,from)
   assert.deepEqual(request.citation,{target,line:2,embed:true})
   await p.keyboard.press('Alt+ArrowLeft')
   await click('查看知识点：论点')
   await p.getByRole('button',{name:'第 3 行 · 嵌入'}).click()
-  await p.locator('.stat').filter({hasText:'第 3 行'}).waitFor()
+  await checkSourceLine()
+  await p.keyboard.press('End')
+  await p.keyboard.insertText('。')
+  await p.keyboard.press('Control+s')
+  await p.waitForFunction(()=>window.savedText!==undefined)
+  assert.equal(await p.evaluate(()=>window.savedText.split('\n')[2]),'第一段正文。')
 })
 
 test('desktop: local backup selection, retention, validation and deletion stay scoped to the current library',async t=>{
@@ -1161,6 +1220,85 @@ test('desktop: open never overwrites, review compares Markdown and only the appr
   })
 })
 
+async function incomingKnowledge(t,unreadable) {
+  const {p,click}=await workspace(t)
+  await p.evaluate(unreadable=>{
+    if (unreadable) localStorage.setItem('mycloud:desktop:'+unreadable+':test','invalid')
+    const ipc=window.__TAURI_INTERNALS__,invoke=ipc.invoke
+    const status={enabled:true,base:'A',automatic:false,repo:'example/notes',branch:'data',upload:'exit'}
+    const change={id:'point:remote',title:'远端知识',local:'',remote:'新增知识',removed:false,body:false,conflict:false,result:'采用云端'}
+    const preview={token:'first',device:'样例',diverged:false,changes:[change]}
+    window.applied=false
+    const added=[{id:crypto.randomUUID(),name:'远端知识',description:'',binding:null,references:[],visits:null}]
+    let initialRead=true
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='knowledge' && args.op==='points.list' && window.applied){
+        const data=await invoke(cmd,args)
+        if(initialRead){
+          initialRead=false
+          await new Promise(resolve=>{window.releasePoints=resolve})
+        }
+        return {...data,version:1+added.length,points:[...data.points,...added]}
+      }
+      if(cmd==='knowledge' && args.op==='points.change'){
+        const {base,id,name,binding,action,requestId}=args.args
+        if(base!==1+added.length) return {library:'test',rejected:'知识版本已过期'}
+        added.push({id,name,description:'',binding:{...binding,state:'ok',title:'乙'},references:[],visits:null})
+        return {library:'test',action,id,requestId,version:base+1}
+      }
+      if(cmd!=='vault') return invoke(cmd,args)
+      if(args.request.action==='check') return {status,incoming:'B',preview}
+      if(args.request.action==='apply'){
+        window.applied=true
+        return {status:{...status,base:'B'},library:await invoke('select_library',{action:'open'})}
+      }
+      return {status}
+    }
+  },unreadable)
+  await click('打开知识库')
+  await p.getByRole('button',{name:'查看差异'}).waitFor()
+  return {p,click}
+}
+
+for (const scope of ['points','tree']) {
+  test('desktop: closing a warning or refreshing cannot authorize receive with an unreadable '+scope+' record',async t=>{
+    const {p,click}=await incomingKnowledge(t,scope)
+    await click('知识云图')
+    if(scope==='points') await click('关闭提示')
+    await p.getByRole('button',{name:'刷新云图',disabled:false}).waitFor()
+    await click('返回笔记')
+    await click('查看差异')
+    await click('核对结果')
+    await click('确认采用云端')
+    await p.getByRole('alert').filter({hasText:/核对.*操作/}).waitFor()
+    assert.equal(await p.evaluate(()=>window.applied),false)
+    assert.equal(await p.evaluate(key=>localStorage.getItem(key),'mycloud:desktop:'+scope+':test'),'invalid')
+  })
+}
+
+test('desktop: same-library receive updates citation targets and the collection version',async t=>{
+  const {p,click}=await incomingKnowledge(t)
+  await click('查看差异')
+  await click('核对结果')
+  await click('确认采用云端')
+  await p.getByLabel('查看整库同步状态').filter({hasText:'已同步'}).waitFor()
+  await p.evaluate(()=>window.releasePoints())
+  await click('展开：甲')
+  await click('乙')
+  await p.getByRole('tab',{name:'乙',selected:true}).waitFor()
+  await p.locator('.cm-content:visible').press('Control+End')
+  await click('引用知识')
+  await p.getByLabel('引用终点',{exact:true}).fill('远端知识')
+  await p.getByRole('option',{name:'引用终点：远端知识'}).waitFor()
+  assert.match(await p.getByLabel('查看整库同步状态').innerText(),/已同步/)
+  await p.keyboard.press('Escape')
+  await p.locator('.tools').getByRole('button',{name:'收为知识点'}).click()
+  await p.getByLabel('知识点名称').fill('接收后收集')
+  await click('保存知识点')
+  await p.locator('.page-points button').filter({hasText:'接收后收集'}).waitFor()
+  await p.getByLabel('查看整库同步状态').filter({hasText:'待同步'}).waitFor()
+})
+
 test('desktop: switching can stop waiting on a network check without disabling local library selection',async t=>{
   const {p,click}=await workspace(t)
   await p.evaluate(()=>{
@@ -1222,6 +1360,35 @@ test('desktop: a damaged same-text trace can be postponed across reopen or expli
   assert.equal(await p.locator('.restore').count(),0)
   assert.match(await p.locator('.cm-content:visible').innerText(),/原文/)
 })
+
+for (const enabled of [false,true]) {
+  test('desktop: one close request during automatic backup finishes safely, sync='+enabled,async t=>{
+    const {p,click}=await workspace(t)
+    await p.evaluate(enabled=>{
+      const ipc=window.__TAURI_INTERNALS__,invoke=ipc.invoke
+      const status={enabled,automatic:true,upload:'exit',base:'A',backupMinutes:30}
+      window.calls=[]
+      ipc.invoke=async(cmd,args)=>{
+        if(cmd==='plugin:window|destroy') return window.calls.push('destroy')
+        if(cmd!=='vault') return invoke(cmd,args)
+        window.calls.push(args.request.action)
+        if(args.request.action==='autoBackup') return new Promise(resolve=>{
+          window.finishBackup=()=>resolve({status,backedUp:true})
+        })
+        return {status}
+      }
+    },enabled)
+    await click('打开知识库')
+    await p.waitForFunction(()=>!!window.finishBackup)
+    await p.evaluate(()=>{void window.requestClose()})
+    await p.getByText('正在完成本机自动备份…').waitFor()
+    assert.deepEqual(await p.evaluate(()=>window.calls),['status','autoBackup'])
+    await p.evaluate(()=>window.finishBackup())
+    await p.waitForFunction(()=>window.calls.includes('destroy'))
+    assert.deepEqual(await p.evaluate(()=>window.calls),enabled
+      ? ['status','autoBackup','sync','destroy'] : ['status','autoBackup','destroy'])
+  })
+}
 
 test('desktop: the close prompt defers periodic backup and saves before the exit upload',async t=>{
   const {p,click}=await workspace(t)

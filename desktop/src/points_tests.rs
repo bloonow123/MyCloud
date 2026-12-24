@@ -253,6 +253,71 @@ fn adjacent_knowledge_embed_grows_only_its_origin_and_damage_preserves_a_repair_
 }
 
 #[test]
+fn knowledge_embed_after_a_table_reopens_without_absorbing_the_table() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
+    let table = "| A |\n| --- |\n";
+    write(&mut ws, 301, "scratch", &format!("{table}原文"))?;
+    add(&mut ws, 1, "起点", local("a", 2, 3))?;
+    add(&mut ws, 2, "X|Y", Value::Null)?;
+    let insert = format!("[X\\|Y](mc:{}/{} \"mc:embed\")\n\n", id(1), id(2));
+    let at = table.encode_utf16().count();
+    let text = format!("{table}{insert}原文");
+    let request = json!({"library":ws.id,"id":"scratch","base":2,"requestId":id(302),"assets":[],
+        "text":text,"edits":[{"from":at,"to":at,"insert":insert}]});
+    ws.save(serde_json::from_value(request)?).unwrap();
+    // The v10 element parser included this row. Both the complete element
+    // and the narrower knowledge range must still open without relabelling.
+    ws.db.execute(
+        "INSERT INTO anchors(id,note,kind,start,end,revision,state)
+        VALUES(?,'scratch','element',0,3,3,'ok')",
+        ["b".repeat(32)],
+    )?;
+    let before = crate::archive::content(&ws.db)?;
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    assert_eq!(crate::archive::content(&ws.db)?, before);
+    let list = load(&ws)?;
+    let origin = &list.points[0];
+    let binding = origin.binding.as_ref().unwrap();
+    assert_eq!(binding["start"], 2);
+    assert_eq!(binding["end"], 5);
+    assert_eq!(origin.references[0].line, 2);
+    assert!(origin.references[0].embed);
+    let end = text.encode_utf16().count();
+    let append = json!({"library":ws.id,"id":"scratch","base":3,"requestId":id(303),"assets":[],
+        "text":format!("{text}续写"),"edits":[{"from":end,"to":end,"insert":"续写"}]});
+    ws.save(serde_json::from_value(append)?).unwrap();
+    let snapshot = tempdir()?;
+    let info = crate::archive::export(&ws, snapshot.path(), &ws.id)?;
+    assert_eq!(crate::archive::verify(snapshot.path())?, info);
+    Ok(())
+}
+
+#[test]
+fn a_real_table_separator_cannot_split_an_element_on_save() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
+    // The structural scanner recognises a table, while Markdown sees an
+    // HTML comment followed by ordinary lines, so the embed is an actual link.
+    let prefix = "<!-- | x | -->\n---|---|---\n";
+    let original = format!("{prefix}原文");
+    write(&mut ws, 301, "scratch", &original)?;
+    add(&mut ws, 1, "起点", local("a", 2, 3))?;
+    add(&mut ws, 2, "X|Y", Value::Null)?;
+    let insert = format!("[X|Y](mc:{}/{} \"mc:embed\")\n\n", id(1), id(2));
+    let at = prefix.encode_utf16().count();
+    let request = json!({"library":ws.id,"id":"scratch","base":2,"requestId":id(302),"assets":[],
+        "text":format!("{prefix}{insert}原文"),"edits":[{"from":at,"to":at,"insert":insert}]});
+    assert!(ws.save(serde_json::from_value(request)?).is_err());
+    drop(ws);
+    let ws = Workspace::open(dir.path(), None)?;
+    assert_eq!(document(&ws, "scratch")?, (2, original));
+    assert!(load(&ws)?.points[0].references.is_empty());
+    Ok(())
+}
+
+#[test]
 fn multiple_boundary_embeds_follow_document_order_without_crossing_other_text() -> Checked<()> {
     let dir = tempdir()?;
     let mut ws = Workspace::with_scratch(dir.path(), &[])?;

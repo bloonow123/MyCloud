@@ -154,6 +154,12 @@ fn oid(text: &str) -> Checked<&str> {
     Ok(text)
 }
 
+// The cache is per destination; a different lineage using the same address
+// must not replace the previous library's evidence of a verified update.
+fn observed_ref(lineage: &str) -> String {
+    format!("refs/mycloud/observed-{}", digest(lineage.as_bytes()))
+}
+
 impl Station {
     pub fn new(cache: &Path, repo: &str, branch: &str) -> Checked<Self> {
         validate(repo, branch)?;
@@ -183,18 +189,8 @@ impl Station {
                 &[],
             )?;
         }
-        // The caller owns the exclusive station lock. Recover only the
-        // transient ref lock this private cache writes, never workspace locks.
-        let refs = cache.join("refs/mycloud");
-        check_dirs(&refs)?;
-        let interrupted = refs.join("fetched.lock");
-        if checked(&interrupted, false)? {
-            let bytes = read_file(&interrupted, 41)?;
-            if !bytes.is_empty() {
-                oid(std::str::from_utf8(&bytes)?.trim_end())?;
-            }
-            fs::remove_file(interrupted)?;
-        }
+        check_dirs(&cache.join("refs/mycloud"))?;
+        station.recover_ref_lock("refs/mycloud/fetched")?;
         // Git can silently apply a different URL to pushes (pushInsteadOf).
         // Check both directions without contacting either host.
         if station.url.starts_with("https://") {
@@ -219,6 +215,20 @@ impl Station {
             }
         }
         Ok(station)
+    }
+
+    // The caller holds the exclusive station lock. Recover only the transient
+    // ref locks this private cache writes, never workspace locks.
+    fn recover_ref_lock(&self, reference: &str) -> Checked<()> {
+        let interrupted = self.cache.join(format!("{reference}.lock"));
+        if checked(&interrupted, false)? {
+            let bytes = read_file(&interrupted, 41)?;
+            if !bytes.is_empty() {
+                oid(std::str::from_utf8(&bytes)?.trim_end())?;
+            }
+            fs::remove_file(interrupted)?;
+        }
+        Ok(())
     }
 
     // Do not expose Git's raw stderr: diagnostics can contain credentials or
@@ -389,8 +399,8 @@ impl Station {
             &[],
         )?;
         if missing != 0 {
-            // Only this local observation may move sideways. Sync must still
-            // check ancestry against its own checkpoint before accepting it.
+            // History browsing and recovery may fetch a rewritten branch.
+            // This transport ref says nothing about which snapshots we trust.
             self.git(
                 &[
                     "fetch",
@@ -413,6 +423,30 @@ impl Station {
             }
         }
         Ok(Some(head))
+    }
+
+    pub fn observed(&self, lineage: &str) -> Checked<Option<String>> {
+        let reference = observed_ref(lineage);
+        let loose = checked(&self.cache.join(&reference), false)?;
+        let (status, value) = self.output(
+            &self.cache,
+            &["rev-parse", "--verify", "--quiet", &reference],
+            &[],
+        )?;
+        match status {
+            0 => Ok(Some(oid(value.trim_end())?.to_owned())),
+            // Pre-existing caches have no verified observation. A damaged
+            // loose ref is not an invitation to start over.
+            1 if !loose => Ok(None),
+            _ => Err("无法读取本机已核实的远端版本".into()),
+        }
+    }
+
+    pub fn remember_verified(&self, lineage: &str, head: &str) -> Checked<()> {
+        let reference = observed_ref(lineage);
+        self.recover_ref_lock(&reference)?;
+        self.git(&["update-ref", &reference, oid(head)?], &[])?;
+        Ok(())
     }
 
     pub fn ancestor(&self, old: &str, new: &str) -> Checked<bool> {

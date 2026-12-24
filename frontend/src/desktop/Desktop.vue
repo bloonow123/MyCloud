@@ -20,6 +20,7 @@ import type { Change } from '../tree'
 import type { Backlink } from '../session'
 import { desktopCall, desktopLibrary } from './api'
 import { useDesktopPoints } from './points'
+import { hasPendingChange } from './receipts'
 import { useVisits } from '../visits'
 import { refreshEmbeds } from '../embeds'
 import { locate, type Destination } from '../searchNavigation'
@@ -63,6 +64,7 @@ const confirmation=ref<HTMLDialogElement>()
 const promptText=ref('')
 const backlinks=shallowRef<Backlink[]>([])
 const points=shallowRef<ReturnType<typeof useDesktopPoints>>()
+const pointSession=ref(0)
 const selectedPoint=ref<string>()
 const mountedKnowledge=ref(false)
 const knowledge=ref(false)
@@ -176,7 +178,7 @@ async function openNote(id:PageId,explicit=true) {
   try {
     let page=pages.get(id)
     if (!page) {
-      page=await openDocument(library.value.id,id)
+      page=await openDocument(library.value.id,id,{onSave:noteSaved})
       const entry=createEditor(host.value!,page,typography.value.paragraphGap,(view,changed)=>{
         if (view!==editor.value?.view) return
         line.value=view.state.doc.lineAt(view.state.selection.main.head).number
@@ -211,7 +213,7 @@ async function openNote(id:PageId,explicit=true) {
     hasSelection.value=!state.selection.main.empty
     selectionMenu.value=undefined
     refreshOutline()
-    if (!page.recovery) entry.view.focus()
+    if (!page.recovery) entry.focus()
   } catch (error) {
     failure.value=String(error)
   } finally {
@@ -716,7 +718,8 @@ const vault=useVault({
   paused:()=>picking.value || switching.value || leaving.value || !!closing.value?.open || !!document.querySelector('dialog.vault-dialog[open]'),
   blocked() {
     if (unsafe.value.size) return '请先保存或处理本机草稿，再接收远端变更。'
-    if (busy.value || pending.value || warning.value || points.value?.busy.value || points.value?.pending.value || points.value?.warning.value) {
+    if (busy.value || pending.value || points.value?.busy.value || points.value?.pending.value ||
+        !library.value || hasPendingChange(library.value.id)) {
       return '请先核对页面树和知识云图中的操作。'
     }
     if (picking.value || switching.value || leaving.value || opening.value || recovering.value || managing.value ||
@@ -746,20 +749,17 @@ watch(locked,lockedNow=>{
   if (!lockedNow && !picking.value && !active.value?.recovery && !document.querySelector('dialog[open]')) editor.value?.view.focus()
 },{flush:'post'})
 
-// Only committed revisions trigger publication. Opening a tab or loading
-// point metadata for the first time is not a local change.
 function refreshPointModel() {
   const model=points.value
   if (model) void model.refresh().catch(()=>{if (model===points.value) warn('知识引用暂时无法更新，请打开云图刷新。')})
 }
-watch(()=>points.value?.points.value,refreshVisible,{flush:'post'})
-watch(()=>new Map([...pages].map(([id,p])=>[id,p.revision])),(current,old)=>{
-  if (!locked.value && !switching.value && [...current].some(([id,rev])=>old.has(id) && old.get(id)!==rev)) {
-    vault.committed()
-    refreshPointModel()
-  }
+function noteSaved(result:'confirmed'|'unknown') {
+  if (result==='unknown') return vault.invalidate()
+  vault.committed()
+  refreshPointModel()
   refreshVisible()
-},{flush:'post'})
+}
+watch(()=>points.value?.points.value,refreshVisible,{flush:'post'})
 watch([tree.version,()=>points.value?.version.value],([version,graph],[before,previous])=>{
   if (!locked.value && !switching.value && (version!==before || (previous && graph!==previous))) {
     vault.committed()
@@ -793,6 +793,8 @@ async function showLibrary(selected:Library) {
   previousPage.value=undefined
   desktopLibrary.value=selected.id
   points.value=useDesktopPoints(selected.id)
+  // A receive replaces the dialogs' model without changing the library ID.
+  pointSession.value++
   refreshPointModel()
   library.value=selected
   await tree.attach({library:selected.id,treeVersion:selected.treeVersion,notes:selected.pages})
@@ -832,8 +834,8 @@ async function switchLibrary() {
   try {
     await keepDrafts()
     picking.value=true
-    const skipped=await finishVault(true)
-    selectionError.value=skipped?'上次同步尚未核实，下次打开原库时将重新检查。':vault.remoteIssue.value
+    const result=await finishVault(true)
+    selectionError.value=result==='skipped'?'上次同步尚未核实，下次打开原库时将重新检查。':vault.remoteIssue.value
   } catch (cause) {
     warn(String(cause))
   } finally {
@@ -907,7 +909,10 @@ async function finishClose(action:'save'|'keep'|'discard') {
       closing.value?.close()
       await removeTab(target)
     } else {
-      await finishVault(false)
+      if (await finishVault(false)==='cancelled') {
+        closing.value?.close()
+        return warn('已取消退出，本机自动备份仍在进行。')
+      }
       await getCurrentWindow().destroy()
     }
   } catch (error) {
@@ -925,13 +930,14 @@ onMounted(async()=>{
   window.addEventListener('blur',dismissSelectionMenu)
   try {
     await getCurrentWindow().onCloseRequested(async event=>{
-      if (switching.value || leaving.value || waitingForVault.value ||
+      const backingUp=vault.action.value==='autoBackup'
+      if (switching.value || leaving.value || (waitingForVault.value && !backingUp) ||
           busy.value || points.value?.busy.value || managing.value || recovering.value || document.querySelector('dialog[open]')) {
         event.preventDefault()
         return
       }
       if (!dirty.value.length && !saving.value) {
-        if (vault.status.value?.enabled && !unverified.value) {
+        if (backingUp || (vault.status.value?.enabled && !unverified.value)) {
           event.preventDefault()
           await finishClose('keep')
         }
@@ -1132,8 +1138,8 @@ onUnmounted(()=>{
       @pick="navigate" @point="showKnowledge"/>
     <ReferenceDialog ref="reference" :tree="tree" @active="dialogManaging=$event"
       @registered="vault.committed()" @repaired="repaired" @copied="warn('已复制引用')"/>
-    <CitationDialog v-if="library && points" :key="'citation-'+library.id" ref="citation" :model="points" @active="dialogManaging=$event"/>
-    <PointDialog v-if="library && points" :key="'point-'+library.id" ref="pointDialog" :model="points"
+    <CitationDialog v-if="library && points" :key="'citation-'+pointSession" ref="citation" :model="points" @active="dialogManaging=$event"/>
+    <PointDialog v-if="library && points" :key="'point-'+pointSession" ref="pointDialog" :model="points"
       @active="pointEditing=$event" @saved="pointSaved" @bind="bindEvidence"/>
     <div v-if="selectionMenu" class="selection-menu" role="menu" aria-label="选区操作"
       :style="{left:selectionMenu.x+'px',top:selectionMenu.y+'px'}" @pointerdown.stop>
@@ -1143,9 +1149,14 @@ onUnmounted(()=>{
       <button role="menuitem" @click="copySelectedText()"><Copy/>复制文字</button>
     </div>
     <VaultDialog ref="vaultDialog" :vault="vault" :name="library?.name" @later="deferred=true"/>
-    <dialog ref="uploadNotice" aria-label="等待云端同步" @cancel.prevent="vault.skipWait">
-      <div class="card">
-        <h2>正在核对云端同步…</h2>
+    <dialog ref="uploadNotice" aria-labelledby="wait-title" @cancel.prevent="vault.skipWait">
+      <div v-if="vault.action.value==='autoBackup'" class="card">
+        <h2 id="wait-title">正在完成本机自动备份…</h2>
+        <p>备份结束后继续退出。等待超过 15 秒将取消退出，不中断备份。</p>
+        <div class="row"><button @click="vault.skipWait">取消退出</button></div>
+      </div>
+      <div v-else class="card">
+        <h2 id="wait-title">正在核对云端同步…</h2>
         <p>最多等待 15 秒。提前离开不代表上传成功或取消，下次打开此库时会重新核对。</p>
         <div class="row"><button @click="vault.skipWait">{{ switching?'直接切换':'直接退出' }}</button></div>
       </div>

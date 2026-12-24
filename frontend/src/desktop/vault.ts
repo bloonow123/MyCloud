@@ -117,12 +117,17 @@ export function useVault(host:Host) {
     review.value=diff.value=undefined
   }
 
-  function committed() {
+  function invalidate() {
     edits++
-    changed.value=true
+    confirmed.value=false
     // Keep the incoming head as a stop sign for automatic publication. The
     // decisions were based on different local content, so don't reuse them.
     if (incoming.value) clearReview()
+  }
+
+  function committed() {
+    invalidate()
+    changed.value=true
   }
 
   function stop() {
@@ -145,7 +150,7 @@ export function useVault(host:Host) {
     let backup=0,upload=0
     periodic=window.setInterval(async()=>{
       const s=status.value
-      if (!s || host.current()!==library || closing) return
+      if (!s || host.current()!==library || closing || endWait) return
       backup++
       upload++
       if (host.paused() || action.value || unverified.value) return
@@ -348,13 +353,12 @@ export function useVault(host:Host) {
     endWait?.()
   }
 
-  async function finish(switching=false) {
-    if (!switching) stop()
-    let skipped=false
+  async function finish(switching=false):Promise<'done'|'skipped'|'cancelled'> {
+    let interrupted:'skipped'|'cancelled'|undefined
     async function publish() {
       const library=host.current()
       const syncing=action.value==='sync'
-      const allowed=()=>!skipped && host.current()===library && canExchange() && status.value?.upload!=='manual'
+      const allowed=()=>!interrupted && host.current()===library && canExchange() && status.value?.upload!=='manual'
       // Local backups use the same command slot as uploads. Wait for it
       // before deciding what to send, including saves made during the backup.
       if (inFlight) await inFlight
@@ -371,21 +375,28 @@ export function useVault(host:Host) {
     // Leaving stops waiting, not a remote write. Reopening always verifies
     // the original pending commit before creating another one.
     const limit=new Promise<void>(resolve=>{
-      endWait=()=>{skipped=true;resolve()}
+      endWait=()=>{
+        // A timeout can skip a network wait, not kill a local backup or cleanup.
+        interrupted=!switching && action.value==='autoBackup' ? 'cancelled' : 'skipped'
+        resolve()
+      }
     })
     const timeout=window.setTimeout(skipWait,15_000)
     try {
       await Promise.race([publish(),limit])
-      return skipped
+      if (!switching && interrupted!=='cancelled') {
+        closing=true
+        stop()
+      }
+      return interrupted ?? 'done'
     } finally {
       endWait=undefined
-      closing=!switching
       window.clearTimeout(timeout)
     }
   }
 
   return {status,message,error,commandError,backupIssue,cleanupIssue,remoteIssue,incoming,review,diff,conflict,history,backups,
-    running,transferring,action,locked,unverified,badge,attach,committed,run,receive,recheck,finish,skipWait,online,stop}
+    running,transferring,action,locked,unverified,badge,attach,invalidate,committed,run,receive,recheck,finish,skipWait,online,stop}
 }
 
 export type Vault=ReturnType<typeof useVault>

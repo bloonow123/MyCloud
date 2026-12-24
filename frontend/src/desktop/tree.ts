@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, ref, shallowRef } from 'vue'
-import { acknowledge, previousReceipt } from './receipts.ts'
+import { acknowledge, pendingKey, previousReceipt } from './receipts.ts'
 import type { Change, Page } from '../tree'
 
 type Snapshot = { library:string; treeVersion:number; notes:Page[] }
@@ -40,7 +40,7 @@ export function useDesktopTree(beforePurgeRetry:(library:string,id:string)=>Prom
   async function attach(snapshot:Snapshot) {
     if (busy.value) throw new Error('请等待页面树操作完成')
     library=snapshot.library
-    key='mycloud:desktop:tree:'+library
+    key=pendingKey(library,'tree')
     notes.value=snapshot.notes
     version.value=snapshot.treeVersion
     pending.value=undefined

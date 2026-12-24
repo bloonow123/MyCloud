@@ -1,6 +1,14 @@
 use super::*;
 use tempfile::tempdir;
 
+impl Station {
+    // Model a remote administrator resetting only the disposable test branch.
+    pub(crate) fn reset_test_branch(&self, from: &str, to: &str) -> Checked<()> {
+        self.git(&["update-ref", &self.reference, oid(to)?, oid(from)?], &[])?;
+        Ok(())
+    }
+}
+
 fn station(root: &Path, name: &str) -> Checked<Station> {
     let cache = root.join(name);
     fs::create_dir(&cache)?;

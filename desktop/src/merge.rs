@@ -721,6 +721,7 @@ impl State {
         left: &Connection,
         right: &Connection,
     ) -> Checked<()> {
+        let mut empty_pages = BTreeSet::new();
         for (id, page) in &self.pages {
             let matches = |s: &State| s.pages.get(id).is_some_and(|p| p.body == page.body);
             let local = matches(l);
@@ -728,6 +729,9 @@ impl State {
             let affected =
                 |test: &dyn Fn(&State) -> bool| (!local || test(l)) && (!remote || test(r));
             let (_, text) = store::document_at(if local { left } else { right }, id)?;
+            if text.trim().is_empty() {
+                empty_pages.insert(id);
+            }
             let mut broken = images(&text)?
                 .iter()
                 .any(|name| !self.assets.contains(name));
@@ -777,6 +781,35 @@ impl State {
                 return Err(format!(
                     "合并会使「{}」的图片或引用失效，请整库选择一侧或先整理引用。",
                     page.title
+                )
+                .into());
+            }
+        }
+        // A point can depend on a page without a single Markdown link. Allow
+        // an existing grey binding, but never create one by mixing the sides.
+        for (id, point) in &self.points {
+            let Some(note) = &point.note else { continue };
+            let page = &self.pages[note]; // validate() already checked existence and ownership.
+            let unavailable = |p: &Page| {
+                if page.deleted.is_some() {
+                    p.deleted.is_some()
+                } else if let Some(key) = &point.anchor {
+                    p.body.anchors.get(key).is_some_and(|a| a.state != "ok")
+                } else {
+                    empty_pages.contains(note) && p.body.digest == page.body.digest
+                }
+            };
+            if unavailable(page)
+                && ![l, r].iter().any(|side| {
+                    side.points
+                        .get(id)
+                        .is_some_and(|p| p.note == point.note && p.anchor == point.anchor)
+                        && side.pages.get(note).is_some_and(unavailable)
+                })
+            {
+                return Err(format!(
+                    "合并会使知识「{}」在「{}」中的原文失效，请整库选择一侧或先调整绑定。",
+                    point.name, page.title
                 )
                 .into());
             }

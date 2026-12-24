@@ -1,3 +1,18 @@
+export function pendingKey(library:string,scope:'tree'|'points') {
+  return 'mycloud:desktop:'+scope+':'+library
+}
+
+// Dismissing a warning or refreshing a view cannot establish that a pending
+// record was cleared. Re-read the durable slots at the receive boundary.
+export function hasPendingChange(library:string) {
+  try {
+    return localStorage.getItem(pendingKey(library,'tree'))!==null ||
+      localStorage.getItem(pendingKey(library,'points'))!==null
+  } catch {
+    return true
+  }
+}
+
 // One small, local acknowledgement per writer scope. Losing this hint can
 // only retain a receipt; it must never keep an otherwise valid write pending.
 export function previousReceipt(library:string,scope:string) {

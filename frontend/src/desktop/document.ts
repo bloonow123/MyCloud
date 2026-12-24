@@ -112,15 +112,14 @@ const retryHint='未找到凭据。重试只会提交上次保存的内容，后
 const storageWarning='无法更新本机草稿，未保存的输入可能只在内存中，请勿直接退出。'
 const traceWarning='正文与草稿相同，但无法核实编辑轨迹。'
 
-// Identical text can still move a binding. Check that a decoded trace can
-// actually reproduce those bytes before treating it as a no-op or a move.
+// A decodable trace with the right length can still describe a different draft.
+// Never preview positions or submit edits unless they reproduce the text.
 function draftTrace(raw:unknown,text:string,base:string) {
   const trace=loadChanges(raw,text.length)
-  if (!trace || text!==base) return trace
-  if (trace.length!==base.length) return
+  if (!trace || trace.length!==base.length) return
   const doc=Text.of(base.split('\n'))
   try {
-    if (trace.apply(doc).eq(doc)) return trace
+    if (trace.apply(doc).toString()===text) return trace
   } catch {
     // Keep the raw draft for review, just like an unreadable JSON trace.
   }
@@ -130,7 +129,12 @@ function unchangedTrace(raw:unknown, trace:ChangeSet|undefined) {
   return raw===undefined || (trace!==undefined && !shifted(trace))
 }
 
-export async function openDocument(library:string, id:PageId, drafts=draft) {
+type DocumentOptions = {
+  drafts?:typeof draft
+  onSave?:(result:'confirmed'|'unknown')=>void
+}
+
+export async function openDocument(library:string, id:PageId, {drafts=draft,onSave}:DocumentOptions={}) {
   let warning=''
   let readable=true
   let recovery=await drafts(library,id).catch(()=>{
@@ -141,6 +145,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
   const pending=shallowRef(recovery?.pending)
   let retry=false
   if (recovery && pending.value) {
+    let confirmed=false
     try {
       const result=await lookup(library,id,pending.value)
       if (result && 'notAccepted' in result) {
@@ -152,6 +157,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
         try { await drafts(library,id,recovery) } catch { warning=storageWarning }
       } else if (result) {
         const receipt=result
+        confirmed=true
         const after=draftTrace(recovery.tail,recovery.text,pending.value.request.text)
         recovery=recovery.text===pending.value.request.text && unchangedTrace(recovery.tail,after) ? undefined
           : {...recovery,revision:receipt.revision,pending:undefined,changes:recovery.tail,tail:undefined}
@@ -167,6 +173,9 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     } catch (error) {
       warning=reason(error)+' · 上次保存尚未核实，请先恢复草稿。'
     }
+    // The receipt may be confirmed before this tab even exists in the workspace.
+    if (confirmed) onSave?.('confirmed')
+    else if (pending.value) onSave?.('unknown')
   }
   let saved=await invoke<Note>('read_note',{library,id})
   saved.text=saved.text.replace(/\r\n?/g,'\n')
@@ -174,7 +183,9 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
   let tail:ChangeSet|undefined
   const trace=recovery && draftTrace(recovery.changes,recovery.text,saved.text)
   const restored=recovery?.revision===saved.revision ? trace : undefined
-  if (recovery?.changes!==undefined && !trace && !warning) warning='草稿编辑轨迹损坏，恢复后请核对引用位置。'
+  if (recovery?.revision===saved.revision && recovery.changes!==undefined && !trace && !warning) {
+    warning='草稿编辑轨迹损坏，恢复后请核对引用位置。'
+  }
   // A byte-identical copy is not a draft unless it still carries a request
   // or a moved (or unreadable) edit trace. Don't hide a slot until its
   // removal succeeds: it also guards remote reception and page organization.
@@ -424,6 +435,8 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
       const retained=await flush()
       if (confirmed && retained) acknowledge(library,'note:'+id,confirmed)
       page.writing=false
+      if (confirmed) onSave?.('confirmed')
+      else if (pending.value) onSave?.('unknown')
     }
   }
   return page

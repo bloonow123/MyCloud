@@ -107,6 +107,26 @@ fn table(first: &str, next: &str) -> bool {
         })
 }
 
+// v10 counted any line containing '|' as a table continuation. Keep existing
+// element boundaries, but a standalone knowledge embed at the tail may also
+// begin its own range when all its pipes are escaped in the label.
+fn embedded_table_tail(line: &str) -> bool {
+    if !line.trim_end().ends_with(" \"mc:embed\")") {
+        return false;
+    }
+    let mut bytes = line.bytes();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' => {
+                bytes.next();
+            }
+            b'|' => return false,
+            _ => {}
+        }
+    }
+    super::citations(line).iter().any(|c| c.embed)
+}
+
 impl<'a> Structure<'a> {
     fn new(text: &'a str) -> Self {
         let starts: Vec<_> = std::iter::once(0)
@@ -223,10 +243,19 @@ impl<'a> Structure<'a> {
         match kind {
             "section" => self.sections.get(&start).map(|&stop| (start, stop)),
             "element" => self.block(start).map(|b| (b.start, b.end)),
-            "range" if start < end && end <= self.broken => Some((
-                self.block(start).map_or(start, |b| b.start),
-                self.block(end - 1).map_or(end, |b| b.end),
-            )),
+            "range" if start < end && end <= self.broken => {
+                let left = self.block(start).map_or(start, |b| {
+                    if b.name == "表格"
+                        && b.end == start + 1
+                        && embedded_table_tail(self.line(start))
+                    {
+                        start
+                    } else {
+                        b.start
+                    }
+                });
+                Some((left, self.block(end - 1).map_or(end, |b| b.end)))
+            }
             _ => None,
         }
     }

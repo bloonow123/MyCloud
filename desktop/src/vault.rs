@@ -413,6 +413,9 @@ fn connect(desktop: &Desktop, id: &str, home: &Path, repo: &str, branch: &str) -
     if remote.git.head()?.is_some() {
         return Err("目标分支已有数据，已保留原同步目标，请换一个空分支".into());
     }
+    if remote.git.observed(&config.lineage)?.is_some() {
+        return Err("目标分支曾有已核实的版本，不能自动重建，请换一个新分支".into());
+    }
     let batch = prepare(desktop, id, &config, &remote.git)?.ok_or("未生成首次同步快照")?;
     let previous = Previous {
         repo: config.repo,
@@ -527,6 +530,8 @@ fn finish_push(
         sent?;
         return Err("尚未确认远端提交，请再次同步".into());
     }
+    // A later head may contain other, as yet unverified snapshots.
+    git.remember_verified(&config.lineage, &checkpoint.head)?;
     current(desktop, Some(id), |ws| {
         checkpoint.confirm(&ws.db)?;
         let changed = archive::content(&ws.db)? != checkpoint.content
@@ -555,18 +560,33 @@ fn sync(
     let remote = Remote::open(home, &config.repo, &config.branch)?;
     let git = &remote.git;
     let head = git.fetch()?;
+    // Settle a proven push first. A rewind must never authorize a retry or
+    // discard an outstanding batch merely because its expected parent is back.
+    if let Some(pending) = &config.outgoing
+        && confirmed(git, &pending.batch.head, head.as_deref())?
+    {
+        current(desktop, Some(id), |ws| pending.batch.confirm(&ws.db))?;
+        config.base = Some(pending.batch.clone());
+        config.outgoing = None;
+    }
+    // A verified but deferred update is not the comparison base. It must
+    // nevertheless remain in the history, even across windows or restarts.
+    let observed = git.observed(&config.lineage)?;
+    if let Some(previous) = &observed
+        && !confirmed(git, previous, head.as_deref())?
+    {
+        return Ok(conflict(
+            "远端分支已消失、分叉或回退，未包含本机已核实的版本",
+        ));
+    }
     if let Some(pending) = config.outgoing.take() {
-        if confirmed(git, &pending.batch.head, head.as_deref())? {
-            current(desktop, Some(id), |ws| pending.batch.confirm(&ws.db))?;
-            config.base = Some(pending.batch);
-        } else if head.as_deref() == config.head() {
-            if !upload {
-                return Ok(json!({"changed":true,"message":"已核对，仍有一笔提交等待上传。"}));
-            }
-            return finish_push(desktop, id, &config, &pending, git);
-        } else {
+        if head.as_deref() != config.head() {
             return raced(desktop, id, head.as_deref(), &pending);
         }
+        if !upload {
+            return Ok(json!({"changed":true,"message":"已核对，仍有一笔提交等待上传。"}));
+        }
+        return finish_push(desktop, id, &config, &pending, git);
     }
 
     if head.as_deref() != config.head() {
@@ -578,7 +598,7 @@ fn sync(
         let Some(head) = head else {
             return Ok(conflict("原数据分支已不存在，不能自动重建"));
         };
-        if !git.ancestor(&base.head, &head)? {
+        if observed.as_ref() != Some(&base.head) && !git.ancestor(&base.head, &head)? {
             return Ok(conflict("远端历史已分叉或回退"));
         }
         let dir = current(desktop, Some(id), |ws| {
@@ -588,6 +608,9 @@ fn sync(
         let info = archive::verify(dir.path())?;
         if info.lineage != config.lineage {
             return Ok(conflict("远端与本机不属于同一知识库"));
+        }
+        if observed.as_ref() != Some(&head) {
+            git.remember_verified(&config.lineage, &head)?;
         }
         let local = current(desktop, Some(id), |ws| archive::content(&ws.db))?;
         if info.content == local || info.content == base.content {
@@ -623,6 +646,11 @@ fn sync(
                 )
             });
         }
+    } else if let Some(head) = head
+        && observed.as_ref() != Some(&head)
+    {
+        // Seed older caches and record a push confirmed after a lost receipt.
+        git.remember_verified(&config.lineage, &head)?;
     }
     if !upload {
         let changed = current(desktop, Some(id), |ws| {
@@ -862,16 +890,18 @@ fn execute(
                 .filter(|b| Some(b.library.as_str()) == id && b.head == request.commit)
                 .ok_or("待接收版本已变化，请重新检查远端")?;
             if request.action == "apply" {
-                current(desktop, id, |ws| {
+                let lineage = current(desktop, id, |ws| {
                     let config = Config::read(ws, home)?;
                     if !config.enabled || config.repo != batch.repo || config.branch != batch.branch
                     {
                         return Err("请先确认当前同步目标".into());
                     }
-                    Ok(())
+                    Ok(config.lineage)
                 })?;
                 let remote = Remote::open(home, &batch.repo, &batch.branch)?;
-                if remote.git.head()?.as_deref() != Some(&batch.head) {
+                if remote.git.head()?.as_deref() != Some(&batch.head)
+                    || remote.git.observed(&lineage)?.as_ref() != Some(&batch.head)
+                {
                     *incoming = None;
                     return Err("云端已有新变化，请重新检查差异".into());
                 }
@@ -942,7 +972,15 @@ fn execute(
             };
             let staging = temporary(home, ".download-")?;
             remote.git.export(&commit, staging.path())?;
-            archive::verify(staging.path())?;
+            let info = archive::verify(staging.path())?;
+            if join {
+                if let Some(previous) = remote.git.observed(&info.lineage)?
+                    && !confirmed(&remote.git, &previous, Some(&commit))?
+                {
+                    return Err("远端历史已分叉或回退，请从远端历史恢复独立副本对照".into());
+                }
+                remote.git.remember_verified(&info.lineage, &commit)?;
+            }
             let Some(parent) = choose("选择本地位置，将在此新建知识库，不替换现有目录")?
             else {
                 return Ok(cancelled);

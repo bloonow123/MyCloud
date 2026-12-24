@@ -359,7 +359,7 @@ test('desktop vault: a switch can stop waiting without accepting a late reply fo
   vault.committed()
   const leaving=vault.finish(true)
   vault.skipWait()
-  assert.equal(await leaving,true)
+  assert.equal(await leaving,'skipped')
   library='work'
   const second=vault.attach()
   check.resolve(incoming)
@@ -378,7 +378,7 @@ test('desktop vault: saving during startup still allows an exit upload after a c
   vault.committed()
   const leaving=vault.finish()
   check.resolve({status:linked})
-  assert.equal(await leaving,false)
+  assert.equal(await leaving,'done')
   await opening
   assert.deepEqual(actions(),['status','check','sync'])
 })
@@ -397,7 +397,7 @@ for (const switching of [true,false]) {
     vault.committed()
     const finish=vault.finish(switching)
     first.resolve({status:{...linked,base:'B'},changed:true})
-    assert.equal(await finish,false)
+    assert.equal(await finish,'done')
     await sending
     assert.deepEqual(actions(),['status','check','sync','sync'])
     assert.equal(vault.badge.value,'已同步')
@@ -446,9 +446,26 @@ test('desktop vault: exit waits for the current backup before uploading the last
   assert.equal(vault.action.value,'autoBackup')
   assert.deepEqual(actions(),['status','autoBackup','check','autoBackup'])
   backup.resolve({status,backedUp:true})
-  assert.equal(await leaving,false)
+  assert.equal(await leaving,'done')
   assert.deepEqual(actions(),['status','autoBackup','check','autoBackup','sync'])
   assert.equal(vault.badge.value,'已同步')
+})
+
+test('desktop vault: a timeout during local backup cancels exit without interrupting the backup or later sync',async t=>{
+  const backup=Promise.withResolvers()
+  const status={...linked,automatic:true}
+  const {vault,actions,advance}=setup(t,({action})=>action==='autoBackup'?backup.promise:{status})
+  const opening=vault.attach()
+  await new Promise(resolve=>setImmediate(resolve))
+  const leaving=vault.finish()
+  await advance(15_000)
+  assert.equal(await leaving,'cancelled')
+  assert.equal(vault.action.value,'autoBackup')
+  backup.resolve({status,backedUp:true})
+  await opening
+  vault.committed()
+  await vault.finish()
+  assert.deepEqual(actions(),['status','autoBackup','check','sync'])
 })
 
 test('desktop vault: a failed startup backup does not skip or race the exit upload',async t=>{
@@ -461,7 +478,7 @@ test('desktop vault: a failed startup backup does not skip or race the exit uplo
   const leaving=vault.finish()
   backup.reject('空间不足')
   await opening
-  assert.equal(await leaving,false)
+  assert.equal(await leaving,'done')
   assert.deepEqual(actions(),['status','autoBackup','sync'])
   assert.match(vault.error.value,/空间不足/)
 })

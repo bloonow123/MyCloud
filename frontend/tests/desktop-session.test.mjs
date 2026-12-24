@@ -38,7 +38,7 @@ function setup(t,handle,beforeWrite) {
     if (cmd==='save_note') writes.push(structuredClone(args.request))
     return handle(cmd,args.request)
   })
-  return {note,writes,open:(library='home',id=note.id)=>openDocument(library,id,drafts),
+  return {note,writes,open:(library='home',id=note.id)=>openDocument(library,id,{drafts}),
     draft:()=>slots.get('home/scratch')}
 }
 
@@ -465,6 +465,23 @@ test('desktop: a decodable trace cannot discard a draft if replay would produce 
   assert.equal(lib.draft(),undefined)
 })
 
+test('desktop: recovery keeps changed text without publishing a decodable but unrelated trace',async t=>{
+  const lib=setup(t,(_cmd,request)=>receipt(request))
+  const page=await lib.open()
+  edit(page,'新稿')
+  await page.flush()
+  lib.draft().changes=[[2,'别处']]
+  const reopened=await lib.open()
+  assert.match(reopened.error,/轨迹/)
+  await reopened.restore(asText)
+  assert.equal(reopened.dirty,true)
+  assert.equal(lib.draft().text,'新稿')
+  await reopened.save()
+  assert.equal(lib.writes[0].text,'新稿')
+  assert.equal(lib.writes[0].edits,undefined)
+  assert.equal(reopened.dirty,false)
+})
+
 test('desktop: delayed confirmation keeps a damaged tail but never replaces newer typing',async t=>{
   let offline=true
   const lib=setup(t,(cmd,request)=>{
@@ -518,10 +535,10 @@ test('desktop: a failed draft removal keeps the recovery choice and permits anot
 test('desktop: an unreadable slot is not erased or overwritten by a later flush',async t=>{
   setup(t,assert.fail)
   const writes=[]
-  const page=await openDocument('home','scratch',async(_library,_id,value)=>{
+  const page=await openDocument('home','scratch',{async drafts(_library,_id,value){
     if (value===undefined) throw new Error('读取中断')
     writes.push(value)
-  })
+  }})
   assert.match(page.error,/无法读取/)
   await page.flush()
   edit(page,'只在内存中的文字')

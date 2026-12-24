@@ -518,6 +518,11 @@ impl Workspace {
             return Err("原文已改变，未覆盖本机内容".into());
         }
         references::apply(&tx, &request.id, next, &anchors)?;
+        // A citation can extend a mapped range. Reject an invalid final
+        // boundary here, not on the next open or backup of the entire library.
+        if anchors.as_array().is_some_and(|plan| !plan.is_empty()) {
+            references::verify_ranges(&tx, &request.id, &request.text)?;
+        }
         references::reindex(&tx, &request.id, &request.text)?;
         tx.execute(
             "INSERT INTO note_operations(request,fingerprint,note,revision) VALUES(?,?,?,?)",

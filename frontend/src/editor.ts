@@ -215,6 +215,21 @@ export function createEditor(parent: HTMLElement, s: EditorDocument, paragraphGa
   }
   return {
     view, insertImage,
+    focus() {
+      const restoring = !view.hasFocus
+      view.focus()
+      // When a hidden tab regains focus Chromium may put the DOM caret at
+      // zero while CodeMirror still caches its old position. A jump to that
+      // same position won't write the caret before the next selectionchange.
+      const {main, ranges} = view.state.selection
+      if (!restoring || !view.hasFocus || view.compositionStarted || ranges.length !== 1 || !main.empty || !main.head) return
+      const sel = view.dom.ownerDocument.getSelection()
+      if (!sel?.isCollapsed || !sel.anchorNode || !view.contentDOM.contains(sel.anchorNode) ||
+          view.posAtDOM(sel.anchorNode, sel.anchorOffset) !== 0) return
+      if (!view.visibleRanges.some(r => r.from <= main.head && main.head <= r.to)) return
+      const {node, offset} = view.domAtPos(main.head)
+      sel.collapse(node, offset)
+    },
     canCite() {
       const at=view.state.selection.main.head
       const tree=syntaxTree(view.state)
