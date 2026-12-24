@@ -14,6 +14,7 @@ fn edit(ws: &Workspace, text: &str) -> Save {
         base: 1,
         text: text.into(),
         assets: vec![],
+        release: None,
         edits: None,
         confirmation: None,
     }
@@ -53,6 +54,39 @@ fn lost_confirmation_and_late_replay_do_not_republish() {
     assert_eq!(ws.save(next).unwrap().revision, 3);
     assert_eq!(ws.save(illustrated(&ws)).unwrap().revision, 2);
     assert_eq!(ws.read("scratch").unwrap().text, "下一版");
+}
+
+#[test]
+fn only_an_acknowledged_save_of_the_same_page_is_released_on_commit() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::with_scratch(dir.path(), &["another"])?;
+    ws.save(edit(&ws, "第一稿")).unwrap();
+    let mut other = edit(&ws, "其他页");
+    other.id = "another".into();
+    other.request_id = uuid::Uuid::from_u128(1).to_string();
+    other.release = Some(REQUEST.into());
+    ws.save(other).unwrap();
+    assert!(ws.lookup(&edit(&ws, "第一稿"))?.is_some());
+
+    let mut next = edit(&ws, "第二稿");
+    next.base = 2;
+    next.request_id = SECOND.into();
+    next.release = Some(REQUEST.into());
+    let verified = next.validate(&ws.id)?;
+    ws.prepare(&next, &verified)?.rollback()?;
+    assert!(ws.lookup(&edit(&ws, "第一稿"))?.is_some());
+    ws.save(next).unwrap();
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    let mut replay = edit(&ws, "第二稿");
+    replay.base = 2;
+    replay.request_id = SECOND.into();
+    // The new request fingerprint does not include receipt maintenance.
+    assert_eq!(ws.lookup(&replay)?.unwrap().revision, 3);
+    assert!(ws.lookup(&edit(&ws, "第一稿")).is_err());
+    assert!(ws.save(edit(&ws, "第一稿")).is_err());
+    assert_eq!(ws.read("scratch")?.text, "第二稿");
+    Ok(())
 }
 
 fn accept_illustrated(ws: &mut Workspace) -> Checked<(PathBuf, PathBuf)> {

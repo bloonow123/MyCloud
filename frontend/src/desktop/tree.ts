@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { computed, ref, shallowRef } from 'vue'
+import { acknowledge, previousReceipt } from './receipts.ts'
 import type { Change, Page } from '../tree'
 
 type Snapshot = { library:string; treeVersion:number; notes:Page[] }
@@ -90,7 +91,7 @@ export function useDesktopTree(beforePurgeRetry:(library:string,id:string)=>Prom
     warning.value=''
     try {
       if (change) {
-        const command={...change,library,base,requestId:crypto.randomUUID()}
+        const command={...change,library,base,requestId:crypto.randomUUID(),...previousReceipt(library,'tree')}
         const record={command,digest:await checksum(command)}
         // One writer, one outstanding tree operation per library. Losing
         // this key could turn a lost response into a second created page.
@@ -141,6 +142,7 @@ export function useDesktopTree(beforePurgeRetry:(library:string,id:string)=>Prom
         throw new Error('页面树与已确认的操作不一致')
       }
       finish()
+      acknowledge(library,'tree',receipt.requestId)
       return {command:request,id:receipt.id}
     } catch (error) {
       if (change && !pending.value) throw new Error(reason(error))

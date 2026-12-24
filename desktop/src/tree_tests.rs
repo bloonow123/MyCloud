@@ -180,6 +180,38 @@ fn lost_receipt_is_reused_and_request_ids_cannot_cross_write_types() -> Checked<
 }
 
 #[test]
+fn acknowledged_tree_receipts_can_be_released_but_cannot_be_retried() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path())?;
+    let first = command(
+        &ws,
+        1,
+        json!({"action":"create","parent":null,"title":"第一篇"}),
+    );
+    let original = serde_json::to_value(&first)?;
+    ws.change_tree(first).unwrap();
+    let mut next = command(
+        &ws,
+        2,
+        json!({"action":"create","parent":null,"title":"第二篇"}),
+    );
+    let replay = serde_json::to_value(&next)?;
+    next.release = Some(Uuid::from_u128(1).to_string());
+    let expected = ws.change_tree(next).unwrap();
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    assert_eq!(
+        ws.lookup_tree(&serde_json::from_value(replay)?)?,
+        Some(expected)
+    );
+    let old = serde_json::from_value(original)?;
+    assert!(ws.lookup_tree(&old).is_err());
+    assert!(ws.change_tree(old).is_err());
+    assert_eq!(ws.pages()?.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn creation_rolls_back_as_one_unit_then_reuses_the_original_receipt() -> Checked<()> {
     let dir = tempdir()?;
     let mut ws = Workspace::with_scratch(dir.path(), &[])?;
@@ -273,8 +305,7 @@ fn a_missing_tree_with_history_is_not_a_fresh_library() -> Checked<()> {
     let dir = tempdir()?;
     let mut ws = Workspace::create(dir.path())?;
     add(&mut ws, 1, None, "第一篇");
-    ws.db
-        .execute_batch("DELETE FROM link_index; DELETE FROM notes;")?;
+    ws.db.execute_batch("DELETE FROM notes;")?;
     drop(ws);
     assert!(Workspace::open(dir.path(), None).is_err());
     Ok(())
@@ -319,14 +350,15 @@ fn extraction_preserves_line_endings_and_commits_both_pages_with_the_receipt() -
     let dir = tempdir()?;
     let mut ws = Workspace::with_scratch(dir.path(), &[])?;
     let target = add(&mut ws, 1, None, "目标");
-    let text = format!("前言📝\r\n# 章节\n[入口]({target}.md)\r\n\r\n# 下一章\n说明");
+    let text =
+        format!("前言📝\r\n# 章节\n[入口]({target}.md) [原始路径](intro.md)\r\n\r\n# 下一章\n说明");
     change_text(&mut ws, 2, "scratch", &text)?;
     let change = extraction(&mut ws)?;
     let (receipt, hash) = change.identify(&ws)?;
     let tx = change.prepare(&ws, &receipt, &hash)?;
     assert_eq!(
         crate::store::document_at(&tx, &receipt.id)?.1,
-        format!("# 章节\n[入口]({target}.md)")
+        format!("# 章节\n[入口]({target}.md) [原始路径](intro.md)")
     );
     tx.rollback()?;
     assert_eq!(crate::store::document(&ws, "scratch")?.1, text);
@@ -347,7 +379,7 @@ fn extraction_preserves_line_endings_and_commits_both_pages_with_the_receipt() -
     assert_eq!(siblings(&ws, Some("scratch")), ["子[一]"]);
     assert_eq!(
         crate::store::document(&ws, &receipt.id)?.1,
-        format!("# 章节\n[入口]({target}.md)")
+        format!("# 章节\n[入口]({target}.md) [原始路径](intro.md)")
     );
     assert_eq!(
         crate::store::document(&ws, "scratch")?.1,
@@ -574,17 +606,8 @@ fn purge_removes_files_orphan_assets_and_blocks_point_dependencies() -> Checked<
     assert!(crate::store::document(&ws, &victim).is_err());
     assert!(!dir.path().join("assets").join(&only_img).exists());
     assert!(dir.path().join("assets").join(&shared_img).exists());
-    assert!(
-        ws.db
-            .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
-            .exists([&victim])?
-    );
-    let removed = ws
-        .db
-        .prepare("SELECT name FROM purged_assets WHERE note=?")?
-        .query_map([&victim], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    assert_eq!(removed, [only_img]);
+    assert!(!crate::store::registered(&ws, &only_img)?);
+    assert!(crate::store::registered(&ws, &shared_img)?);
     assert!(
         !ws.db
             .prepare("SELECT 1 FROM visits WHERE kind='page' AND subject=?")?
@@ -592,7 +615,7 @@ fn purge_removes_files_orphan_assets_and_blocks_point_dependencies() -> Checked<
     );
     assert!(
         !ws.db
-            .prepare("SELECT 1 FROM operations WHERE note=?")?
+            .prepare("SELECT 1 FROM note_operations WHERE note=?")?
             .exists([&victim])?
     );
 
@@ -702,16 +725,7 @@ fn purge_recovers_across_crash_boundaries_and_stops_on_external_edits() -> Check
             let mut ws = Workspace::open(dir.path(), None)?;
             assert!(crate::store::document(&ws, &victim).is_err());
             assert!(!img.exists());
-            assert!(
-                ws.db
-                    .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
-                    .exists([&victim])?
-            );
-            assert!(
-                ws.db
-                    .prepare("SELECT 1 FROM purged_assets WHERE note=? AND name=?")?
-                    .exists([&victim, &image])?
-            );
+            assert!(!crate::store::registered(&ws, &image)?);
             assert_eq!(ws.lookup_tree(&req)?.as_ref(), Some(&receipt));
         }
     }

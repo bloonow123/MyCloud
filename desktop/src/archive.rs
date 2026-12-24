@@ -1,19 +1,20 @@
-//! Portable snapshots contain authoritative records, not a copy of an active
-//! SQLite database. Files are always named by verified IDs, never manifest paths.
+//! A portable snapshot is one sanitized SQLite backup and the exact set of
+//! registered images. Only the Git adapter knows about database blocks.
 use crate::{
     files::{
-        Checked, IMAGE_LIMIT, TEXT_LIMIT, check_dirs, checked, create, digest, images, read_file,
-        sync_dir, valid_id, valid_image_name,
+        Checked, check_dirs, checked, create, images, read_file, sync_dir, valid_id,
+        valid_image_name,
     },
     references, store,
     workspace::{self, Workspace},
 };
-use rusqlite::{Connection, Transaction, backup, params, types::ValueRef};
+use rusqlite::{Connection, OpenFlags, backup, types::ValueRef};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs::{self, File},
+    io::{self, Read},
     path::Path,
 };
 
@@ -21,84 +22,18 @@ use std::{
 #[path = "archive_tests.rs"]
 mod tests;
 
-const MANIFEST: &str = "manifest.json";
-const LIMIT: u64 = 64 * 1024 * 1024;
+pub(crate) const MANIFEST: &str = "manifest.json";
+pub(crate) const DATABASE: &str = "mycloud.sqlite3";
+pub(crate) const MANIFEST_LIMIT: u64 = 8 * 1024 * 1024;
+const FORMAT: u32 = 2;
 const MAX_VERSION: i64 = 9_007_199_254_740_991;
+pub(crate) const PORTABLE_ID: &str = "00000000000000000000000000000000";
 
-// All identifiers used to construct SQL are fixed here, not in the archive.
-struct Table {
-    file: &'static str,
-    name: &'static str,
-    columns: &'static str,
-    order: &'static str,
-}
-
-const TABLES: &[Table] = &[
-    Table {
-        file: "pages.json",
-        name: "notes",
-        columns: "id,title,parent,position,revision,digest,deleted_at",
-        order: "id",
-    },
-    Table {
-        file: "assets.json",
-        name: "assets",
-        columns: "name",
-        order: "name",
-    },
-    Table {
-        file: "anchors.json",
-        name: "anchors",
-        columns: "id,note,kind,start,end,revision,state",
-        order: "id",
-    },
-    Table {
-        file: "points.json",
-        name: "points",
-        columns: "id,name,description,note,anchor,merged_into",
-        order: "id",
-    },
-    Table {
-        file: "visits.json",
-        name: "visits",
-        columns: "kind,subject,day,first_ms,last_ms,entries,duration_ms",
-        order: "kind,subject,day",
-    },
-    Table {
-        file: "purged.json",
-        name: "purged_notes",
-        columns: "id,purged_at",
-        order: "id",
-    },
-    Table {
-        file: "purged-assets.json",
-        name: "purged_assets",
-        columns: "note,name",
-        order: "note,name",
-    },
-];
-
-pub(crate) fn file_limit(relative: &str) -> Option<u64> {
-    if relative == MANIFEST {
-        Some(1024 * 1024)
-    } else if TABLES.iter().any(|t| t.file == relative) {
-        Some(LIMIT)
-    } else if let Some(id) = relative
-        .strip_prefix("notes/")
-        .and_then(|v| v.strip_suffix(".md"))
-    {
-        valid_id(id).then_some(TEXT_LIMIT)
-    } else {
-        relative
-            .strip_prefix("assets/")
-            .filter(|s| valid_image_name(s))
-            .map(|_| IMAGE_LIMIT)
-    }
-}
-
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Info {
     pub lineage: String,
+    pub device: String,
     pub digest: String,
     pub content: String,
     pub pages: usize,
@@ -107,130 +42,110 @@ pub struct Info {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct State {
+pub(crate) struct Manifest {
     format: u32,
     schema: i64,
-    lineage: String,
-    tree_version: i64,
-    point_version: i64,
-    tables: BTreeMap<String, String>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Manifest {
     created_at: String,
-    state: State,
-    digest: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub images: Vec<String>,
+    info: Info,
 }
 
 fn hex_id(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
 }
 
-impl State {
-    fn hash(&self) -> Checked<String> {
-        Ok(digest(&serde_json::to_vec(self)?))
-    }
-
-    fn info(mut self, db: &Connection) -> Checked<Info> {
-        let digest = self.hash()?;
-        self.tables.remove("visits.json");
-        let content = self.hash()?;
-        let (pages, assets) = db.query_row(
-            "SELECT (SELECT count(*) FROM notes),(SELECT count(*) FROM assets)",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(Info {
-            lineage: self.lineage,
-            digest,
-            content,
-            pages,
-            assets,
-        })
-    }
+fn device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|s| valid_text(s, 255) && !s.is_empty())
+        .unwrap_or_else(|| "未知设备".into())
 }
 
-fn field(table: &str, column: &str, raw: ValueRef<'_>) -> Checked<Value> {
-    match raw {
-        ValueRef::Null => Ok(Value::Null),
-        ValueRef::Integer(n) if (0..=MAX_VERSION).contains(&n) => Ok(n.into()),
-        ValueRef::Text(bytes) => {
-            let text = std::str::from_utf8(bytes)?;
-            let legal = match (table, column) {
-                ("notes", "id") | ("purged_notes", "id") | ("purged_assets", "note") => {
-                    valid_id(text)
+fn valid_text(s: &str, max: usize) -> bool {
+    s.trim() == s && !s.chars().any(char::is_control) && s.chars().count() <= max
+}
+
+// Stable types and boundaries; no rowids, per-device revision counters, or
+// dependence on the physical order of pages in the backup.
+fn hash_rows(db: &Connection, hash: &mut Sha256, sql: &str) -> Checked<()> {
+    let mut stmt = db.prepare(sql)?;
+    let columns = stmt.column_count();
+    let mut rows = stmt.query([])?;
+    hash.update(b"T");
+    while let Some(row) = rows.next()? {
+        hash.update(b"R");
+        for i in 0..columns {
+            match row.get_ref(i)? {
+                ValueRef::Null => hash.update(b"N"),
+                ValueRef::Integer(n) if (0..=MAX_VERSION).contains(&n) => {
+                    hash.update(b"I");
+                    hash.update(n.to_le_bytes());
                 }
-                ("assets" | "purged_assets", "name") => valid_image_name(text),
-                ("points", "id") => store::request_valid(text),
-                ("anchors", "id") => hex_id(text),
-                ("notes", "title") | ("points", "name") => text.chars().count() <= 120,
-                ("points", "description") => text.chars().count() <= 500,
-                _ => true,
-            };
-            if !legal
-                || (column != "description" && text.is_empty())
-                || text.trim() != text
-                || text.chars().any(char::is_control)
-            {
-                return Err("快照标识或元数据文字无效".into());
+                ValueRef::Text(bytes) => {
+                    std::str::from_utf8(bytes)?;
+                    hash.update(b"S");
+                    hash.update((bytes.len() as u64).to_le_bytes());
+                    hash.update(bytes);
+                }
+                _ => return Err("快照字段类型或数值无效".into()),
             }
-            Ok(text.into())
         }
-        _ => Err("快照字段类型或数值无效".into()),
     }
+    Ok(())
 }
 
-impl Table {
-    fn bytes(&self, db: &Connection) -> Checked<Vec<u8>> {
-        let sql = format!(
-            "SELECT {} FROM {} ORDER BY {}",
-            self.columns, self.name, self.order
-        );
-        let mut stmt = db.prepare(&sql)?;
-        let mut rows = stmt.query([])?;
-        let mut out = b"[\n".to_vec();
-        while let Some(row) = rows.next()? {
-            let mut record = BTreeMap::new();
-            for (i, column) in self.columns.split(',').enumerate() {
-                record.insert(column, field(self.name, column, row.get_ref(i)?)?);
-            }
-            if out.len() > 2 {
-                out.extend(b",\n")
-            }
-            serde_json::to_writer(&mut out, &record)?;
-            if out.len() + 3 > LIMIT as usize {
-                return Err("单个元数据表超过 64 MiB".into());
-            }
-        }
-        out.extend(b"\n]\n");
-        Ok(out)
+/// Metadata comparison only: body and image hashes are checked against their
+/// bytes separately, when producing and verifying the snapshot.
+pub(crate) fn content(db: &Connection) -> Checked<String> {
+    if !db
+        .prepare(
+            "SELECT 1 FROM library WHERE singleton=1 AND note_count=(SELECT count(*) FROM notes)",
+        )?
+        .exists([])?
+    {
+        return Err("页面总数与工作库登记不符，请保留原库".into());
     }
+    let mut hash = Sha256::new();
+    for sql in [
+        "SELECT id,title,parent,position,digest,deleted_at FROM notes ORDER BY id",
+        "SELECT id,note,kind,start,end,state FROM anchors ORDER BY id",
+        "SELECT id,name,description,note,anchor,merged_into FROM points ORDER BY id",
+        "SELECT name FROM assets ORDER BY name",
+    ] {
+        hash_rows(db, &mut hash, sql)?;
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
 
-    fn insert(&self, tx: &Transaction<'_>, src: &Path, expected: &str) -> Checked<()> {
-        let bytes = read_file(&src.join(self.file), LIMIT)?;
-        if digest(&bytes) != expected {
-            return Err("快照元数据摘要不一致".into());
-        }
-        let extract = self
-            .columns
-            .split(',')
-            .map(|column| format!("json_extract(value,'$.{column}')"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "INSERT INTO {}({}) SELECT {extract} FROM json_each(?1) ORDER BY key",
-            self.name, self.columns
-        );
-        tx.execute(&sql, [std::str::from_utf8(&bytes)?])?;
-        // A valid SQL insert alone would allow SQLite type coercion, dropped
-        // properties or duplicate keys. Require exact round-trip representation.
-        if self.bytes(tx)? != bytes {
-            return Err("快照字段或记录次序无效".into());
-        }
-        Ok(())
+fn info(db: &Connection, lineage: &str, device: String) -> Checked<Info> {
+    if !hex_id(lineage) || device.is_empty() || !valid_text(&device, 255) {
+        return Err("快照来源标识无效".into());
     }
+    let content = content(db)?;
+    let mut hash = Sha256::new();
+    hash.update(lineage);
+    hash.update(&content);
+    hash_rows(
+        db,
+        &mut hash,
+        "SELECT kind,subject,day,first_ms,last_ms,entries,duration_ms FROM visits ORDER BY kind,subject,day",
+    )?;
+    let (pages, assets) = db.query_row(
+        "SELECT note_count,(SELECT count(*) FROM assets) FROM library WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(Info {
+        lineage: lineage.into(),
+        device,
+        digest: format!("{:x}", hash.finalize()),
+        content,
+        pages,
+        assets,
+    })
 }
 
 fn quiet(ws: &Workspace) -> Checked<()> {
@@ -239,7 +154,7 @@ fn quiet(ws: &Workspace) -> Checked<()> {
         .db
         .prepare(
             "SELECT 1 FROM assets WHERE pending IS NOT NULL
-                     UNION ALL SELECT 1 FROM tree_operations WHERE pending IS NOT NULL",
+         UNION ALL SELECT 1 FROM tree_operations WHERE pending IS NOT NULL",
         )?
         .exists([])?
     {
@@ -248,55 +163,86 @@ fn quiet(ws: &Workspace) -> Checked<()> {
     Ok(())
 }
 
+pub fn snapshot(ws: &Workspace, lineage: &str) -> Checked<Info> {
+    quiet(ws)?;
+    info(&ws.db, lineage, device_name())
+}
+
+// Do not select from any incoming object until its entire schema agrees with
+// one built by this executable. Table names alone would admit virtual tables,
+// generated columns, unexpected index expressions and modified constraints.
+fn check_schema(db: &Connection, portable: Option<&str>) -> Checked<()> {
+    let mut clean = Connection::open_in_memory()?;
+    let tx = clean.transaction()?;
+    workspace::empty_schema(&tx)?;
+    type SchemaObject = (String, String, String, Option<String>);
+    fn schema(conn: &Connection) -> rusqlite::Result<Vec<SchemaObject>> {
+        conn.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name")?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect()
+    }
+    if schema(db)? != schema(&tx)? {
+        return Err("快照表结构与当前版本不符".into());
+    }
+    if let Some(lineage) = portable {
+        tx.execute("UPDATE vault SET lineage=?", [lineage])?;
+        // Compare the complete row, including any new device preferences.
+        let vault = |conn: &Connection| -> Checked<[u8; 32]> {
+            let mut hash = Sha256::new();
+            hash_rows(conn, &mut hash, "SELECT * FROM vault")?;
+            Ok(hash.finalize().into())
+        };
+        if vault(db)? != vault(&tx)? || db.prepare(
+            "SELECT 1 FROM library WHERE id<>?1 OR tree_version<>tree_floor OR point_version<>point_floor
+             UNION ALL SELECT 1 FROM note_operations UNION ALL SELECT 1 FROM tree_operations
+             UNION ALL SELECT 1 FROM point_operations UNION ALL SELECT 1 FROM assets WHERE pending IS NOT NULL"
+        )?.exists([PORTABLE_ID])? {
+            return Err("存档含本机状态或未决操作".into());
+        }
+    }
+    Ok(())
+}
+
 fn check_metadata(db: &Connection) -> Checked<()> {
     workspace::inspect(db)?;
     if db.prepare(
-        "SELECT 1 FROM notes WHERE deleted_at IS NOT NULL AND
-            strftime('%Y-%m-%d %H:%M:%f',deleted_at) IS NOT deleted_at
+        "SELECT 1 FROM notes WHERE (deleted_at IS NOT NULL AND
+            strftime('%Y-%m-%d %H:%M:%f',deleted_at) IS NOT deleted_at)
+            OR typeof(revision)<>'integer' OR revision>?1 OR typeof(position)<>'integer'
+        UNION ALL SELECT 1 FROM anchors WHERE typeof(start)<>'integer' OR typeof(end)<>'integer'
+            OR typeof(revision)<>'integer' OR revision>?1
+        UNION ALL SELECT 1 FROM library WHERE typeof(tree_version)<>'integer'
+            OR typeof(point_version)<>'integer' OR tree_version>?1 OR point_version>?1
         UNION ALL SELECT 1 FROM visits v WHERE
             v.kind NOT IN ('point','page')
             OR (v.kind='page' AND NOT EXISTS(SELECT 1 FROM notes n WHERE n.id=v.subject))
             OR (v.kind='point' AND NOT EXISTS(SELECT 1 FROM points p WHERE p.id=v.subject AND p.merged_into IS NULL))
             OR v.first_ms>v.last_ms OR v.duration_ms<1 OR v.entries<0
-            OR v.day<>(v.first_ms+28800000)/86400000 OR v.day<>(v.last_ms-1+28800000)/86400000
-        UNION ALL SELECT 1 FROM purged_notes WHERE
-            strftime('%Y-%m-%d %H:%M:%f',purged_at) IS NOT purged_at"
-    )?.exists([])?{return Err("快照的页面、定位、知识点或访问记录不一致".into())}
-    Ok(())
-}
-
-fn project(ws: &Workspace, lineage: &str, dest: Option<&Path>) -> Checked<State> {
-    if !hex_id(lineage) {
-        return Err("知识库来源标识无效".into());
+            OR v.day<>(v.first_ms+28800000)/86400000 OR v.day<>(v.last_ms-1+28800000)/86400000"
+    )?.exists([MAX_VERSION])? {
+        return Err("快照的页面、定位、知识点或访问记录不一致".into());
     }
-    let (tree_version, point_version) = ws.db.query_row(
-        "SELECT tree_version,point_version FROM library WHERE singleton=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let mut state = State {
-        format: 1,
-        schema: workspace::VERSION,
-        lineage: lineage.to_owned(),
-        tree_version,
-        point_version,
-        tables: BTreeMap::new(),
-    };
-    for table in TABLES {
-        let bytes = table.bytes(&ws.db)?;
-        state.tables.insert(table.file.into(), digest(&bytes));
-        if let Some(dir) = dest {
-            create(&dir.join(table.file), &bytes)?;
+    let mut anchors = db.prepare("SELECT id FROM anchors")?;
+    for id in anchors.query_map([], |r| r.get::<_, String>(0))? {
+        if !hex_id(&id?) {
+            return Err("快照锚点标识无效".into());
         }
     }
-    Ok(state)
-}
-
-/// Fast comparison of committed metadata (including the registered body and
-/// image hashes). It is not a substitute for verifying the bytes before export.
-pub fn snapshot(ws: &Workspace, lineage: &str) -> Checked<Info> {
-    quiet(ws)?;
-    project(ws, lineage, None)?.info(&ws.db)
+    let mut points = db.prepare("SELECT id,name,description FROM points")?;
+    let mut rows = points.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if !store::request_valid(&row.get::<_, String>(0)?)
+            || name.is_empty()
+            || !valid_text(&name, 120)
+            || !valid_text(&row.get::<_, String>(2)?, 500)
+        {
+            return Err("快照知识标识、名称或简介无效".into());
+        }
+    }
+    Ok(())
 }
 
 // Only a known, unpublished staging name can be skipped in a live library.
@@ -311,56 +257,63 @@ fn temporary(name: &str) -> bool {
 }
 
 fn inventory(path: &Path, mut expected: BTreeSet<String>, live: bool) -> Checked<()> {
-    if !checked(path, true)? {
-        // Git cannot represent an empty directory.
-        if !live && expected.is_empty() {
-            return Ok(());
-        }
-        return Err("缺少快照文件目录".into());
-    }
+    check_dirs(path)?;
     for entry in path.read_dir()? {
         let entry = entry?;
         let name = entry
             .file_name()
             .into_string()
             .map_err(|_| "存在无法识别的文件名")?;
-        if !checked(&entry.path(), false)?
-            || !(expected.remove(&name) || (live && temporary(&name)))
+        if !checked(&entry.path(), false)? || !(expected.remove(&name) || live && temporary(&name))
         {
-            return Err("存在未登记的正文或图片，无法确认快照完整".into());
+            return Err("存在未登记的文件，无法确认快照完整".into());
         }
     }
     if !expected.is_empty() {
-        return Err("快照缺少正文或图片".into());
+        return Err("快照缺少图片".into());
     }
     Ok(())
 }
 
-// The snapshot has a text file per page for Git. Only images live outside
-// SQLite in a working library. Check and copy each image independently.
+fn registered(db: &Connection) -> Checked<Vec<String>> {
+    let names = db
+        .prepare("SELECT name FROM assets ORDER BY name")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if names.iter().any(|s| !valid_image_name(s)) {
+        return Err("快照图片标识无效".into());
+    }
+    Ok(names)
+}
+
+// Validate the complete image set independently of SQLite, including unused
+// and recycled images. A missing or damaged file can never indicate deletion.
 fn payloads(
-    db: &Connection,
     root: &Path,
+    names: &[String],
     live: bool,
     mut write: impl FnMut(&Path, &[u8]) -> Checked<()>,
-) -> Checked<()> {
+) -> Checked<BTreeMap<String, usize>> {
     let assets = root.join("assets");
-    check_dirs(&assets)?;
+    inventory(&assets, names.iter().cloned().collect(), live)?;
     let mut sizes = BTreeMap::new();
-    let mut names = db.prepare("SELECT name FROM assets ORDER BY name")?;
-    for name in names.query_map([], |r| r.get::<_, String>(0))? {
-        let name = name?;
-        if !valid_image_name(&name) {
-            return Err("图片标识无效".into());
-        }
-        let bytes = store::read_image(&assets.join(&name), &name)?;
-        write(&Path::new("assets").join(&name), &bytes)?;
-        sizes.insert(name, bytes.len());
+    for name in names {
+        let bytes = store::read_image(&assets.join(name), name)?;
+        write(&Path::new("assets").join(name), &bytes)?;
+        sizes.insert(name.clone(), bytes.len());
     }
-    inventory(&assets, sizes.keys().cloned().collect(), live)?;
-    let mut stmt = db.prepare("SELECT id FROM notes ORDER BY id")?;
-    for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
-        let id = id?;
+    Ok(sizes)
+}
+
+fn documents(db: &Connection, sizes: &BTreeMap<String, usize>) -> Checked<()> {
+    let mut stmt = db.prepare("SELECT id,title FROM notes")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let title: String = row.get(1)?;
+        if !valid_id(&id) || title.is_empty() || !valid_text(&title, 120) {
+            return Err("快照页面 ID 或标题无效".into());
+        }
         let (_, text) = store::document_at(db, &id)?;
         let mut size = text.len();
         for name in images(&text)? {
@@ -370,37 +323,107 @@ fn payloads(
             )?;
         }
         references::verify_ranges(db, &id, &text)?;
-        if live {
-            write(
-                &Path::new("notes").join(format!("{id}.md")),
-                text.as_bytes(),
-            )?;
+        if !references::projection_matches(db, &id, &text)? {
+            return Err("快照引用索引与正文不符，请先重建索引".into());
         }
     }
     Ok(())
 }
 
-fn import_bodies(tx: &Transaction<'_>, src: &Path) -> Checked<()> {
-    let dir = src.join("notes");
-    check_dirs(&dir)?;
-    let mut ids = BTreeSet::new();
-    let mut rows = tx.prepare("SELECT id,digest FROM notes")?;
-    let mut put = tx.prepare("UPDATE notes SET content=? WHERE id=?")?;
-    for row in rows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (id, hash) = row?;
-        if !valid_id(&id) {
-            return Err("快照页面 ID 无效".into());
+pub(crate) fn read_manifest(src: &Path) -> Checked<Manifest> {
+    check_dirs(src)?;
+    let mut expected = BTreeSet::from([MANIFEST, DATABASE, "assets"]);
+    for entry in src.read_dir()? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "快照含无效文件名")?;
+        if !expected.remove(name.as_str()) || !checked(&entry.path(), name == "assets")? {
+            return Err("快照版本不受支持或含未登记文件".into());
         }
-        let name = format!("{id}.md");
-        let bytes = read_file(&dir.join(&name), TEXT_LIMIT)?;
-        if digest(&bytes) != hash {
-            return Err("快照正文与登记摘要不符".into());
-        }
-        put.execute(params![std::str::from_utf8(&bytes)?, id])?;
-        ids.insert(name);
     }
-    inventory(&dir, ids, false)?;
-    references::rebuild(tx)
+    if !expected.is_empty() {
+        return Err("快照不完整".into());
+    }
+    let bytes = read_file(&src.join(MANIFEST), MANIFEST_LIMIT)?;
+    let m: Manifest = serde_json::from_slice(&bytes).map_err(|_| "快照格式或版本不受支持")?;
+    if m.format != FORMAT || m.schema != workspace::VERSION {
+        return Err("快照版本不受支持，请使用兼容的备份或同步分支".into());
+    }
+    if m.bytes == 0
+        || m.bytes != src.join(DATABASE).metadata()?.len()
+        || m.images.len() != m.info.assets
+        || m.images.iter().any(|s| !valid_image_name(s))
+        || m.images.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err("快照大小或图片清单无效".into());
+    }
+    Ok(m)
+}
+
+fn hash_database(path: &Path) -> Checked<(u64, String)> {
+    if !checked(path, false)? {
+        return Err("快照缺少数据库".into());
+    }
+    let mut f = File::open(path)?;
+    // Even a read-only WAL connection can create companion files. Reject
+    // anything other than a self-contained rollback-mode image before SQLite.
+    let mut header = [0; 20];
+    f.read_exact(&mut header)?;
+    if !header.starts_with(b"SQLite format 3\0") || header[18..20] != [1, 1] {
+        return Err("快照不是独立的 SQLite 数据库".into());
+    }
+    let mut hash = Sha256::new();
+    hash.update(header);
+    let bytes = header.len() as u64 + io::copy(&mut f, &mut hash)?;
+    Ok((bytes, format!("{:x}", hash.finalize())))
+}
+
+// The workspace lock freezes all writers through the last image copy. Publish
+// only the sanitized database: the source never participates in a cleanup SQL.
+fn copy_database(source: &Connection, dest: &Path, portable: Option<&str>) -> Checked<()> {
+    let part = tempfile::NamedTempFile::new_in(dest)?;
+    let mut db = Connection::open_with_flags(
+        part.path(),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON")?;
+    if !matches!(
+        backup::Backup::new(source, &mut db)?.step(-1)?,
+        backup::StepResult::Done
+    ) {
+        return Err("数据库副本写入未完成".into());
+    }
+    let tx = db.transaction()?;
+    if let Some(lineage) = portable {
+        // secure_delete is enabled on *both* connections from creation. This
+        // also clears old overflow pages and indexes, without VACUUM reshuffling
+        // every unaffected page (which would defeat Git's block reuse).
+        tx.execute_batch(
+            "DELETE FROM note_operations; DELETE FROM tree_operations;
+            DELETE FROM point_operations; DELETE FROM vault;",
+        )?;
+        tx.execute(
+            "INSERT INTO vault(singleton,lineage) VALUES(1,?)",
+            [lineage],
+        )?;
+        tx.execute(
+            "UPDATE library SET id=?,tree_floor=tree_version,point_floor=point_version",
+            [PORTABLE_ID],
+        )?;
+    } else {
+        tx.execute_batch(
+            "UPDATE library SET id=lower(hex(randomblob(16)));
+            UPDATE vault SET lineage=lower(hex(randomblob(16)));",
+        )?;
+    }
+    tx.commit()?;
+    db.close().map_err(|(_, err)| err)?;
+    part.as_file().sync_all()?;
+    part.persist_noclobber(dest.join(DATABASE))
+        .map_err(|e| e.error)?;
+    sync_dir(dest)
 }
 
 pub fn export(ws: &Workspace, dest: &Path, lineage: &str) -> Checked<Info> {
@@ -414,20 +437,34 @@ pub(crate) fn export_with(
     mut write_payload: impl FnMut(&Path, &[u8]) -> Checked<()>,
 ) -> Checked<Info> {
     quiet(ws)?;
-    check_metadata(&ws.db)?;
     check_dirs(dest)?;
     if dest.canonicalize()?.starts_with(ws.root.canonicalize()?)
         || dest.read_dir()?.next().is_some()
     {
         return Err("备份需要独立的空目录".into());
     }
-    let state = project(ws, lineage, Some(dest))?;
-    fs::create_dir(dest.join("notes"))?;
+    if ws
+        .db
+        .query_row("PRAGMA secure_delete", [], |r| r.get::<_, i32>(0))?
+        != 1
+        || ws
+            .db
+            .prepare("SELECT 1 FROM vault WHERE receiving IS NOT NULL")?
+            .exists([])?
+    {
+        return Err("无法安全生成快照，请先完成接收或重新打开知识库".into());
+    }
+    check_schema(&ws.db, None)?;
+    check_metadata(&ws.db)?;
+    let info = info(&ws.db, lineage, device_name())?;
+    let images = registered(&ws.db)?;
     fs::create_dir(dest.join("assets"))?;
-    payloads(&ws.db, &ws.root, true, |relative, bytes| {
-        write_payload(&dest.join(relative), bytes)
+    let sizes = payloads(&ws.root, &images, true, |path, data| {
+        write_payload(&dest.join(path), data)
     })?;
-    sync_dir(&dest.join("notes"))?;
+    documents(&ws.db, &sizes)?;
+    copy_database(&ws.db, dest, Some(lineage))?;
+    let (bytes, sha256) = hash_database(&dest.join(DATABASE))?;
     sync_dir(&dest.join("assets"))?;
     ws.check()?;
     let created_at = ws.db.query_row(
@@ -436,83 +473,65 @@ pub(crate) fn export_with(
         |r| r.get(0),
     )?;
     let manifest = Manifest {
+        format: FORMAT,
+        schema: workspace::VERSION,
         created_at,
-        digest: state.hash()?,
-        state,
+        bytes,
+        sha256,
+        images,
+        info,
     };
-    create(&dest.join(MANIFEST), &serde_json::to_vec_pretty(&manifest)?)?;
+    let bytes = serde_json::to_vec(&manifest)?;
+    if bytes.len() as u64 > MANIFEST_LIMIT {
+        return Err("快照清单过大".into());
+    }
+    create(&dest.join(MANIFEST), &bytes)?;
     sync_dir(dest)?;
-    manifest.state.info(&ws.db)
+    Ok(manifest.info)
 }
 
-/// Import the authoritative records and rebuild both link indexes. The receiving transaction checks the
-/// result against its original verified snapshot before accepting the change.
-pub(crate) fn import(tx: &Transaction<'_>, src: &Path) -> Checked<Info> {
-    check_dirs(src)?;
-    let bytes = read_file(&src.join(MANIFEST), file_limit(MANIFEST).unwrap())?;
-    let m: Manifest = serde_json::from_slice(&bytes)?;
-    let state = m.state;
-    if state.schema != workspace::VERSION {
-        return Err("快照版本不受支持，请使用当前版本生成的备份或同步分支".into());
+pub(crate) fn verified(src: &Path) -> Checked<(Connection, Info)> {
+    let m = read_manifest(src)?;
+    let path = src.join(DATABASE);
+    let (bytes, sha256) = hash_database(&path)?;
+    if bytes != m.bytes || sha256 != m.sha256 {
+        return Err("快照数据库摘要不一致".into());
     }
-    for entry in src.read_dir()? {
-        let entry = entry?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| "快照含无效文件名")?;
-        let directory = matches!(name.as_str(), "notes" | "assets");
-        if (!directory && !TABLES.iter().any(|t| t.file == name) && name != MANIFEST)
-            || !checked(&entry.path(), directory)?
-        {
-            return Err("快照含未登记文件或目录".into());
-        }
-    }
-    if state.format != 1
-        || !hex_id(&state.lineage)
-        || !(1..=MAX_VERSION).contains(&state.tree_version)
-        || !(1..=MAX_VERSION).contains(&state.point_version)
-        || state.tables.len() != TABLES.len()
-        || !tx.query_row(
+    let sizes = payloads(src, &m.images, false, |_, _| Ok(()))?;
+    let db = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA foreign_keys=ON; BEGIN;",
+    )?;
+    check_schema(&db, Some(&m.info.lineage))?;
+    let page_size: u64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    let page_count: u64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    if page_size.checked_mul(page_count) != Some(bytes)
+        || db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))? != "delete"
+        || !db.query_row(
             "SELECT strftime('%Y-%m-%d %H:%M:%f',?1) IS ?1",
             [&m.created_at],
             |r| r.get::<_, bool>(0),
         )?
-        || state.hash()? != m.digest
     {
-        return Err("快照格式、版本或清单摘要无效".into());
+        return Err("快照文件大小、日志模式或创建时间异常".into());
     }
-    // A child can precede its parent; do not drop FK validation to accommodate it.
-    tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
-    for table in TABLES {
-        let hash = state.tables.get(table.file).ok_or("快照缺少元数据表")?;
-        table.insert(tx, src, hash)?;
+    check_metadata(&db)?;
+    if registered(&db)? != m.images || info(&db, &m.info.lineage, m.info.device.clone())? != m.info
+    {
+        return Err("存档数据库与清单不符".into());
     }
-    import_bodies(tx, src)?;
-    tx.execute("UPDATE library SET tree_version=?1,tree_floor=?1,point_version=?2,point_floor=?2 WHERE singleton=1",
-        params![state.tree_version,state.point_version])?;
-    check_metadata(tx)?;
-    state.info(tx)
-}
-
-pub(crate) fn verified(src: &Path) -> Checked<(Connection, Info)> {
-    // Let SQLite spill large collections to a private temporary database.
-    let mut db = Connection::open("")?;
-    db.execute_batch("PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON")?;
-    let tx = db.transaction()?;
-    workspace::empty_schema(&tx)?;
-    let info = import(&tx, src)?;
-    payloads(&tx, src, false, |_, _| Ok(()))?;
-    tx.commit()?;
-    Ok((db, info))
+    documents(&db, &sizes)?;
+    Ok((db, m.info))
 }
 
 pub fn verify(src: &Path) -> Checked<Info> {
     verified(src).map(|(_, info)| info)
 }
 
-/// Only publish the database after validating all input and copying the files.
-/// Caller supplies an isolated, empty staging directory and publishes it by rename.
+/// Caller publishes this independent workspace by renaming its staging directory.
 pub fn materialize(src: &Path, empty: &Path) -> Checked<Workspace> {
     check_dirs(src)?;
     workspace::location(empty)?;
@@ -520,31 +539,16 @@ pub fn materialize(src: &Path, empty: &Path) -> Checked<Workspace> {
     {
         return Err("请在快照外选择空白的恢复位置".into());
     }
-    let (db, info) = verified(src)?;
+    let (db, expected) = verified(src)?;
     create(&empty.join(".writer"), b"")?;
     fs::create_dir(empty.join("assets"))?;
-    payloads(&db, src, false, |relative, bytes| {
+    payloads(src, &registered(&db)?, false, |relative, bytes| {
         create(&empty.join(relative), bytes)
     })?;
     sync_dir(&empty.join("assets"))?;
-    let part = tempfile::NamedTempFile::new_in(empty)?;
-    let mut out = Connection::open_with_flags(
-        part.path(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    if !matches!(
-        backup::Backup::new(&db, &mut out)?.step(-1)?,
-        backup::StepResult::Done
-    ) {
-        return Err("新库数据库写入未完成".into());
-    }
-    drop(out);
-    part.as_file().sync_all()?;
-    part.persist_noclobber(empty.join("mycloud.sqlite3"))
-        .map_err(|e| e.error)?;
-    sync_dir(empty)?;
+    copy_database(&db, empty, None)?;
     let ws = Workspace::open(empty, None)?;
-    if snapshot(&ws, &info.lineage)? != info {
+    if snapshot(&ws, &expected.lineage)?.digest != expected.digest {
         return Err("恢复后知识库与快照不一致".into());
     }
     Ok(ws)

@@ -3,13 +3,13 @@ use crate::Action;
 use tempfile::tempdir;
 use uuid::Uuid;
 
-struct Device {
-    app: Desktop,
-    home: PathBuf,
+pub(super) struct Device {
+    pub(super) app: Desktop,
+    pub(super) home: PathBuf,
     incoming: Option<Incoming>,
 }
 impl Device {
-    fn new(path: &Path) -> Checked<Self> {
+    pub(super) fn new(path: &Path) -> Checked<Self> {
         fs::create_dir(path)?;
         let home = folder(path, "settings")?;
         Ok(Self {
@@ -18,15 +18,15 @@ impl Device {
             incoming: None,
         })
     }
-    fn id(&self) -> Option<String> {
+    pub(super) fn id(&self) -> Option<String> {
         self.app.active().unwrap().as_ref().map(|w| w.id.clone())
     }
-    fn open_scratch(&self, root: &Path) -> Checked<()> {
+    pub(super) fn open_scratch(&self, root: &Path) -> Checked<()> {
         drop(Workspace::with_scratch(root, &[])?);
         self.app.select(None, Action::Open, root)?;
         Ok(())
     }
-    fn command(&mut self, mut fields: Value, folders: &[&Path]) -> Checked<Value> {
+    pub(super) fn command(&mut self, mut fields: Value, folders: &[&Path]) -> Checked<Value> {
         let paths = std::cell::RefCell::new(folders.iter());
         fields["library"] = json!(self.id());
         execute(
@@ -37,10 +37,10 @@ impl Device {
             |_| Ok(paths.borrow_mut().next().map(|p| p.to_path_buf())),
         )
     }
-    fn action(&mut self, action: &str) -> Checked<Value> {
+    pub(super) fn action(&mut self, action: &str) -> Checked<Value> {
         self.command(json!({"action":action}), &[])
     }
-    fn edit(&self, key: u128, text: &str) -> Checked<()> {
+    pub(super) fn edit(&self, key: u128, text: &str) -> Checked<()> {
         current(&self.app, self.id().as_deref(), |ws| {
             let rev = ws.pages()?[0].revision;
             ws.save(serde_json::from_value(
@@ -56,10 +56,10 @@ impl Device {
             Ok(store::document(ws, "scratch")?.1)
         })
     }
-    fn receive(&mut self) -> Checked<Value> {
+    pub(super) fn receive(&mut self) -> Checked<Value> {
         let reply = self.action("sync")?;
         assert!(reply["incoming"].is_string(), "{reply}");
-        self.command(json!({"action":"apply","commit":reply["incoming"]}), &[])
+        self.command(json!({"action":"apply","commit":reply["incoming"],"token":reply["preview"]["token"],"mode":"remote"}), &[])
     }
     fn capture(&self) -> Checked<Backup> {
         current(&self.app, self.id().as_deref(), |ws| {
@@ -77,7 +77,7 @@ fn pair(dir: &Path) -> Checked<(Device, Device)> {
     Ok((a, b))
 }
 
-fn publish_and_join(dir: &Path, a: &mut Device) -> Checked<Device> {
+pub(super) fn publish_and_join(dir: &Path, a: &mut Device) -> Checked<Device> {
     let repo = folder(dir, "test.git")?;
     Station::new(&repo, repo.to_str().unwrap(), "knowledge")?;
     let mut b = Device::new(&dir.join("B"))?;
@@ -158,7 +158,7 @@ fn two_devices_fast_forward_then_diverge_without_overwriting() -> Checked<()> {
     a.edit(4, "A 离线修改")?;
     b.edit(5, "B 离线修改")?;
     a.action("sync")?;
-    assert_eq!(b.action("sync")?["conflict"], true);
+    assert_eq!(b.action("sync")?["preview"]["diverged"], true);
     assert_eq!(a.text()?, "A 离线修改");
     assert_eq!(b.text()?, "B 离线修改");
     assert_eq!(a.action("history")?["history"].as_array().unwrap().len(), 4);
@@ -181,7 +181,7 @@ fn local_visits_do_not_conflict_with_remote_writing_or_repeat_after_sync() -> Ch
     read_for(&b, 12, 1500)?;
     a.edit(2, "编辑与阅读分开")?;
     a.action("sync")?;
-    assert_eq!(b.receive()?["changed"], true);
+    assert_eq!(b.receive()?["changed"], false);
     b.action("sync")?;
     a.action("sync")?;
     for device in [&mut a, &mut b] {
@@ -192,10 +192,10 @@ fn local_visits_do_not_conflict_with_remote_writing_or_repeat_after_sync() -> Ch
             ws.db
                 .query_row("SELECT sum(duration_ms) FROM visits", [], |r| r
                     .get::<_, i64>(0))?,
-            4000
+            2500
         );
     }
-    assert_eq!(a.action("history")?["history"].as_array().unwrap().len(), 3);
+    assert_eq!(a.action("history")?["history"].as_array().unwrap().len(), 2);
     Ok(())
 }
 
@@ -217,7 +217,7 @@ fn enabling_sync_requires_local_approval_and_equivalent_urls_preserve_baseline()
     configure(&ws, home.path(), &repo, "knowledge")?;
     let snapshot = tempdir()?;
     let info = archive::export(&ws, snapshot.path(), &ws.id)?;
-    Checkpoint::read("a".repeat(40), &info, snapshot.path())?.confirm(&ws.db)?;
+    Checkpoint::new("a".repeat(40), &info).confirm(&ws.db)?;
     assert!(!Config::read(&ws, untrusted.path())?.enabled);
     configure(
         &ws,
@@ -311,26 +311,16 @@ fn switching_keeps_the_prepared_commit_until_a_competing_branch_is_proven() -> C
 }
 
 #[test]
-fn missing_visit_row_cannot_advance_the_visits_only_baseline() -> Checked<()> {
-    let root = tempdir()?;
-    let (mut a, mut b) = pair(root.path())?;
-    read_for(&a, 11, 2500)?;
+fn reading_alone_does_not_upload_or_trigger_an_automatic_backup() -> Checked<()> {
+    let dir = tempdir()?;
+    let (mut a, mut b) = pair(dir.path())?;
+    a.command(json!({"action":"automatic","enabled":true}), &[])?;
+    a.action("backup")?;
+    read_for(&a, 1, 1500)?;
+    assert!(a.action("autoBackup")?["backedUp"].is_null());
     a.action("sync")?;
-    let base = b.action("sync")?["status"]["base"].clone();
-    current(&a.app, a.id().as_deref(), |ws| {
-        ws.db.execute("DELETE FROM visits", [])?;
-        Ok(())
-    })?;
-    a.action("sync")?;
-    let history = a.action("history")?["history"].clone();
-    assert!(
-        b.action("sync")
-            .unwrap_err()
-            .to_string()
-            .contains("缺少原访问汇总")
-    );
-    assert_eq!(b.action("status")?["status"]["base"], base);
-    assert_eq!(b.action("history")?["history"], history);
+    assert!(b.action("check")?["incoming"].is_null());
+    assert_eq!(a.action("history")?["history"].as_array().unwrap().len(), 1);
     Ok(())
 }
 
@@ -343,11 +333,11 @@ fn editing_during_fetch_keeps_new_input_and_offline_save_is_independent() -> Che
     let remote = b.action("sync")?;
     b.edit(3, "B 接收前又保存了")?;
     assert!(
-        b.command(json!({"action":"apply","commit":remote["incoming"]}), &[])
+        b.command(json!({"action":"apply","commit":remote["incoming"],"mode":"remote","token":remote["preview"]["token"]}), &[])
             .is_err()
     );
     assert_eq!(b.text()?, "B 接收前又保存了");
-    assert_eq!(b.action("sync")?["conflict"], true);
+    assert_eq!(b.action("sync")?["preview"]["diverged"], true);
     fs::rename(root.path().join("test.git"), root.path().join("gone.git"))?;
     assert!(a.action("sync").is_err());
     a.edit(4, "离线保存")?;
@@ -372,7 +362,7 @@ fn lost_push_receipt_acknowledges_only_the_frozen_snapshot() -> Checked<()> {
     let remote = Remote::open(&a.home, &config.repo, &config.branch)?;
     let head = remote.git.prepare(dir.path(), config.head())?;
     let sent = Outgoing {
-        batch: Checkpoint::read(head, &info, dir.path())?,
+        batch: Checkpoint::new(head, &info),
         previous: None,
     };
     current(&a.app, Some(&id), |ws| {
@@ -410,11 +400,13 @@ fn saves_during_backup_remain_due_and_switching_prevents_publication() -> Checke
     // The command has released Desktop's lock before syncing these files.
     device.edit(2, "后续输入")?;
     pending.sync_and_verify()?;
-    current(&device.app, id.as_deref(), |ws| pending.publish(ws))?;
+    current(&device.app, id.as_deref(), |ws| {
+        pending.publish(ws, Kind::Manual)
+    })?;
     let parent = root.path().join("原库.backups");
     let snapshot = parent.read_dir()?.next().unwrap()?.path();
     assert_eq!(
-        fs::read_to_string(snapshot.join("notes/scratch.md"))?,
+        store::document_at(&archive::verified(&snapshot)?.0, "scratch")?.1,
         "备份时的文字"
     );
     assert_eq!(device.text()?, "后续输入");
@@ -429,7 +421,11 @@ fn saves_during_backup_remain_due_and_switching_prevents_publication() -> Checke
         &folder(root.path(), "另一个库")?,
     )?;
     pending.sync_and_verify()?;
-    assert!(current(&device.app, id.as_deref(), |ws| pending.publish(ws)).is_err());
+    assert!(
+        current(&device.app, id.as_deref(), |ws| pending
+            .publish(ws, Kind::Manual))
+        .is_err()
+    );
     assert_eq!(
         device.action("status")?["status"]["lastBackup"],
         Value::Null
@@ -456,7 +452,7 @@ fn damaged_or_aliased_staged_files_do_not_advance_backup_state() -> Checked<()> 
     fs::write(&other, "新版")?;
     for aliased in [false, true] {
         let pending = device.capture()?;
-        let staged = pending.temp.path().join("notes/scratch.md");
+        let staged = pending.temp.path().join("mycloud.sqlite3");
         if aliased {
             fs::remove_file(&staged)?;
             fs::hard_link(&other, staged)?;
@@ -657,5 +653,90 @@ fn citation_and_lighting_survive_two_device_sync_and_one_level_export() -> Check
     assert!(article.contains("> 定义"));
     assert!(article.contains("> [导数](随手记.md)"));
     assert!(!article.contains("mc:") && !article.contains("> >"));
+    Ok(())
+}
+
+#[test]
+fn backup_policies_trim_only_after_matching_success_and_refresh_after_deletion() -> Checked<()> {
+    let root = tempdir()?;
+    let mut device = Device::new(&root.path().join("device"))?;
+    device.open_scratch(&folder(root.path(), "notes")?)?;
+    let mut settings = json!({"action":"settings","backupMinutes":30,"keepAuto":1,"keepSync":1,"cleanup":true,
+        "upload":"timed","uploadMinutes":0});
+    assert!(device.command(settings.clone(), &[]).is_err());
+    settings["uploadMinutes"] = json!(45);
+    device.command(json!({"action":"automatic","enabled":true}), &[])?;
+    device.action("backup")?;
+    for key in 1..=2 {
+        device.edit(key, &format!("版本 {key}"))?;
+        device.action("autoBackup")?;
+    }
+    let status = device.command(settings, &[])?;
+    assert_eq!(status["status"]["uploadMinutes"], 45);
+    assert_eq!(
+        device.action("backups")?["backups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    // Simulate an upgrade protection copy without inventing an old schema.
+    for kind in [Kind::Upgrade, Kind::Sync, Kind::Sync] {
+        let pending = device.capture()?;
+        pending.sync_and_verify()?;
+        current(&device.app, device.id().as_deref(), |ws| {
+            pending.publish(ws, kind)?;
+            backups::trim(ws, kind, &Config::read(ws, &device.home)?.settings)
+        })?;
+    }
+    device.edit(3, "第三版")?;
+    device.action("autoBackup")?;
+    let response = device.action("backups")?;
+    let items = response["backups"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|b| b["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["auto", "sync", "upgrade", "manual"]
+    );
+    let id = &items[0]["id"];
+    device.command(json!({"action":"verify","backupId":id}), &[])?;
+    assert!(
+        device
+            .command(json!({"action":"removeBackups","ids":["../other"]}), &[])
+            .is_err()
+    );
+    let ids = items.iter().map(|b| &b["id"]).collect::<Vec<_>>();
+    let result = device.command(json!({"action":"removeBackups","ids":ids}), &[])?;
+    assert_eq!(result["backups"], json!([]), "{result}");
+    assert!(result["status"]["lastBackup"].is_null());
+    assert_eq!(device.action("autoBackup")?["backedUp"], true);
+    Ok(())
+}
+
+#[test]
+fn stale_remote_head_cannot_authorize_an_apply_and_startup_never_pushes() -> Checked<()> {
+    let root = tempdir()?;
+    let (mut a, mut b) = pair(root.path())?;
+    a.edit(4, "云端先改")?;
+    assert_eq!(a.action("check")?["changed"], true);
+    assert_eq!(a.action("history")?["history"].as_array().unwrap().len(), 1);
+    a.action("sync")?;
+    let proposal = b.action("check")?;
+    a.edit(5, "确认前云端又改")?;
+    a.action("sync")?;
+    assert!(
+        b.command(
+            json!({"action":"apply","mode":"remote","commit":proposal["incoming"],
+        "token":proposal["preview"]["token"]}),
+            &[]
+        )
+        .is_err()
+    );
+    assert_eq!(b.text()?, "独立测试正文\r\n");
+    assert_eq!(b.action("backups")?["backups"], json!([]));
+    b.receive()?;
+    assert_eq!(b.text()?, "确认前云端又改");
     Ok(())
 }

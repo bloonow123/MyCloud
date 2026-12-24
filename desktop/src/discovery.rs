@@ -11,8 +11,7 @@ use std::{
 pub(crate) const SCHEMA:&str="
     CREATE TABLE visits(kind TEXT NOT NULL, subject TEXT NOT NULL, day INTEGER NOT NULL,
       first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, entries INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
-      PRIMARY KEY(kind,subject,day));
-    CREATE TABLE visit_sources(source TEXT PRIMARY KEY, seq INTEGER NOT NULL, updated INTEGER NOT NULL);";
+      PRIMARY KEY(kind,subject,day));";
 
 pub(crate) fn merge_visits(db: &Connection, from: &str, to: &str) -> Checked<()> {
     db.execute(
@@ -75,11 +74,11 @@ pub(crate) fn visit(ws: &mut Workspace, op: &str, args: &Value) -> Checked<Value
     }
     let event: Visit = serde_json::from_value(args.clone())?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
-    record(&mut ws.db, event, now)?;
+    record(ws, event, now)?;
     Ok(json!({}))
 }
 
-fn record(db: &mut Connection, event: Visit, end: i64) -> Checked<()> {
+fn record(ws: &mut Workspace, event: Visit, end: i64) -> Checked<()> {
     let kind = event.kind.as_deref().unwrap_or("page");
     let id = &event.id;
     if !store::request_valid(&event.source)
@@ -88,7 +87,14 @@ fn record(db: &mut Connection, event: Visit, end: i64) -> Checked<()> {
     {
         return Err("访问区间无效".into());
     }
-    let tx = db.transaction()?;
+    if ws
+        .visit_sequences
+        .get(&event.source)
+        .is_some_and(|&seq| seq >= event.sequence)
+    {
+        return Ok(());
+    }
+    let tx = ws.db.transaction()?;
     match kind {
         "page"
             if tx
@@ -97,18 +103,6 @@ fn record(db: &mut Connection, event: Visit, end: i64) -> Checked<()> {
         "point" if points::exists(&tx, id)? => {}
         _ => return Err("访问对象不可用".into()),
     }
-    if tx.execute(
-        "INSERT INTO visit_sources VALUES(?,?,?) ON CONFLICT(source)
-        DO UPDATE SET seq=excluded.seq, updated=excluded.updated WHERE excluded.seq>seq",
-        params![event.source, event.sequence, end],
-    )? == 0
-    {
-        return Ok(());
-    }
-    tx.execute(
-        "DELETE FROM visit_sources WHERE updated<?",
-        [end - 43_200_000],
-    )?;
     let last: Option<i64> = tx.query_row(
         "SELECT max(last_ms) FROM visits WHERE kind=? AND subject=?",
         [kind, id],
@@ -126,6 +120,7 @@ fn record(db: &mut Connection, event: Visit, end: i64) -> Checked<()> {
         count = 0;
     }
     tx.commit()?;
+    ws.visit_sequences.insert(event.source, event.sequence);
     Ok(())
 }
 
@@ -450,9 +445,9 @@ mod tests {
             elapsed_ms: 2000,
         };
         let midnight = 86_400_000 - 28_800_000;
-        record(&mut ws.db, event(1), midnight + 1000)?;
-        record(&mut ws.db, event(1), midnight + 1500)?;
-        record(&mut ws.db, event(2), midnight + 2000)?;
+        record(&mut ws, event(1), midnight + 1000)?;
+        record(&mut ws, event(1), midnight + 1500)?;
+        record(&mut ws, event(2), midnight + 2000)?;
         let rows = summary(&ws.db, "page")?;
         assert_eq!(rows[0].1["count"], 1);
         assert_eq!(rows[0].1["seconds"], 3.0);
@@ -461,11 +456,14 @@ mod tests {
                 .query_row("SELECT count(*) FROM visits", [], |r| r.get::<_, i64>(0))?,
             2
         );
-        record(&mut ws.db, event(3), midnight + 305000)?;
+        record(&mut ws, event(3), midnight + 305000)?;
         assert_eq!(summary(&ws.db, "page")?[0].1["count"], 2);
         ws.db.execute("UPDATE notes SET deleted_at='removed'", [])?;
         assert!(summary(&ws.db, "page")?.is_empty());
-        assert!(record(&mut ws.db, event(4), midnight + 307000).is_err());
+        assert!(record(&mut ws, event(4), midnight + 307000).is_err());
+        ws.db.execute("UPDATE notes SET deleted_at=NULL", [])?;
+        record(&mut ws, event(4), midnight + 307000)?;
+        assert_eq!(summary(&ws.db, "page")?[0].1["seconds"], 7.0);
         Ok(())
     }
 }

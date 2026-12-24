@@ -34,6 +34,28 @@ fn write(ws: &mut Workspace, n: u128, note: &str, text: &str) -> Checked<()> {
 }
 
 #[test]
+fn release_one_point_receipt_without_invalidating_an_unacknowledged_operation() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::create(dir.path())?;
+    let unresolved = point(&ws, 1, "疑问", Value::Null);
+    let first = query(&mut ws, "points.change", &unresolved)?;
+    let prior = point(&ws, 2, "甲", Value::Null);
+    query(&mut ws, "points.change", &prior)?;
+    let mut next = point(&ws, 3, "乙", Value::Null);
+    next["release"] = prior["requestId"].clone();
+    let last = query(&mut ws, "points.change", &next)?;
+    drop(ws);
+    let mut ws = Workspace::open(dir.path(), None)?;
+    assert_eq!(query(&mut ws, "points.lookup", &unresolved)?, first);
+    assert!(query(&mut ws, "points.lookup", &prior).is_err());
+    assert!(query(&mut ws, "points.change", &prior)?["rejected"].is_string());
+    next.as_object_mut().unwrap().remove("release");
+    assert_eq!(query(&mut ws, "points.lookup", &next)?, last);
+    assert_eq!(version(&ws.db)?, 4);
+    Ok(())
+}
+
+#[test]
 fn one_binding_rejects_stale_or_ambiguous_writes_without_leaving_an_anchor() -> Checked<()> {
     let dir = tempdir()?;
     let mut ws = Workspace::with_scratch(dir.path(), &[])?;

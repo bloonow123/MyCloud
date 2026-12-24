@@ -50,6 +50,7 @@ pub struct Save {
     assets: Vec<Asset>,
     edits: Option<Vec<Edit>>,
     confirmation: Option<String>,
+    release: Option<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -214,7 +215,7 @@ pub fn verify_documents(ws: &Workspace) -> Checked<()> {
         let data = read_image(&ws.root.join("assets").join(&name), &name)?;
         sizes.insert(name, data.len());
     }
-    let mut rebuild_links = references::stale(&ws.db)?;
+    let mut rebuild_links = false;
     let mut notes = ws.db.prepare("SELECT id,title FROM notes")?;
     for row in notes.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (id, title) = row?;
@@ -313,7 +314,7 @@ impl Workspace {
         let record = self
             .db
             .query_row(
-                "SELECT fingerprint,note,revision FROM operations
+                "SELECT fingerprint,note,revision FROM note_operations
              WHERE request=?",
                 [&request.request_id],
                 |r| {
@@ -343,7 +344,11 @@ impl Workspace {
         let verified = request.validate(&self.id)?;
         self.reconnect()?;
         self.recover()?;
-        self.receipt(request, &verified)
+        let found = self.receipt(request, &verified)?;
+        if found.is_none() && references::active(&self.db, &request.id)? != request.base {
+            return Err("查无凭据且修订已变化，请保留输入并核对，不能重试".into());
+        }
+        Ok(found)
     }
 
     pub fn save(&mut self, request: Save) -> Result<Receipt, Failure> {
@@ -426,9 +431,17 @@ impl Workspace {
         references::apply(&tx, &request.id, next, &anchors)?;
         references::reindex(&tx, &request.id, &request.text)?;
         tx.execute(
-            "INSERT INTO operations(request,fingerprint,note,revision) VALUES(?,?,?,?)",
+            "INSERT INTO note_operations(request,fingerprint,note,revision) VALUES(?,?,?,?)",
             params![request.request_id, verified.fingerprint, request.id, next],
         )?;
+        // The editor only acknowledges a previous receipt after its pending
+        // draft was durably replaced. A new write alone is not an acknowledgement.
+        if let Some(release) = &request.release {
+            tx.execute(
+                "DELETE FROM note_operations WHERE request=? AND note=? AND revision<=?",
+                params![release, request.id, request.base],
+            )?;
+        }
         if !added.is_empty() {
             self.check()?;
             let batch: String =

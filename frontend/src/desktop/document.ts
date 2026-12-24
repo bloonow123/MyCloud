@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { shallowReactive, shallowRef } from 'vue'
 import { ChangeSet, Text } from '@codemirror/state'
 import { editsOf, loadChanges, shifted, type Edit } from '../edits.ts'
+import { acknowledge, previousReceipt } from './receipts.ts'
 import type { Binding } from '../points'
 import type { Asset, Backlink } from '../session'
 
@@ -126,7 +127,10 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
         recovery=recovery.text===pending.value.request.text && unchangedTrace(recovery.tail,after) ? undefined
           : {...recovery,revision:receipt.revision,pending:undefined,changes:recovery.tail,tail:undefined}
         pending.value=undefined
-        await drafts(library,id,recovery ?? null).catch(()=>{warning=storageWarning})
+        try {
+          await drafts(library,id,recovery ?? null)
+          acknowledge(library,'note:'+id,receipt.requestId)
+        } catch { warning=storageWarning }
       } else {
         retry=true
         warning=retryHint
@@ -228,7 +232,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
   async function flush() {
     window.clearTimeout(timer)
     timer=undefined
-    if (page.recovery || discarding) return
+    if (page.recovery || discarding) return false
     const version=current.value
     const note=snapshot()
     page.dirty=!!pending.value || note.text!==saved.text || shifted(changes)
@@ -240,6 +244,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
       if (write===lastWrite && version===current.value) {
         page.draftSaved=!!buffer
         if (page.error===storageWarning) page.error=''
+        return true
       }
     } catch {
       if (write===lastWrite && version===current.value) {
@@ -247,6 +252,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
         page.error=storageWarning
       }
     }
+    return false
   }
 
   async function discard() {
@@ -286,6 +292,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
     page.writing=true
     page.error=''
     const retry=page.retry
+    let confirmed:string|undefined
     page.retry=false
     try {
       let receipt:Receipt|null=null
@@ -300,7 +307,7 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
         const sent=snapshot()
         if (sent.text===saved.text && !shifted(changes)) return
         const assets=sent.assets.filter(item=>!saved.assets.some(a=>a.name===item.name))
-        const request={library,id,requestId:crypto.randomUUID(),base:sent.revision,text:sent.text,assets,edits:editsOf(changes),confirmation}
+        const request={library,id,requestId:crypto.randomUUID(),base:sent.revision,text:sent.text,assets,edits:editsOf(changes),confirmation,...previousReceipt(library,'note:'+id)}
         tail=ChangeSet.empty(sent.text.length)
         pending.value={request,digest:await digest(request)}
         await flush()
@@ -333,11 +340,13 @@ export async function openDocument(library:string, id:PageId, drafts=draft) {
       }
       tail=undefined
       pending.value=undefined
+      confirmed=receipt.requestId
     } catch (error) {
       page.error=reason(error)+(pending.value ? ' · 未确认保存，请核对原操作。' : '')
     } finally {
       // Write the latest buffer, not the frozen request: typing continues during IPC.
-      await flush()
+      const retained=await flush()
+      if (confirmed && retained) acknowledge(library,'note:'+id,confirmed)
       page.writing=false
     }
   }

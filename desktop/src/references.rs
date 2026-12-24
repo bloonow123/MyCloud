@@ -40,11 +40,7 @@ pub(crate) const SCHEMA: &str = "
     );
     CREATE INDEX by_page ON point_references(note);
     CREATE INDEX by_origin ON point_references(from_id);
-    CREATE INDEX by_destination ON point_references(to_id);
-    CREATE TABLE link_index(
-        source TEXT PRIMARY KEY NOT NULL REFERENCES notes(id),
-        digest TEXT NOT NULL, total INTEGER NOT NULL
-    );";
+    CREATE INDEX by_destination ON point_references(to_id);";
 
 pub(crate) fn active(db: &Connection, id: &str) -> Checked<i64> {
     db.query_row(
@@ -64,6 +60,14 @@ pub(crate) fn target(url: &str) -> Option<(&str, Option<&str>)> {
     };
     let id = page.strip_suffix(".md")?;
     valid_id(id).then_some((id, anchor))
+}
+
+// Plain links such as intro.md are files. Only generated page IDs reserve a
+// namespace even after the last row for a page has been removed.
+pub(crate) fn page_id(id: &str) -> bool {
+    id.strip_prefix('n').is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|c| matches!(c,b'a'..=b'f' | b'0'..=b'9'))
+    })
 }
 
 #[derive(Eq, Ord, PartialOrd, PartialEq)]
@@ -187,14 +191,6 @@ pub(crate) fn reindex(db: &Connection, id: &str, text: &str) -> Checked<()> {
     for item in &links.citations {
         cite.execute(params![id, item.from, item.target, item.line, item.embed])?;
     }
-    db.execute(
-        "INSERT OR REPLACE INTO link_index(source,digest,total) VALUES(?,?,?)",
-        params![
-            id,
-            digest(text.as_bytes()),
-            links.pages.len() + links.citations.len()
-        ],
-    )?;
     Ok(())
 }
 
@@ -208,17 +204,24 @@ pub(crate) fn rebuild(db: &Connection) -> Checked<()> {
     Ok(())
 }
 
-pub(crate) fn stale(db: &Connection) -> Checked<bool> {
-    // A new empty page needs no index row. Count both projections before
-    // trusting a negative result (e.g. "no references to this page").
-    Ok(db
-        .prepare(
-            "SELECT 1 FROM notes n LEFT JOIN link_index x ON x.source=n.id
-        WHERE n.digest<>coalesce(x.digest,?) OR
-        coalesce(x.total,0)<>(SELECT count(*) FROM note_links l WHERE l.source=n.id)
-                            +(SELECT count(*) FROM point_references r WHERE r.note=n.id)",
-        )?
-        .exists([digest(b"")])?)
+// Called for destructive previews and again inside their transaction. Ordinary
+// reads use the projection verified at open and maintained by the writer.
+pub(crate) fn verify_projection(db: &Connection) -> Checked<()> {
+    let mut notes = db.prepare("SELECT id FROM notes")?;
+    for row in notes.query_map([], |r| r.get::<_, String>(0))? {
+        let id = row?;
+        let (_, text) = store::document_at(db, &id)?;
+        if !projection_matches(db, &id, &text)? {
+            if db.is_autocommit() {
+                let tx = db.unchecked_transaction()?;
+                reindex(&tx, &id, &text)?;
+                tx.commit()?;
+            } else {
+                reindex(db, &id, &text)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn projection_matches(db: &Connection, id: &str, text: &str) -> Checked<bool> {
@@ -260,10 +263,8 @@ pub(crate) fn projection_matches(db: &Connection, id: &str, text: &str) -> Check
     }
     Ok(rows.next()?.is_none())
 }
+
 pub(crate) fn incoming_any(db: &Connection, id: &str) -> Checked<Vec<Value>> {
-    if stale(db)? {
-        return Err("反链索引不完整，请先重建索引".into());
-    }
     let mut stmt = db.prepare(
         "SELECT n.id,n.title,n.revision,l.line,l.anchor,l.embed
       FROM note_links l JOIN notes n ON n.id=l.source WHERE l.target=? AND n.deleted_at IS NULL
@@ -299,7 +300,7 @@ fn check_new_links(db: &Connection, old: &str, new: &str, damaged: &BTreeSet<&st
         }
     }
     let mut deleted = db.prepare("SELECT 1 FROM notes WHERE id=? AND deleted_at IS NOT NULL")?;
-    let mut purged = db.prepare("SELECT 1 FROM purged_notes WHERE id=?")?;
+    let mut present = db.prepare("SELECT 1 FROM notes WHERE id=?")?;
     let mut valid = db.prepare(
         "SELECT 1 FROM anchors a JOIN notes n ON n.id=a.note
          WHERE a.note=? AND a.id=? AND a.state='ok' AND a.revision=n.revision",
@@ -311,8 +312,8 @@ fn check_new_links(db: &Connection, old: &str, new: &str, damaged: &BTreeSet<&st
         if deleted.exists([&link.note])? {
             return Err("新增引用指向回收站，请先恢复来源或移除该入口".into());
         }
-        if purged.exists([&link.note])? {
-            return Err("新增引用指向已彻底删除的页面，请移除该入口".into());
+        if (page_id(&link.note) || link.embed) && !present.exists([&link.note])? {
+            return Err("新增引用指向不存在的页面，请移除该入口".into());
         }
         if let Some(key) = link.anchor
             && (damaged.contains(key.as_str()) || !valid.exists([&link.note, &key])?)
@@ -495,6 +496,7 @@ pub(crate) fn save_plan(
     check_new_links(db, old, new, &damaged)?;
     let cleared = !old.trim().is_empty() && new.trim().is_empty();
     if cleared || !damaged.is_empty() || !displaced.is_empty() {
+        verify_projection(db)?;
         let items: Vec<_> = backlinks(db, id)?
             .into_iter()
             .filter(|item| {

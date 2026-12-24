@@ -17,6 +17,7 @@ pub struct Change {
     pub library: String,
     request_id: String,
     base: i64,
+    release: Option<String>,
     #[serde(flatten)]
     action: Action,
 }
@@ -123,6 +124,10 @@ fn insert_page(
             position
         ],
     )?;
+    db.execute(
+        "UPDATE library SET note_count=note_count+1 WHERE singleton=1",
+        [],
+    )?;
     Ok(())
 }
 
@@ -134,7 +139,13 @@ impl Change {
         {
             return Err("知识库、树版本或操作标识无效".into());
         }
-        let hash = digest(&serde_json::to_vec(self)?);
+        // Receipt housekeeping must not change the action fingerprint or page ID.
+        let hash = digest(&serde_json::to_vec(&(
+            &self.library,
+            &self.request_id,
+            self.base,
+            &self.action,
+        ))?);
         let (action, id) = match &self.action {
             Action::Create { .. } => ("create", format!("n{}", &hash[..32])),
             Action::Rename { id, .. } => ("rename", id.clone()),
@@ -194,13 +205,6 @@ impl Change {
             (_, None) => return Err("原页面不存在".into()),
             _ => return Err("页面回收状态已变化".into()),
         };
-        if matches!(self.action, Action::Create { .. } | Action::Extract(_))
-            && db
-                .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
-                .exists([id])?
-        {
-            return Err("新页面标识已被占用".into());
-        }
         if let Some(p) = parent
             && (!valid_id(p)
                 || !db
@@ -346,6 +350,12 @@ impl Change {
         {
             return Err("页面树已更新，无法提交本次变更".into());
         }
+        if let Some(release) = &self.release {
+            tx.execute(
+                "DELETE FROM tree_operations WHERE request=? AND tree_version<=? AND pending IS NULL",
+                params![release,self.base],
+            )?;
+        }
         Ok(())
     }
 }
@@ -361,7 +371,7 @@ impl TreeReceipt {
             return Err("操作标识已用于知识点修改".into());
         }
         if db
-            .prepare("SELECT 1 FROM operations WHERE request=?")?
+            .prepare("SELECT 1 FROM note_operations WHERE request=?")?
             .exists([&self.request_id])?
         {
             return Err("操作标识已用于正文保存".into());
@@ -428,7 +438,13 @@ impl Workspace {
         let (receipt, hash) = request.identify(self)?;
         self.reconnect()?;
         self.recover()?;
-        Ok(receipt.recorded(self, &hash, false)?.then_some(receipt))
+        if receipt.recorded(self, &hash, false)? {
+            return Ok(Some(receipt));
+        }
+        if self.tree_version()? != request.base {
+            return Err("查无凭据且页面树已变化，请核对，不能重试".into());
+        }
+        Ok(None)
     }
 
     pub fn change_tree(&mut self, request: Change) -> Result<TreeReceipt, Failure> {

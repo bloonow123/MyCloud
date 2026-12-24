@@ -2,11 +2,16 @@
 //! content or use the application's source repository, index or working tree.
 use crate::{
     archive,
-    files::{Checked, check_dirs, checked, create, digest, read_file},
+    files::{
+        Checked, IMAGE_LIMIT, check_dirs, check_image, checked, create, digest, read_file,
+        valid_image_name,
+    },
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs::{self, File},
     io::{BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{ChildStdout, Command, Stdio},
@@ -17,6 +22,18 @@ use std::{
 #[cfg(test)]
 #[path = "station_tests.rs"]
 mod tests;
+
+const CHUNK: u64 = 1 << 20;
+const TRANSPORT: &str = "chunks.json";
+const PROTOCOL: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Blocks {
+    format: u32,
+    block_size: u64,
+    hashes: Vec<String>,
+}
 
 const MAX_FILES: usize = 100_000;
 const MAX_BYTES: u64 = 8 << 30;
@@ -460,47 +477,25 @@ impl Station {
         Ok(())
     }
 
-    pub fn prepare(&self, src: &Path, parent: Option<&str>) -> Checked<String> {
-        if let Some(id) = parent {
-            oid(id)?;
-        }
-        check_dirs(src)?;
-        let mut names = BTreeSet::new();
-        let mut total = 0;
-        for dir in ["", "notes", "assets"] {
-            let folder = src.join(dir);
-            if !checked(&folder, true)? {
-                continue;
-            }
-            for entry in folder.read_dir()? {
-                let entry = entry?;
-                let name = entry.file_name().into_string().map_err(|_| INVALID)?;
-                if dir.is_empty() && matches!(name.as_str(), "notes" | "assets") {
-                    checked(&entry.path(), true)?;
-                    continue;
-                }
-                if !checked(&entry.path(), false)? {
-                    return Err(INVALID.into());
-                }
-                let path = if dir.is_empty() {
-                    name
-                } else {
-                    format!("{dir}/{name}")
-                };
-                allow(&path, entry.metadata()?.len(), &mut total)?;
-                if !names.insert(path) || names.len() > MAX_FILES {
-                    return Err(INVALID.into());
-                }
-            }
-        }
-        if !names.contains("manifest.json") {
+    // Never checkout, stage filters, interpret a manifest path or run one
+    // process per block. Batch the immutable payloads and the temporary blocks.
+    fn hash_files(
+        &self,
+        src: &Path,
+        names: BTreeSet<String>,
+        files: &mut BTreeMap<String, String>,
+        total: &mut u64,
+    ) -> Checked<()> {
+        if names.len() + files.len() > MAX_FILES {
             return Err(INVALID.into());
         }
-
-        // One pass for all blobs. No checkout, attributes, external filters,
-        // global ignores or CRLF conversion can alter the archived bytes.
         let mut paths = String::new();
         for path in &names {
+            let file = src.join(path);
+            if !checked(&file, false)? {
+                return Err(INVALID.into());
+            }
+            allow(path, file.metadata()?.len(), total)?;
             paths.push_str(path);
             paths.push('\n');
         }
@@ -513,18 +508,57 @@ impl Station {
             return Err(GIT_FAILED.into());
         }
         let mut hashes = out.lines();
+        for path in names {
+            let id = oid(hashes.next().ok_or(INVALID)?)?;
+            if files.insert(path, id.to_owned()).is_some() {
+                return Err(INVALID.into());
+            }
+        }
+        if hashes.next().is_some() {
+            return Err(INVALID.into());
+        }
+        Ok(())
+    }
+
+    pub fn prepare(&self, src: &Path, parent: Option<&str>) -> Checked<String> {
+        if let Some(id) = parent {
+            oid(id)?;
+        }
+        let manifest = archive::read_manifest(src)?;
+        let mut files = BTreeMap::new();
+        let mut total = 0;
+        let mut names = BTreeSet::from([archive::MANIFEST.to_owned()]);
+        let assets = src.join("assets");
+        check_dirs(&assets)?;
+        for entry in assets.read_dir()? {
+            let name = entry?.file_name().into_string().map_err(|_| INVALID)?;
+            if manifest.images.binary_search(&name).is_err() {
+                return Err(INVALID.into());
+            }
+            names.insert(format!("assets/{name}"));
+        }
+        if names.len() != manifest.images.len() + 1 {
+            return Err(INVALID.into());
+        }
+        self.hash_files(src, names, &mut files, &mut total)?;
+
+        let temp = tempfile::tempdir_in(&self.cache)?;
+        let blocks = split(
+            &src.join(archive::DATABASE),
+            temp.path(),
+            manifest.bytes,
+            &manifest.sha256,
+        )?;
+        self.hash_files(temp.path(), blocks, &mut files, &mut total)?;
+
         let mut trees = BTreeMap::<&str, String>::new();
         let mut root = String::new();
-        for path in &names {
-            let id = oid(hashes.next().ok_or(INVALID)?)?;
+        for (path, id) in &files {
             let (tree, file) = match path.split_once('/') {
                 Some((dir, name)) => (trees.entry(dir).or_default(), name),
                 None => (&mut root, path.as_str()),
             };
             tree.push_str(&format!("100644 blob {id}\t{file}\0"));
-        }
-        if hashes.next().is_some() {
-            return Err(INVALID.into());
         }
         for (dir, tree) in trees {
             let id = self.git(&["mktree", "-z"], tree.as_bytes())?;
@@ -577,44 +611,52 @@ impl Station {
                 return Err(INVALID.into());
             }
         }
-        if !files.contains_key("manifest.json") {
+        if !files.contains_key(archive::MANIFEST) || !files.contains_key("chunks/000000.bin") {
             return Err(INVALID.into());
         }
-
-        // Validate all entries before writing anything. Stream at most one
-        // blob at a time; parent directories never come from raw tree names.
-        let mut requested = String::new();
-        for (id, _) in files.values() {
-            requested.push_str(id);
-            requested.push('\n');
+        let index = files.remove(TRANSPORT).ok_or(INVALID)?;
+        let mut request = String::new();
+        for (id, _) in std::iter::once(&index).chain(files.values()) {
+            request.push_str(id);
+            request.push('\n');
         }
         let (status, ()) = self.run(
             &self.cache,
             &["cat-file", "--batch"],
-            requested.as_bytes(),
+            request.as_bytes(),
             |mut stdout| {
                 let mut payload = Vec::new();
-                for (path, (id, size)) in files {
-                    let expected = format!("{id} blob {size}\n");
-                    let mut header = vec![0; expected.len()];
-                    stdout.read_exact(&mut header)?;
-                    if header != expected.as_bytes() {
-                        return Err(INVALID.into());
-                    }
-                    payload.resize(size as usize, 0);
-                    stdout.read_exact(&mut payload)?;
-                    let mut end = [0];
-                    stdout.read_exact(&mut end)?;
-                    if end[0] != b'\n' {
-                        return Err(INVALID.into());
-                    }
-                    if let Some((dir, _)) = path.split_once('/') {
-                        let folder = dest.join(dir);
-                        if !checked(&folder, true)? {
-                            fs::create_dir(folder)?;
+                read_blob(&mut stdout, index, &mut payload)?;
+                let blocks: Blocks = serde_json::from_slice(&payload).map_err(|_| INVALID)?;
+                blocks.validate(&files)?;
+                let mut db = File::create_new(dest.join(archive::DATABASE))?;
+                fs::create_dir(dest.join("assets"))?;
+                let mut hash = Sha256::new();
+                let mut images = Vec::new();
+                let mut n = 0;
+                for (path, blob) in files {
+                    read_blob(&mut stdout, blob, &mut payload)?;
+                    if path.starts_with("chunks/") {
+                        if digest(&payload) != blocks.hashes[n] {
+                            return Err("数据库分块摘要不符".into());
                         }
+                        hash.update(&payload);
+                        db.write_all(&payload)?;
+                        n += 1;
+                    } else {
+                        if let Some(name) = path.strip_prefix("assets/") {
+                            check_image(name, &payload)?;
+                            images.push(name.to_owned());
+                        }
+                        create(&dest.join(path), &payload)?;
                     }
-                    create(&dest.join(path), &payload)?;
+                }
+                db.sync_all()?;
+                drop(db);
+                let manifest = archive::read_manifest(dest)?;
+                if manifest.sha256 != format!("{:x}", hash.finalize()) || manifest.images != images
+                {
+                    return Err("数据库或图片与清单不符".into());
                 }
                 Ok(())
             },
@@ -626,9 +668,93 @@ impl Station {
     }
 }
 
+// The ordinary manifest checks the complete SQLite bytes and images.
+// Only the Git transport has an ordered list of block digests, never local backups.
+fn split(path: &Path, dest: &Path, size: u64, expected: &str) -> Checked<BTreeSet<String>> {
+    if size == 0 || size > MAX_BYTES {
+        return Err("同步数据库大小超出限制".into());
+    }
+    let mut file = File::open(path)?;
+    let mut blocks = Blocks {
+        format: PROTOCOL,
+        block_size: CHUNK,
+        hashes: Vec::new(),
+    };
+    let mut names = BTreeSet::from([TRANSPORT.to_owned()]);
+    fs::create_dir(dest.join("chunks"))?;
+    let mut payload = vec![0u8; CHUNK as usize];
+    let mut whole = Sha256::new();
+    for i in 0..size.div_ceil(CHUNK) {
+        let data = &mut payload[..(size - i * CHUNK).min(CHUNK) as usize];
+        file.read_exact(data)?;
+        let path = format!("chunks/{i:06}.bin");
+        whole.update(&*data);
+        blocks.hashes.push(digest(data));
+        File::create_new(dest.join(&path))?.write_all(data)?;
+        names.insert(path);
+    }
+    if file.metadata()?.len() != size || format!("{:x}", whole.finalize()) != expected {
+        return Err("同步前数据库已变化".into());
+    }
+    File::create_new(dest.join(TRANSPORT))?.write_all(&serde_json::to_vec(&blocks)?)?;
+    Ok(names)
+}
+
+impl Blocks {
+    fn validate(&self, files: &BTreeMap<&str, (&str, u64)>) -> Checked<()> {
+        let count = files
+            .keys()
+            .filter(|path| path.starts_with("chunks/"))
+            .count();
+        if self.format != PROTOCOL || self.block_size != CHUNK {
+            return Err("不支持此分块协议，请核对应用版本".into());
+        }
+        if count == 0 || count != self.hashes.len() {
+            return Err(INVALID.into());
+        }
+        for n in 0..count {
+            let path = format!("chunks/{n:06}.bin");
+            let (_, size) = files.get(path.as_str()).ok_or(INVALID)?;
+            if *size == 0 || *size > CHUNK || (n + 1 < count && *size != CHUNK) {
+                return Err("数据库分块不完整".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_blob(out: &mut impl Read, (id, size): (&str, u64), payload: &mut Vec<u8>) -> Checked<()> {
+    let expected = format!("{id} blob {size}\n");
+    let mut header = vec![0; expected.len()];
+    out.read_exact(&mut header)?;
+    if header != expected.as_bytes() {
+        return Err(INVALID.into());
+    }
+    payload.resize(size as usize, 0);
+    out.read_exact(payload)?;
+    let mut end = [0];
+    out.read_exact(&mut end)?;
+    if end[0] != b'\n' {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
 fn allow(path: &str, size: u64, total: &mut u64) -> Checked<()> {
-    let limit = archive::file_limit(path).ok_or(INVALID)?;
-    if size > limit || size > MAX_BYTES - *total {
+    let limit = if matches!(path, archive::MANIFEST | TRANSPORT) {
+        archive::MANIFEST_LIMIT
+    } else if path.strip_prefix("assets/").is_some_and(valid_image_name) {
+        IMAGE_LIMIT
+    } else if path
+        .strip_prefix("chunks/")
+        .and_then(|s| s.strip_suffix(".bin"))
+        .is_some_and(|s| s.len() == 6 && s.bytes().all(|c| c.is_ascii_digit()))
+    {
+        CHUNK
+    } else {
+        return Err(INVALID.into());
+    };
+    if size == 0 || size > limit || size > MAX_BYTES - *total {
         return Err("同步文件或整库大小超出限制".into());
     }
     *total += size;

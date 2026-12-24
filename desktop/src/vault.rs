@@ -1,4 +1,4 @@
-//! D5: user-selected archives and one optional Git data branch.
+//! User-selected archives and one optional Git data branch.
 //! All blocking Git calls run without Desktop's writer mutex. The bounded
 //! hand-off at either end rechecks the library and the exact commit in flight.
 use crate::{
@@ -22,9 +22,16 @@ use tauri::{Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tempfile::{Builder, TempDir};
 
+#[path = "backups.rs"]
+mod backups;
+#[cfg(test)]
+#[path = "vault_measure.rs"]
+mod measure;
 #[cfg(test)]
 #[path = "vault_tests.rs"]
 mod tests;
+use backups::Kind;
+use transfer::{Candidate, Choices, Mode};
 
 // Never exported. The device's local library ID is not the shared lineage:
 // an independent restore gets a new lineage, a join keeps the remote lineage.
@@ -33,14 +40,57 @@ pub(crate) const SCHEMA: &str = "
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), lineage TEXT NOT NULL,
         repo TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT 'knowledge',
         enabled INTEGER NOT NULL DEFAULT 0, automatic INTEGER NOT NULL DEFAULT 0,
-        last_backup TEXT, backup_digest TEXT, backup_content TEXT,
+        settings TEXT NOT NULL DEFAULT '{}', backups TEXT NOT NULL DEFAULT '[]',
         base TEXT, outgoing TEXT, receiving TEXT,
         CHECK(receiving IS NULL OR outgoing IS NULL)
     );
-    INSERT INTO vault(singleton,lineage) SELECT 1,id FROM library;";
+    INSERT INTO vault(singleton,lineage) VALUES(1,lower(hex(randomblob(16))));";
 
 #[derive(Default)]
 pub(crate) struct Service(Mutex<Option<Incoming>>);
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Upload {
+    Exit,
+    Manual,
+    Timed,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Settings {
+    backup_minutes: usize,
+    cleanup: bool,
+    keep_auto: usize,
+    keep_sync: usize,
+    upload: Upload,
+    upload_minutes: usize,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            backup_minutes: 30,
+            cleanup: false,
+            keep_auto: 5,
+            keep_sync: 3,
+            upload: Upload::Exit,
+            upload_minutes: 60,
+        }
+    }
+}
+impl Settings {
+    fn validate(&self) -> Checked<()> {
+        if !(1..=1440).contains(&self.backup_minutes)
+            || !(1..=1440).contains(&self.upload_minutes)
+            || !(1..=100).contains(&self.keep_auto)
+            || !(1..=100).contains(&self.keep_sync)
+        {
+            return Err("间隔应为 1–1440 分钟，保留份数应为 1–100".into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -51,6 +101,18 @@ pub(crate) struct Request {
     branch: String,
     enabled: Option<bool>,
     commit: String,
+    ids: Vec<String>,
+    backup_id: Option<String>,
+    item: String,
+    token: String,
+    mode: Mode,
+    choices: Choices,
+    backup_minutes: Option<usize>,
+    cleanup: Option<bool>,
+    keep_auto: Option<usize>,
+    keep_sync: Option<usize>,
+    upload: Option<Upload>,
+    upload_minutes: Option<usize>,
 }
 
 struct Config {
@@ -60,8 +122,7 @@ struct Config {
     enabled: bool,
     automatic: bool,
     last_backup: Option<String>,
-    backup_digest: Option<String>,
-    backup_content: Option<String>,
+    settings: Settings,
     base: Option<Checkpoint>,
     outgoing: Option<Outgoing>,
 }
@@ -108,7 +169,7 @@ fn timestamp(ws: &Workspace) -> Checked<String> {
     )?)
 }
 
-fn temporary(parent: &Path, prefix: &str) -> Checked<TempDir> {
+pub(crate) fn temporary(parent: &Path, prefix: &str) -> Checked<TempDir> {
     check_dirs(parent)?;
     Ok(Builder::new()
         .prefix(prefix)
@@ -163,7 +224,6 @@ impl Backup {
             }
             File::options().write(true).open(path)?.sync_all()?;
         }
-        sync_dir(&self.temp.path().join("notes"))?;
         sync_dir(&self.temp.path().join("assets"))?;
         sync_dir(self.temp.path())?;
         if self.info != archive::verify(self.temp.path())? {
@@ -172,7 +232,7 @@ impl Backup {
         Ok(())
     }
 
-    fn publish(self, ws: &Workspace) -> Checked<Value> {
+    fn publish(self, ws: &Workspace, kind: Kind) -> Checked<Value> {
         ws.check()?;
         let parent = backup_dir(ws)?;
         check_dirs(self.temp.path())?;
@@ -183,18 +243,21 @@ impl Backup {
         let Self {
             temp, time, info, ..
         } = self;
-        let name = format!(
-            "MyCloud-{}-{}",
-            time.replace([' ', ':', '.'], "-"),
-            &info.digest[..10]
-        );
-        publish(temp, &parent.join(&name))?;
-        ws.db.execute(
-            "UPDATE vault SET last_backup=?,backup_digest=?,backup_content=?",
-            params![time, info.digest, info.content],
-        )?;
+        let id: String = ws
+            .db
+            .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+        let name = format!("MyCloud-{}-{id}", time.replace([' ', ':', '.'], "-"));
+        let path = parent.join(&name);
+        let (pages, assets) = (info.pages, info.assets);
+        publish(temp, &path)?;
+        if backups::record(ws, &path, id, time, kind, info).is_err() {
+            return Err(format!(
+                "快照 {name} 已发布，但登记失败。请按目录单独核验，未清理旧备份。"
+            )
+            .into());
+        }
         Ok(
-            json!({"backedUp":true,"message":format!("已备份 {} 页、{} 张图片到库旁的 {} / {name}",info.pages,info.assets,
+            json!({"backedUp":true,"message":format!("已备份 {} 页、{} 张图片到库旁的 {} / {name}",pages,assets,
             parent.file_name().unwrap().to_string_lossy())}),
         )
     }
@@ -207,23 +270,23 @@ fn backup(desktop: &Desktop, id: Option<&str>, home: &Path, automatic: bool) -> 
             return Ok(None);
         }
         let time = timestamp(ws)?;
-        if automatic {
-            let snapshot = archive::snapshot(ws, &config.lineage)?;
-            // Reading alone should not create a full duplicate every half hour.
-            if config.backup_digest.as_ref() == Some(&snapshot.digest)
-                || (config.backup_content.as_ref() == Some(&snapshot.content)
-                    && config.last_backup.as_ref().and_then(|s| s.get(..10)) == time.get(..10))
-            {
-                return Ok(None);
-            }
+        if automatic && backups::covered(ws, &archive::content(&ws.db)?)? {
+            return Ok(None);
         }
-        Backup::capture(ws, &config, time).map(Some)
+        Backup::capture(ws, &config, time).map(|b| Some((b, config.settings)))
     })?;
-    let Some(pending) = pending else {
+    let Some((pending, settings)) = pending else {
         return Ok(json!({}));
     };
     pending.sync_and_verify()?;
-    current(desktop, id, |ws| pending.publish(ws))
+    current(desktop, id, |ws| {
+        let kind = if automatic { Kind::Auto } else { Kind::Manual };
+        let mut result = pending.publish(ws, kind)?;
+        if backups::trim(ws, kind, &settings).is_err() {
+            result["warning"] = json!("本机备份已完成，但未能清理全部旧备份。")
+        }
+        Ok(result)
+    })
 }
 
 // Database settings alone must never cause an arbitrary library received
@@ -240,8 +303,8 @@ fn approval(home: &Path, ws: &Workspace, repo: &str, branch: &str) -> Checked<Pa
 
 impl Config {
     fn read(ws: &Workspace, home: &Path) -> Checked<Self> {
-        let (mut config, base, outgoing) = ws.db.query_row(
-            "SELECT lineage,repo,branch,enabled,automatic,last_backup,backup_digest,backup_content,
+        let (mut config, settings, base, outgoing) = ws.db.query_row(
+            "SELECT lineage,repo,branch,enabled,automatic,settings,
                     base,outgoing FROM vault WHERE singleton=1",
             [],
             |r| {
@@ -251,19 +314,22 @@ impl Config {
                     branch: r.get(2)?,
                     enabled: r.get(3)?,
                     automatic: r.get(4)?,
-                    last_backup: r.get(5)?,
-                    backup_digest: r.get(6)?,
-                    backup_content: r.get(7)?,
+                    last_backup: None,
+                    settings: Settings::default(),
                     base: None,
                     outgoing: None,
                 };
                 Ok((
                     settings,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
                 ))
             },
         )?;
+        config.settings = serde_json::from_str(&settings)?;
+        config.settings.validate()?;
+        config.last_backup = backups::list(ws)?.first().map(|e| e.time.clone());
         config.base = base.as_deref().map(serde_json::from_str).transpose()?;
         config.outgoing = outgoing.as_deref().map(serde_json::from_str).transpose()?;
         if config.enabled {
@@ -274,8 +340,13 @@ impl Config {
     }
 
     fn status(&self) -> Value {
-        json!({"repo":self.repo,"branch":self.branch,"enabled":self.enabled,"automatic":self.automatic,
-            "lastBackup":self.last_backup,"base":self.base.as_ref().map(|p|&p.head),"pending":self.outgoing.is_some()})
+        let mut status = json!({"repo":self.repo,"branch":self.branch,"enabled":self.enabled,"automatic":self.automatic,
+            "lastBackup":self.last_backup,"base":self.base.as_ref().map(|p|&p.head),"pending":self.outgoing.is_some()});
+        status
+            .as_object_mut()
+            .unwrap()
+            .extend(json!(self.settings).as_object().unwrap().clone());
+        status
     }
 
     fn head(&self) -> Option<&str> {
@@ -443,7 +514,7 @@ fn finish_push(
     }
     current(desktop, Some(id), |ws| {
         checkpoint.confirm(&ws.db)?;
-        let changed = archive::snapshot(ws, &config.lineage)?.digest != checkpoint.digest
+        let changed = archive::content(&ws.db)? != checkpoint.content
             || head.as_deref() != Some(checkpoint.head.as_str());
         Ok(
             json!({"message":if changed {"已核实上次推送，仍有后续变更。"}else{"远端已确认本次同步。"},"changed":changed}),
@@ -456,6 +527,7 @@ fn sync(
     id: &str,
     home: &Path,
     incoming: &mut Option<Incoming>,
+    upload: bool,
 ) -> Checked<Value> {
     *incoming = None;
     let mut config = current(desktop, Some(id), |ws| {
@@ -473,6 +545,9 @@ fn sync(
             current(desktop, Some(id), |ws| pending.batch.confirm(&ws.db))?;
             config.base = Some(pending.batch);
         } else if head.as_deref() == config.head() {
+            if !upload {
+                return Ok(json!({"changed":true,"message":"已核对，仍有一笔提交等待上传。"}));
+            }
             return finish_push(desktop, id, &config, &pending, git);
         } else {
             return raced(desktop, id, head.as_deref(), &pending);
@@ -495,41 +570,56 @@ fn sync(
             temporary(&backup_dir(ws)?, ".receive-")
         })?;
         git.export(&head, dir.path())?;
-        let (next, info) = archive::verified(dir.path())?;
+        let info = archive::verify(dir.path())?;
         if info.lineage != config.lineage {
             return Ok(conflict("远端与本机不属于同一知识库"));
         }
-        // Even the visits-only and identical-content shortcuts must account
-        // for every day in the baseline, not only rows in the new snapshot.
-        transfer::check_totals(&next, base)?;
-        drop(next);
-        let local = current(desktop, Some(id), |ws| {
-            archive::snapshot(ws, &config.lineage)
-        })?;
-        if info.digest == local.digest {
-            let checkpoint = Checkpoint::read(head, &info, dir.path())?;
-            current(desktop, Some(id), |ws| checkpoint.confirm(&ws.db))?;
-            return Ok(json!({"message":"已核实双方内容一致。"}));
-        }
-        if info.content == base.content {
-            let checkpoint = Checkpoint::read(head.clone(), &info, dir.path())?;
+        let local = current(desktop, Some(id), |ws| archive::content(&ws.db))?;
+        if info.content == local || info.content == base.content {
+            let checkpoint = Checkpoint::new(head, &info);
             current(desktop, Some(id), |ws| {
-                transfer::merge_statistics(ws, base, &checkpoint)
+                if local != archive::content(&ws.db)? {
+                    return Err("检查期间本机又有变更，请重新核对".into());
+                }
+                checkpoint.confirm(&ws.db)
             })?;
             config.base = Some(checkpoint);
         } else {
-            if local.content != base.content {
-                return Ok(conflict("本机和远端都修改过知识库"));
+            let prior = temporary(home, ".base-")?;
+            git.export(&base.head, prior.path())?;
+            let (original, old) = archive::verified(prior.path())?;
+            if old.lineage != config.lineage || old.content != base.content {
+                return Ok(conflict("无法核对共同基线"));
             }
-            *incoming = Some(Incoming {
-                library: id.into(),
-                previous: base.head.clone(),
-                head: head.clone(),
-                info,
-                dir,
+            return current(desktop, Some(id), |ws| {
+                let batch = Incoming::new(
+                    ws,
+                    (&config.repo, &config.branch),
+                    base,
+                    &original,
+                    head.clone(),
+                    dir,
+                    info,
+                )?;
+                let preview = batch.preview(ws, batch.default_mode(), &Choices::new())?;
+                *incoming = Some(batch);
+                Ok(
+                    json!({"incoming":head,"preview":preview,"message":"云端有更新，请查看差异后确认。"}),
+                )
             });
-            return Ok(json!({"incoming":head,"message":"已校验远端更新，等待安全接收。"}));
         }
+    }
+    if !upload {
+        let changed = current(desktop, Some(id), |ws| {
+            let local = archive::content(&ws.db)?;
+            Ok(config
+                .base
+                .as_ref()
+                .is_none_or(|base| base.content != local))
+        })?;
+        return Ok(
+            json!({"changed":changed,"message":if changed{"本机有待上传的更改。"}else{"本机与云端一致。"}}),
+        );
     }
     let Some(batch) = prepare(desktop, id, &config, git)? else {
         return Ok(json!({"message":"本机与远端一致。"}));
@@ -556,7 +646,7 @@ fn prepare(
 ) -> Checked<Option<Checkpoint>> {
     let batch = current(desktop, Some(id), |ws| {
         if let Some(base) = &config.base
-            && archive::snapshot(ws, &config.lineage)?.digest == base.digest
+            && archive::content(&ws.db)? == base.content
         {
             return Ok(None);
         }
@@ -571,7 +661,7 @@ fn prepare(
         return Err("同步快照核验失败".into());
     }
     let commit = git.prepare(dir.path(), config.head())?;
-    Ok(Some(Checkpoint::read(commit, &info, dir.path())?))
+    Ok(Some(Checkpoint::new(commit, &info)))
 }
 
 fn restore(source: &Path, parent: &Path, join: Option<(&str, &str, &str)>) -> Checked<PathBuf> {
@@ -579,10 +669,10 @@ fn restore(source: &Path, parent: &Path, join: Option<(&str, &str, &str)>) -> Ch
     let ws = archive::materialize(source, stage.path())?;
     if let Some((repo, branch, head)) = join {
         let info = archive::verify(source)?;
-        if archive::snapshot(&ws, &info.lineage)? != info {
+        if archive::snapshot(&ws, &info.lineage)?.digest != info.digest {
             return Err("接入期间快照已改变".into());
         }
-        let base = Checkpoint::read(head.into(), &info, source)?;
+        let base = Checkpoint::new(head.into(), &info);
         ws.db.execute(
             "UPDATE vault SET lineage=?, repo=?,branch=?,base=?",
             params![info.lineage, repo, branch, serde_json::to_string(&base)?],
@@ -636,6 +726,31 @@ fn execute(
     let cancelled = json!({"cancelled":true});
     let mut result = match request.action.as_str() {
         "status" => json!({}),
+        "settings" => current(desktop, id, |ws| {
+            let settings = Settings {
+                backup_minutes: request.backup_minutes.ok_or("未指定备份间隔")?,
+                cleanup: request.cleanup.ok_or("未指定清理策略")?,
+                keep_auto: request.keep_auto.ok_or("未指定自动备份保留数")?,
+                keep_sync: request.keep_sync.ok_or("未指定同步保护保留数")?,
+                upload: request.upload.ok_or("未指定上传时机")?,
+                upload_minutes: request.upload_minutes.ok_or("未指定上传间隔")?,
+            };
+            settings.validate()?;
+            ws.db.execute(
+                "UPDATE vault SET settings=?",
+                [serde_json::to_string(&settings)?],
+            )?;
+            Ok(json!({"message":"已保存备份与同步设置。"}))
+        })?,
+        "backups" => current(desktop, id, |ws| backups::view(ws))?,
+        "removeBackups" => current(desktop, id, |ws| backups::remove(ws, &request.ids))?,
+        "folder" => current(desktop, id, |ws| {
+            let path = backup_dir(ws)?;
+            std::process::Command::new("explorer.exe")
+                .arg(path)
+                .spawn()?;
+            Ok(json!({}))
+        })?,
         "automatic" => current(desktop, id, |ws| {
             ws.db.execute(
                 "UPDATE vault SET automatic=?",
@@ -675,7 +790,12 @@ fn execute(
             })?
         }
         "restore" | "verify" => {
-            let Some(source) = choose("选择含 manifest.json 的本地快照目录")? else {
+            let selected = if let Some(key) = &request.backup_id {
+                Some(current(desktop, id, |ws| backups::locate(ws, key))?)
+            } else {
+                choose("选择含 manifest.json 的本地快照目录")?
+            };
+            let Some(source) = selected else {
                 return Ok(cancelled);
             };
             let info = archive::verify(&source)?;
@@ -706,29 +826,70 @@ fn execute(
             *incoming = None;
             json!({})
         }
-        "sync" => sync(desktop, id.ok_or("请先打开知识库")?, home, incoming)?,
-        "apply" => current(desktop, id, |ws| {
-            let config = Config::read(ws, home)?;
-            if !config.enabled
-                || incoming
-                    .as_ref()
-                    .is_none_or(|item| item.head != request.commit || item.library != ws.id)
-            {
-                return Err("待接收版本已变化，请重新检查远端".into());
+        "check" | "sync" => sync(
+            desktop,
+            id.ok_or("请先打开知识库")?,
+            home,
+            incoming,
+            request.action == "sync",
+        )?,
+        "preview" | "diff" | "apply" => {
+            let batch = incoming
+                .as_ref()
+                .filter(|b| Some(b.library.as_str()) == id && b.head == request.commit)
+                .ok_or("待接收版本已变化，请重新检查远端")?;
+            if request.action == "apply" {
+                current(desktop, id, |ws| {
+                    let config = Config::read(ws, home)?;
+                    if !config.enabled || config.repo != batch.repo || config.branch != batch.branch
+                    {
+                        return Err("请先确认当前同步目标".into());
+                    }
+                    Ok(())
+                })?;
+                let remote = Remote::open(home, &batch.repo, &batch.branch)?;
+                if remote.git.head()?.as_deref() != Some(&batch.head) {
+                    *incoming = None;
+                    return Err("云端已有新变化，请重新检查差异".into());
+                }
+                current(desktop, id, |ws| {
+                    let config = Config::read(ws, home)?;
+                    if !config.enabled {
+                        return Err("请先启用同步".into());
+                    }
+                    let plan = incoming.take().ok_or("请重新预览")?.prepare(
+                        ws,
+                        request.mode,
+                        &request.choices,
+                        &request.token,
+                    )?;
+                    let replace = matches!(plan, Candidate::Replace(..));
+                    if replace {
+                        let before = Backup::capture(ws, &config, timestamp(ws)?)?;
+                        before.sync_and_verify()?;
+                        before.publish(ws, Kind::Sync)?;
+                    }
+                    plan.apply(ws)?;
+                    let version = Config::read(ws, home)?;
+                    let changed = version.base.as_ref().ok_or("接收基线缺失")?.content
+                        != archive::content(&ws.db)?;
+                    let mut reply = json!({"library":describe(ws)?,"backedUp":replace,"changed":changed,
+                        "message":if changed{"已应用到本机，云端待上传。"}else{"已接收云端变更，原版本已在库旁备份。"}});
+                    if replace && backups::trim(ws, Kind::Sync, &config.settings).is_err() {
+                        reply["warning"] = json!("本机已应用，但旧保护备份未全部清理。");
+                    }
+                    Ok(reply)
+                })?
+            } else {
+                current(desktop, id, |ws| {
+                    if request.action == "diff" {
+                        Ok(json!({"diff":batch.diff(ws,&request.item)?}))
+                    } else {
+                        Ok(json!({"preview":batch.preview(ws,request.mode,&request.choices)?}))
+                    }
+                })?
             }
-            // Unlike a scheduled backup, this one must stay under the same
-            // exclusive lock until the incoming version has been applied.
-            let before = Backup::capture(ws, &config, timestamp(ws)?)?;
-            before.sync_and_verify()?;
-            before.publish(ws)?;
-            incoming.take().unwrap().apply(ws)?;
-            let version = Config::read(ws, home)?;
-            let changed = version.base.as_ref().ok_or("接收基线缺失")?.digest
-                != archive::snapshot(ws, &version.lineage)?.digest;
-            Ok(
-                json!({"library":describe(ws)?,"backedUp":true,"changed":changed,"message":"远端变更已接收，原版本已在库旁备份。"}),
-            )
-        })?,
+        }
         "history" | "join" | "recover" => {
             let (repo, branch) = if request.repo.is_empty() && request.branch.is_empty() {
                 current(desktop, id, |ws| {

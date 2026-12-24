@@ -1,7 +1,8 @@
 use super::*;
+use crate::files::digest;
 use crate::{discovery, organize, points};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::tempdir;
 use uuid::Uuid;
 
@@ -62,7 +63,8 @@ fn restore_keeps_authoritative_data_but_not_device_state() -> Checked<()> {
     assert_eq!(info.pages, 2);
     assert_eq!(info.assets, 1);
     assert_eq!(info, verify(dir.path())?);
-    assert!(!dir.path().join("mycloud.sqlite3").exists());
+    assert!(dir.path().join(DATABASE).is_file());
+    assert!(!dir.path().join("notes").exists());
     let copy = tempdir()?;
     let mut restored = materialize(dir.path(), copy.path())?;
     assert_ne!(restored.id, ws.id);
@@ -91,12 +93,7 @@ fn restore_keeps_authoritative_data_but_not_device_state() -> Checked<()> {
             .prepare("SELECT 1 FROM note_links WHERE source=? AND target='scratch'")?
             .exists([&child])?
     );
-    for table in [
-        "operations",
-        "tree_operations",
-        "point_operations",
-        "visit_sources",
-    ] {
+    for table in ["note_operations", "tree_operations", "point_operations"] {
         assert!(
             !restored
                 .db
@@ -152,7 +149,6 @@ fn empty_tree_and_deleted_original_survive_but_temporary_files_do_not() -> Check
             .join("assets/.mycloud-receive-1234567890abcdEf")
             .exists()
     );
-    fs::remove_dir(dir.path().join("assets"))?; // Git omits empty directories.
     let copy = tempdir()?;
     let mut restored = materialize(dir.path(), copy.path())?;
     assert!(restored.pages()?.is_empty());
@@ -186,140 +182,199 @@ fn extra_or_damaged_payloads_do_not_create_a_restored_database() -> Checked<()> 
     assert!(materialize(dir.path(), copy.path()).is_err());
     assert_eq!(fs::read(copy.path().join("keep.md"))?, b"existing");
     let clean = tempdir()?;
-    fs::write(dir.path().join("notes/scratch.md"), b"unexpected")?;
+    let db = dir.path().join(DATABASE);
+    let original = fs::read(&db)?;
+    fs::write(&db, b"unexpected")?;
     assert!(materialize(dir.path(), clean.path()).is_err());
     assert!(clean.path().read_dir()?.next().is_none());
-    fs::write(dir.path().join("notes/scratch.md"), b"")?;
+    fs::write(&db, &original)?;
+    create(
+        &dir.path().join("mycloud.sqlite3-journal"),
+        b"not a journal",
+    )?;
+    assert!(verify(dir.path()).is_err());
+    fs::remove_file(dir.path().join("mycloud.sqlite3-journal"))?;
     let outside = source.path().join("assets/unknown.md");
     create(&outside, b"only copy")?;
     let next = tempdir()?;
     assert!(export(&ws, next.path(), &ws.id).is_err());
     assert!(!next.path().join(MANIFEST).exists());
-    fs::hard_link(&outside, dir.path().join("notes/unknown.md"))?;
+    fs::hard_link(&outside, dir.path().join("assets/unknown.md"))?;
     assert!(verify(dir.path()).is_err());
     assert_eq!(fs::read(outside)?, b"only copy");
     Ok(())
 }
 
 #[test]
-fn checksums_alone_cannot_authorize_untrusted_paths_or_bindings() -> Checked<()> {
+fn database_and_manifest_versions_are_both_checked_before_restore() -> Checked<()> {
+    let source = tempdir()?;
+    let ws = Workspace::create(source.path())?;
+    let snapshot = tempdir()?;
+    let info = export(&ws, snapshot.path(), &ws.id)?;
+    assert_eq!(verify(snapshot.path())?, info);
+    let (db, _) = verified(snapshot.path())?;
+    assert!(
+        db.execute("UPDATE notes SET title='forbidden'", [])
+            .is_err()
+    );
+    drop(db);
+    let mut manifest = read_manifest(snapshot.path())?;
+    assert_eq!(manifest.schema, workspace::VERSION);
+    let original = fs::read(snapshot.path().join(DATABASE))?;
+    for version in [workspace::VERSION - 1, workspace::VERSION + 1] {
+        manifest.schema = version;
+        fs::write(
+            snapshot.path().join(MANIFEST),
+            serde_json::to_vec(&manifest)?,
+        )?;
+        let restore = tempdir()?;
+        assert!(
+            verify(snapshot.path())
+                .unwrap_err()
+                .to_string()
+                .contains("版本")
+        );
+        assert!(materialize(snapshot.path(), restore.path()).is_err());
+        assert!(restore.path().read_dir()?.next().is_none());
+    }
+    assert_eq!(fs::read(snapshot.path().join(DATABASE))?, original);
+    Ok(())
+}
+
+#[test]
+fn checksums_alone_cannot_authorize_sql_objects_device_data_or_invalid_metadata() -> Checked<()> {
     let source = tempdir()?;
     let ws = Workspace::with_scratch(source.path(), &[])?;
-    for (table, bad) in [
-        (
-            "pages.json",
-            r#"[{"deleted_at":null,"digest":"x","id":"../outside","parent":null,"position":1,"revision":1,"title":"test"}]"#,
-        ),
-        (
-            "anchors.json",
-            r#"[{"end":900,"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"range","note":"scratch","revision":1,"start":0,"state":"ok"}]"#,
-        ),
-        (
-            "visits.json",
-            r#"[{"day":0,"duration_ms":1,"entries":1,"first_ms":1,"kind":"page","last_ms":2,"subject":"missing"}]"#,
-        ),
+    for tamper in [
+        "PRAGMA user_version=9",
+        "PRAGMA user_version=999",
+        "CREATE INDEX unexpected ON notes(digest)",
+        "CREATE VIEW unexpected AS SELECT title FROM notes",
+        "CREATE TRIGGER unexpected AFTER INSERT ON notes BEGIN DELETE FROM notes; END",
+        "DROP INDEX inbound",
+        "UPDATE notes SET id='../outside'",
+        "UPDATE notes SET content='counterfeit'",
+        "UPDATE vault SET enabled=1,repo='unexpected'",
+        "UPDATE library SET note_count=0",
+        "INSERT INTO anchors VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','scratch','range',0,900,1,'ok')",
+        "INSERT INTO visits VALUES('page','missing',0,1,2,1,1)",
+        "INSERT INTO note_links VALUES('scratch','missing',0,NULL,0)",
     ] {
         let dir = tempdir()?;
         export(&ws, dir.path(), &ws.id)?;
-        let bytes = format!("[\n{}\n]\n", &bad[1..bad.len() - 1]);
-        fs::write(dir.path().join(table), &bytes)?;
-        let file = dir.path().join(MANIFEST);
-        let mut m: Manifest = serde_json::from_slice(&fs::read(&file)?)?;
-        m.state
-            .tables
-            .insert(table.into(), digest(bytes.as_bytes()));
-        m.digest = m.state.hash()?;
-        fs::write(file, serde_json::to_vec(&m)?)?;
-        assert!(verify(dir.path()).is_err(), "{table}");
+        let mut m = read_manifest(dir.path())?;
+        let file = dir.path().join(DATABASE);
+        let db = Connection::open(&file)?;
+        db.execute_batch(tamper)?;
+        if let Ok(forged) = info(&db, &m.info.lineage, m.info.device.clone()) {
+            m.info = forged;
+        }
+        drop(db);
+        (m.bytes, m.sha256) = hash_database(&file)?;
+        let bytes = fs::read(&file)?;
+        fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&m)?)?;
+        assert!(verify(dir.path()).is_err(), "{tamper}");
+        assert_eq!(fs::read(&file)?, bytes);
     }
     Ok(())
 }
 
 #[test]
-fn snapshot_requires_current_schema_and_all_tables_even_when_empty() -> Checked<()> {
+fn portable_bytes_do_not_retain_freed_records_overflow_pages_or_device_state() -> Checked<()> {
     let source = tempdir()?;
-    let ws = Workspace::create(source.path())?;
-    let dir = tempdir()?;
-    let info = export(&ws, dir.path(), &ws.id)?;
-    let file = dir.path().join(MANIFEST);
-    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&file)?)?;
-    assert_eq!(manifest.state.schema, workspace::VERSION);
-    for name in ["purged.json", "purged-assets.json", "points.json"] {
-        assert!(dir.path().join(name).is_file());
+    let ws = Workspace::with_scratch(source.path(), &[])?;
+    let lineage = "d".repeat(32);
+    let marker = "PRIVATE-SENTINEL-7f541";
+    let old = marker.repeat(3000);
+    ws.db
+        .execute("UPDATE vault SET repo=?,base=?", ["private-repo", &old])?;
+    ws.db
+        .execute("UPDATE vault SET base=?", ["pending-do-not-share"])?;
+    ws.db.execute("UPDATE notes SET content=?", [&old])?;
+    ws.db
+        .execute("UPDATE notes SET content='',digest=?", [digest(b"")])?;
+    let tx = ws.db.unchecked_transaction()?;
+    for i in 100..360 {
+        tx.execute(
+            "INSERT INTO note_operations VALUES(?1,?2,'scratch',1)",
+            rusqlite::params![key(i), marker],
+        )?;
     }
-    assert_eq!(verify(dir.path())?, info);
-
-    let dest = tempdir()?;
-    manifest.state.schema -= 1;
-    manifest.digest = manifest.state.hash()?;
-    fs::write(&file, serde_json::to_vec(&manifest)?)?;
-    assert!(verify(dir.path()).unwrap_err().to_string().contains("版本"));
-    assert!(materialize(dir.path(), dest.path()).is_err());
-    assert!(dest.path().read_dir()?.next().is_none());
-
-    manifest.state.schema = workspace::VERSION;
-    manifest.state.tables.remove("purged-assets.json");
-    manifest.digest = manifest.state.hash()?;
-    fs::write(file, serde_json::to_vec(&manifest)?)?;
-    fs::remove_file(dir.path().join("purged-assets.json"))?;
-    assert!(verify(dir.path()).is_err());
-    Ok(())
-}
-
-#[test]
-fn purged_notes_round_trip_and_reject_overlapping_id() -> Checked<()> {
-    let source = tempdir()?;
-    let mut ws = Workspace::with_scratch(source.path(), &[])?;
-    ws.change_tree(serde_json::from_value(json!({
-        "library":ws.id,"action":"create","requestId":key(10),"base":1,"parent":null,"title":"临时页"
-    }))?)
-    .unwrap();
-    let created = ws
-        .pages()?
-        .into_iter()
-        .find(|p| p.title == "临时页")
-        .unwrap()
-        .id;
-    let del = organize::query(&mut ws, "organize.deletion", &json!({"id":created}))?;
-    ws.change_tree(serde_json::from_value(json!({
-        "library":ws.id,"action":"delete","requestId":key(11),"base":2,"id":created,
-        "parent":null,"revision":del["revision"],"token":del["token"]
-    }))?)
-    .unwrap();
-    let purge = organize::query(&mut ws, "organize.purge", &json!({"id":created}))?;
-    ws.change_tree(serde_json::from_value(json!({
-        "library":ws.id,"action":"purge","requestId":key(12),"base":3,"id":created,
-        "revision":purge["revision"],"token":purge["token"]
-    }))?)
-    .unwrap();
-
+    tx.commit()?;
     let dir = tempdir()?;
-    let info = export(&ws, dir.path(), &ws.id)?;
-    assert_eq!(verify(dir.path())?, info);
-
-    let copy = tempdir()?;
-    let restored = materialize(dir.path(), copy.path())?;
-    assert!(
-        restored
-            .db
-            .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
-            .exists([&created])?
+    export(&ws, dir.path(), &lineage)?;
+    let bytes = fs::read(dir.path().join(DATABASE))?;
+    for forbidden in [
+        ws.id.as_str(),
+        marker,
+        "private-repo",
+        "pending-do-not-share",
+        &key(110),
+    ] {
+        assert!(
+            !bytes
+                .windows(forbidden.len())
+                .any(|part| part == forbidden.as_bytes()),
+            "{forbidden}"
+        );
+    }
+    verify(dir.path())?;
+    assert_eq!(
+        ws.db
+            .query_row("SELECT count(*) FROM note_operations", [], |r| r
+                .get::<_, usize>(0))?,
+        260
     );
-    let again = tempdir()?;
-    assert_eq!(export(&restored, again.path(), &ws.id)?, info);
+    let restored = tempdir()?;
+    let copy = materialize(dir.path(), restored.path())?;
+    assert_ne!(ws.id, copy.id);
+    let new_lineage: String = copy
+        .db
+        .query_row("SELECT lineage FROM vault", [], |r| r.get(0))?;
+    assert_ne!(new_lineage, lineage);
+    assert_ne!(new_lineage, copy.id);
+    Ok(())
+}
 
-    // A live page cannot also be a tombstone.
-    let bad = "[\n{\"id\":\"scratch\",\"purged_at\":\"2026-12-19 10:00:00.000\"}\n]\n";
-    let tampered = tempdir()?;
-    export(&ws, tampered.path(), &ws.id)?;
-    fs::write(tampered.path().join("purged.json"), bad)?;
-    let file = tampered.path().join(MANIFEST);
-    let mut m: Manifest = serde_json::from_slice(&fs::read(&file)?)?;
-    m.state
-        .tables
-        .insert("purged.json".into(), digest(bad.as_bytes()));
-    m.digest = m.state.hash()?;
-    fs::write(file, serde_json::to_vec(&m)?)?;
-    assert!(verify(tampered.path()).is_err());
+#[test]
+fn identical_text_with_different_local_versions_matches_but_new_anchors_do_not() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
+    ws.save(serde_json::from_value(
+        json!({"library":ws.id,"id":"scratch","requestId":key(1),
+        "base":1,"text":"内容","assets":[]}),
+    )?)
+    .unwrap();
+    let before = content(&ws.db)?;
+    ws.db.execute_batch(
+        "UPDATE notes SET revision=3; UPDATE library SET tree_version=2,tree_floor=2",
+    )?;
+    assert_eq!(before, content(&ws.db)?);
+    references::query(
+        &ws,
+        "anchors",
+        &json!({"id":"scratch","anchor":"b".repeat(32),"base":3,"kind":"range","start":0,"end":1}),
+    )?;
+    assert_ne!(before, content(&ws.db)?);
+    Ok(())
+}
+
+#[test]
+fn unreferenced_registered_image_is_required_for_restore() -> Checked<()> {
+    let dir = tempdir()?;
+    let ws = Workspace::create(dir.path())?;
+    let bytes = b"GIF89a-unused";
+    let name = format!("{}.gif", digest(bytes));
+    create(&dir.path().join("assets").join(&name), bytes)?;
+    ws.db
+        .execute("INSERT INTO assets(name) VALUES(?)", [&name])?;
+    let snap = tempdir()?;
+    export(&ws, snap.path(), &ws.id)?;
+    let path = snap.path().join("assets").join(&name);
+    assert_eq!(fs::read(&path)?, bytes);
+    fs::write(&path, b"GIF89a-broken")?;
+    assert!(verify(snap.path()).is_err());
+    fs::remove_file(path)?;
+    assert!(verify(snap.path()).is_err());
     Ok(())
 }

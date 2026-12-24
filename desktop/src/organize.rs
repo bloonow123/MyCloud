@@ -9,15 +9,6 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, fs};
 
 pub(crate) const SCHEMA: &str = "
-    CREATE TABLE purged_notes(
-        id TEXT PRIMARY KEY NOT NULL,
-        purged_at TEXT NOT NULL
-    );
-    CREATE TABLE purged_assets(
-        note TEXT NOT NULL REFERENCES purged_notes(id),
-        name TEXT NOT NULL,
-        PRIMARY KEY(note,name)
-    );
     CREATE TABLE tree_operations(
         request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
         action TEXT NOT NULL CHECK(action IN ('create','rename','move','delete','restore','extract','purge')),
@@ -71,6 +62,7 @@ fn preview(ws: &Workspace, id: &str) -> Checked<(Value, String)> {
         .optional()?
         .ok_or("原页已移除")?;
     let (revision, text) = store::document(ws, id)?;
+    references::verify_projection(&ws.db)?;
     let backlinks = references::backlinks(&ws.db, id)?;
     Ok((
         json!({"id":id,"title":title,"revision":revision,"treeVersion":ws.tree_version()?,"backlinks":backlinks}),
@@ -219,6 +211,7 @@ fn purge_info(ws: &Workspace, id: &str) -> Checked<(Value, String, Vec<String>)>
     if doc_rev != revision {
         return Err("页面修订不一致，请刷新后核对".into());
     }
+    references::verify_projection(&ws.db)?;
     let blocking_points = points::backlinks(&ws.db, id)?;
     let backlinks = references::incoming_any(&ws.db, id)?;
     let mut candidates = BTreeSet::new();
@@ -368,9 +361,8 @@ pub(crate) fn purge(tx: &Connection, id: &str, revision: i64, assets: &[String])
     )?;
     tx.execute("DELETE FROM point_references WHERE note=?", [id])?;
     tx.execute("DELETE FROM note_links WHERE source=?", [id])?;
-    tx.execute("DELETE FROM link_index WHERE source=?", [id])?;
     tx.execute("DELETE FROM anchors WHERE note=?", [id])?;
-    tx.execute("DELETE FROM operations WHERE note=?", [id])?;
+    tx.execute("DELETE FROM note_operations WHERE note=?", [id])?;
     tx.execute("DELETE FROM visits WHERE kind='page' AND subject=?", [id])?;
     if tx.execute(
         "DELETE FROM notes WHERE id=? AND deleted_at IS NOT NULL AND revision=?",
@@ -380,17 +372,13 @@ pub(crate) fn purge(tx: &Connection, id: &str, revision: i64, assets: &[String])
         return Err("未能核对彻底删除的页面".into());
     }
     tx.execute(
-        "INSERT INTO purged_notes(id,purged_at) VALUES(?,strftime('%Y-%m-%d %H:%M:%f','now','+8 hours'))",
-        [id],
+        "UPDATE library SET note_count=note_count-1 WHERE singleton=1",
+        [],
     )?;
     for name in assets {
         if tx.execute("DELETE FROM assets WHERE name=?", [name])? != 1 {
             return Err("未能核对彻底删除的图片".into());
         }
-        tx.execute(
-            "INSERT INTO purged_assets(note,name) VALUES(?,?)",
-            params![id, name],
-        )?;
     }
     Ok(())
 }
@@ -541,8 +529,21 @@ fn check_links(
         let line: usize = serde_json::from_value(link["line"].clone())?;
         if lines.contains(&line) {
             let target = link["note"].as_str().ok_or("无法核实链接目标")?;
-            let basis = references::active(&ws.db, target)?;
             let anchor = link["anchor"].as_str();
+            if anchor.is_none()
+                && link["embed"] == false
+                && !references::page_id(target)
+                && !ws
+                    .db
+                    .prepare("SELECT 1 FROM notes WHERE id=?")?
+                    .exists([target])?
+            {
+                // A relative file link moves verbatim, without a page dependency.
+                link["line"] = json!(line - lines.start);
+                moved.push(link);
+                continue;
+            }
+            let basis = references::active(&ws.db, target)?;
             let location = if let Some(key) = anchor {
                 let range = ws.db.query_row(
                     "SELECT start,end FROM anchors WHERE note=? AND id=? AND revision=? AND state='ok'",

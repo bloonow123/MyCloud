@@ -51,14 +51,14 @@ MyCloud 是本地优先的个人 Markdown 知识库。用页面树组织文章�
 
 ## 数据与版本
 
-**桌面版 0.2.0 只支持 v9 工作库及对应格式的快照和同步数据。** 不升级旧版知识库，不导入旧格式的备份和同步数据。遇到不支持的版本，请保留原目录，不要手改版本号或把旧库文件复制进新库。另建库请用空目录，首次同步选新数据分支。见[格式与兼容](AGENTS.md#格式与兼容)。
+**桌面版 0.3.0 的兼容起点是工作库 v10、快照格式 2 和 Git 分块协议 1。** 不打开或转换 v9 及更早试用库、旧备份和旧数据分支。请保留原目录，另选空目录建库和新分支发布，不要改版本号或把旧文件复制进新库。若需取出试用数据，请在原版中导出 Markdown。远端格式过新时暂停同步，不影响受支持的本机库写作。见[格式与兼容](AGENTS.md#格式与兼容)。
 
 正式正文、页面树和知识存于 `mycloud.sqlite3`，图片在 `assets/`。单篇正文上限 16 MiB，单张图片上限 8 MiB，正文和图片 Base64 合计上限 40 MiB。不要直接编辑库文件或用同步盘双写。更新应用前核对待确认操作、手动保存、备份并退出。卸载时清除应用数据可能丢失草稿、待核线索、同步许可与 Git 缓存。
 
 ### 草稿与异常处理
 
 - 关闭未保存的标签时，可保存、保留草稿、放弃或取消；退出应用可保存、保留草稿或取消。切换知识库只暂存草稿，取消或选错目录不关闭原库。草稿保存在本机 WebView2 配置中，重开原库和原页可手动恢复到编辑区，仍需保存。
-- 出现「核对保存」或「核对变更」时，先核对原操作。**核对失败不等于查无凭据。** 确认无凭据才重试原请求，之后的输入要另行保存。提示无法保留草稿时，先保住当前输入，不要直接退出。
+- 出现「核对保存」或「核对变更」时，先核对原操作。**核对失败不等于没保存。** 只有确认原请求未提交且版本仍匹配，才能重试原请求；之后的输入要另行保存。提示无法保留草稿时，先保住当前输入，不要直接退出。
 - 提示正文被外部修改或文件损坏时，先保留完整目录。不要删除锁文件、数据库或暂存文件来强行重开。需要回退时[恢复到新目录](#备份与同步)，再对照原库。
 
 ### 导出 Markdown
@@ -69,15 +69,24 @@ MyCloud 是本地优先的个人 Markdown 知识库。用页面树组织文章�
 
 ## 备份与同步
 
-自动备份和同步默认均关闭。**本机保存不等于远端已确认。** 编辑区底栏左侧显示本页保存状态，右侧的「整库」可核对备份和同步状态。快照只包含已保存的正文、登记图片、页面树、回收站、清理记录、锚点、知识点及访问汇总，不含本机草稿、设备设置或 Git 凭据。
+侧栏「备份与同步」统一管理本机副本和云端存档，两项自动功能默认都关闭。**本机保存、本机备份、远端已确认是不同结果。** 编辑区底栏左侧看本页，右侧看整库。存档含已保存的页面树、正文、回收站、定位、知识、全部登记图片和阅读汇总；不带本机草稿、设备设置、操作凭据或同步许可。仅有阅读统计变化不会触发自动备份或上传。
 
-- **本机快照**：侧栏「备份与同步 → 本机备份 → 立即备份」。在库旁 `<库名>.backups/MyCloud-…/` 生成整份快照，可另存到其他磁盘。启用自动备份后，开库及每 30 分钟检查一次，有变化才备份；只有访问汇总变化时同一天不重复备份。不会自动清除旧快照。
-- **状态独立**：如果显示「已同步 · 备份失败」，远端已确认，但本次本机快照没有成功。检查磁盘空间和权限后点「立即备份」，核对上次成功时间。
-- **核验与回退**：在相同面板选择「核验备份」或「从备份恢复」，选含 `manifest.json` 的目录。恢复时再选存放位置，程序新建独立库，不覆盖原库、不自动关联远端。原库打不开时也可以从启动页「恢复本机备份」进入。回退前先备份当前版本，试读恢复库后再决定用哪一份。
-- **首次发布**：安装 Git 并让桌面进程能从 PATH 找到它，提前用系统 Git 配置好目标仓库的 HTTPS 读写凭据。在「GitHub 同步」中填写 `owner/repository` 和一个**尚不存在的分支**，点「核对上传内容」，核对目标和范围后再「确认开启同步」。不要输入口令或令牌。桌面版不要求 GitHub CLI。
+### 本机备份
+
+- 点「立即备份」，在库旁 `<库名>.backups/MyCloud-…/` 生成独立副本。迁往其他磁盘时复制**整个快照目录**，不要只拷贝 SQLite 文件。开启自动备份后，开库和到期时检查变化，默认间隔 30 分钟。
+- 「管理本机备份」可按时间、类型和占用查看，打开目录、核验、恢复或多选删除。程序只清理本机当前知识库登记的副本，不接管外来目录。另存的副本可通过「核验备份」「从备份恢复」单独选择。
+- 「备份间隔与清理策略」中可开启自动清理，默认保留自动备份 5 份、同步前保护 3 份，可分别调整。只在同类新副本发布成功后清理，改策略不立即删除。手动备份不自动删。磁盘满或清理失败时先核实仍可恢复的副本，再决定删哪些。
+- 恢复时选择含 `manifest.json` 的快照和新的存放位置。恢复库不覆盖原库、不关联原同步目标。原库打不开时可从启动页「恢复本机备份」进入。**快照目录本身不是工作库。**
+
+### 云端同步
+
+- **首次发布**：安装 Git 并让桌面进程能从 PATH 找到它，提前用系统 Git 配置好目标仓库的 HTTPS 读写凭据。在「云端同步」中填写 `owner/repository` 和一个**尚不存在的分支**，点「核对上传内容」，核对目标和范围后再「确认开启同步」。不要输入口令或令牌。桌面版不要求 GitHub CLI。
 - **换目标**：先核清原分支的待发提交。停用后可换到新仓库或新分支；新目标被占用不会被覆盖。若提示推送待核，保留原库和设备缓存，重新连接提示的目标核对，不要反复换分支。
 - **换机接入**：启动页「从 GitHub 接入」，填同一仓库及已有数据分支，选「下载并接入」及本地存放位置。以后直接打开新生成的库，不必每次下载。不要在第二台电脑新建一个无关库再向已有分支推送。
-- **日常使用**：开库时自动检查，提交笔记等变更后空闲约 20 秒同步，也可点「立即同步」。退出最多等约 2 秒，不保证本次传完；换机前看清「已同步」。断网仍可保存，联网后可手动核对。接收前先处理本机草稿和待核写入；提示分歧时，两端都保留，不自动合并。可在「查看远端历史」中选最近 30 笔之一恢复为独立库，逐项对照；需要沿用原分支时，接入最新版本后再手工合入本机差异。
+- **开库**：后台检查，不等联网即可写作。云端有更新时点「查看差异」；可稍后处理或先恢复为独立库。提交选择前若本机又保存或远端又更新，需重新检查。先处理未保存的草稿（包括已关标签）及待核操作。
+- **解决分歧**：按上次共同版本比较，重点核对回收、移除和会舍弃的内容。不同页面、页面名称和正文可分别保留；同篇 Markdown（含文内标题）改成不同内容时，点「对照正文」查看或复制，再选保留哪一侧，不逐行拼接。也可整份采用云端或保留本机。核对后才应用，改动本机前先生成保护备份；保留本机上传时向云端追加版本，不改写历史。
+- **上传**：默认退出或切库时上传，也可以「立即同步」，或在「上传策略」中改成仅手动、定时并在退出时补查。等待最多 15 秒，可提前离开。断网、超时和提前离开都不保证上传完成；本机已应用也可能仍待上传。**换机前确认「已同步」**，结果未知时先联网核对原提交。
+- **回退**：「查看远端历史」可从最近 30 笔选一份恢复为独立库，不改原库或远端。
 
 **可见性与空间**：真实笔记建议另用私有仓库。分支继承仓库可见性，快照未加密，回收站和旧版内容可能留在 Git 历史中；停用同步不会删除远端、缓存或备份。只打开可信来源，摘要核验不能证明作者身份。Git 传输按对象增量，本地仍需容纳整库、快照、Git 历史和暂存空间。详见[同步与失败处理](docs/架构与业务规则.md#可选同步)。
 
@@ -93,8 +102,8 @@ MyCloud 是本地优先的个人 Markdown 知识库。用页面树组织文章�
 | 页面树、提取与回收 | [树操作](frontend/src/desktop/tree.ts) → [树命令](desktop/src/tree.rs)、[整理](desktop/src/organize.rs) | [前端](frontend/tests/desktop-tree.test.mjs)、[核心](desktop/src/tree_tests.rs) |
 | 知识与引用 | [引用选择](frontend/src/CitationDialog.vue)、[知识](desktop/src/points.rs)、[引用解析](desktop/src/references.rs)、[定位](desktop/src/anchors.rs) | [知识](desktop/src/points_tests.rs)、[引用](desktop/src/references_tests.rs) |
 | 搜索、访问与云图 | [搜索与访问](desktop/src/discovery.rs)、[知识视图](frontend/src/Knowledge.vue)、[布局](frontend/src/mapLayout.ts)、[绘制与交互](frontend/src/PointMap.vue) | 搜索模块内测试、[布局](frontend/tests/mapLayout.test.mjs)、[缩放与连线](frontend/tests/desktop-map.test.mjs) |
-| 导出、备份与恢复 | [面板](frontend/src/desktop/VaultDialog.vue) → [操作入口](desktop/src/vault.rs) → [可读导出](desktop/src/markdown_export.rs)、[快照](desktop/src/archive.rs) | [控制器](desktop/src/vault_tests.rs)、[快照](desktop/src/archive_tests.rs) |
-| GitHub 同步 | [本机调度](frontend/src/desktop/vault.ts)、[Git 传输](desktop/src/station.rs)、[接收与恢复](desktop/src/transfer.rs) | [界面](frontend/tests/desktop-vault.test.mjs)、[传输](desktop/src/station_tests.rs)、[接收](desktop/src/transfer_tests.rs) |
+| 导出、备份与恢复 | [面板](frontend/src/desktop/VaultDialog.vue) → [操作入口](desktop/src/vault.rs) → [可读导出](desktop/src/markdown_export.rs)、[快照](desktop/src/archive.rs)、[管理与清理](desktop/src/backups.rs) | [控制器](desktop/src/vault_tests.rs)、[快照](desktop/src/archive_tests.rs) |
+| GitHub 同步 | [本机调度](frontend/src/desktop/vault.ts)、[Git 传输](desktop/src/station.rs)、[三方比较](desktop/src/merge.rs)、[接收与恢复](desktop/src/transfer.rs) | [界面](frontend/tests/desktop-vault.test.mjs)、[传输](desktop/src/station_tests.rs)、[接收](desktop/src/transfer_tests.rs) |
 
 ### 构建与验证
 
@@ -108,7 +117,9 @@ npm --prefix frontend exec -- playwright-core install chromium-headless-shell  #
 npm --prefix frontend test
 ```
 
-直接运行 `desktop\target\release\mycloud.exe`，或使用同目录 `bundle\nsis\MyCloud_版本号_x64-setup.exe`。仅运行 Rust 测试时也要先执行 `npm --prefix frontend run build` 生成内嵌的 `frontend/dist-desktop/`。验证使用隔离工作区、临时 Git 裸库和无头 Chromium；桌面界面测试模拟 IPC，不能代替真实 WebView2 和安装验收。另可单独执行 `node --test frontend/tests/measure-map.mjs` 测量 5,000 点示例的缩放和平移。
+直接运行 `desktop\target\release\mycloud.exe`，或使用同目录 `bundle\nsis\MyCloud_版本号_x64-setup.exe`。仅运行 Rust 测试时也要先执行 `npm --prefix frontend run build` 生成内嵌的 `frontend/dist-desktop/`。验证使用隔离工作区、临时 Git 裸库和无头 Chromium；桌面界面测试模拟 IPC，不能代替真实 WebView2 和安装验收。
+
+性能样例单独执行：`node --test frontend/tests/measure-map.mjs` 测 5,000 点缩放与平移；`cargo test --release --locked --manifest-path desktop/Cargo.toml --features custom-protocol vault::measure -- --ignored --nocapture` 测合成库的快照、Git 包体和换机成本，不代表公网表现。
 
 ### 交给 Agent 的维护提示词
 

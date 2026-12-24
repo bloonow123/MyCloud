@@ -712,14 +712,14 @@ const vault=useVault({
     vaultDialog.value?.dismiss()
     await showLibrary(selected)
   },
-  paused:()=>picking.value || switching.value || leaving.value,
+  paused:()=>picking.value || switching.value || leaving.value || !!document.querySelector('dialog.vault-dialog[open]'),
   blocked() {
     if (unsafe.value.size) return '请先保存或处理本机草稿，再接收远端变更。'
     if (busy.value || pending.value || warning.value || points.value?.busy.value || points.value?.pending.value || points.value?.warning.value) {
       return '请先核对页面树和知识云图中的操作。'
     }
     if (picking.value || switching.value || leaving.value || opening.value || recovering.value || managing.value ||
-        knowledge.value || document.querySelector('dialog[open]') || editor.value?.view.composing) {
+        knowledge.value || document.querySelector('dialog[open]:not(.vault-dialog)') || editor.value?.view.composing) {
       return '远端有新版本，请返回编辑区后接收。'
     }
     return ''
@@ -736,7 +736,11 @@ const vault=useVault({
       : '已移除的页面仍有本机草稿，请先核对回收站或清理遗留草稿。'
   },
 })
-const {locked,running,badge,unverified}=vault
+const {locked,running,badge,unverified,transferring}=vault
+const waitingForVault=computed(()=>!!running.value && !transferring.value)
+const uploadNotice=ref<HTMLDialogElement>()
+const deferred=ref(false)
+watch(vault.incoming,()=>{deferred.value=false})
 watch(locked,lockedNow=>{
   if (!lockedNow && !picking.value && !active.value?.recovery && !document.querySelector('dialog[open]')) editor.value?.view.focus()
 },{flush:'post'})
@@ -811,8 +815,33 @@ async function keepDrafts() {
   }
 }
 
+async function finishVault(switching:boolean) {
+  const timer=window.setTimeout(()=>uploadNotice.value?.showModal(),500)
+  try {
+    return await vault.finish(switching)
+  } finally {
+    window.clearTimeout(timer)
+    uploadNotice.value?.close()
+  }
+}
+
+async function switchLibrary() {
+  if (switching.value || waitingForVault.value || locked.value) return
+  switching.value=true
+  try {
+    await keepDrafts()
+    picking.value=true
+    const skipped=await finishVault(true)
+    selectionError.value=skipped?'上次同步尚未核实，下次打开原库时将重新检查。':vault.remoteIssue.value
+  } catch (cause) {
+    warn(String(cause))
+  } finally {
+    switching.value=false
+  }
+}
+
 async function choose(action:'open'|'create') {
-  if (switching.value || running.value || locked.value || opening.value || saving.value || busy.value || recovering.value) return
+  if (switching.value || waitingForVault.value || locked.value || opening.value || saving.value || busy.value || recovering.value) return
   switching.value=true
   selectionError.value=''
   try {
@@ -877,7 +906,7 @@ async function finishClose(action:'save'|'keep'|'discard') {
       closing.value?.close()
       await removeTab(target)
     } else {
-      await vault.finish()
+      await finishVault(false)
       await getCurrentWindow().destroy()
     }
   } catch (error) {
@@ -888,13 +917,14 @@ async function finishClose(action:'save'|'keep'|'discard') {
 }
 
 onMounted(async()=>{
+  window.addEventListener('online',vault.online)
   window.addEventListener('keydown',keydown)
   window.addEventListener('pagehide',flushActiveDraft)
   window.addEventListener('pointerdown',dismissSelectionMenu)
   window.addEventListener('blur',dismissSelectionMenu)
   try {
     await getCurrentWindow().onCloseRequested(async event=>{
-      if (switching.value || leaving.value || (running.value && vault.action.value!=='sync') ||
+      if (switching.value || leaving.value || waitingForVault.value ||
           busy.value || points.value?.busy.value || managing.value || recovering.value || document.querySelector('dialog[open]')) {
         event.preventDefault()
         return
@@ -922,6 +952,7 @@ onMounted(async()=>{
   }
 })
 onUnmounted(()=>{
+  window.removeEventListener('online',vault.online)
   window.removeEventListener('keydown',keydown)
   window.removeEventListener('pagehide',flushActiveDraft)
   window.removeEventListener('pointerdown',dismissSelectionMenu)
@@ -932,7 +963,7 @@ onUnmounted(()=>{
 
 <template>
   <div class="workspace desktop" :class="{configuring:settingsOpen}">
-    <LibraryPicker v-if="picking" :current="library?.name" :busy="switching || !!running || locked" :error="selectionError"
+    <LibraryPicker v-if="picking" :current="library?.name" :busy="switching || waitingForVault || locked" :error="selectionError"
       @recover="vaultDialog?.open($event)"
       @choose="choose" @back="picking=false; selectionError=''; editor?.view.focus()"/>
     <Knowledge ref="knowledgeView" v-if="library && mountedKnowledge && points" :key="'map-'+library.id" v-show="knowledge"
@@ -991,7 +1022,7 @@ onUnmounted(()=>{
         <Cloud/><span>备份与同步</span>
         <small :class="{issue:vault.conflict.value || vault.remoteIssue.value || vault.error.value}">{{ badge }}</small>
       </button>
-      <button class="device" :disabled="opening || saving || busy || recovering || !!running" :title="library.name" @click="picking=true">
+      <button class="device" :disabled="opening || saving || busy || recovering || waitingForVault || switching" :title="library.name" @click="switchLibrary">
         <HardDrive/><span>{{ library.name }}</span>切换知识库
       </button>
     </aside>
@@ -1030,6 +1061,11 @@ onUnmounted(()=>{
       <div v-if="points?.pending.value && !points.busy.value" role="alert" class="notice">
         <span>知识点变更待核对，已保留原请求。请勿重复提交。</span>
         <button :disabled="opening" @click="showKnowledge()">前往云图核对</button>
+      </div>
+      <div v-if="vault.incoming.value && !deferred" class="notice incoming" role="status">
+        <span>云端有变更，确认前不会覆盖本机内容。</span>
+        <button @click="vaultDialog?.open()">{{ vault.review.value?'查看差异':'重新核对' }}</button>
+        <button @click="deferred=true">稍后处理</button>
       </div>
       <div class="writing" :inert="waitingForTree"
         @keydown="reading=true" @pointerdown="reading=true" @wheel.passive="reading=true">
@@ -1103,7 +1139,14 @@ onUnmounted(()=>{
       <button role="menuitem" @click="copyReference()"><Copy/>复制引用</button>
       <button role="menuitem" @click="copySelectedText()"><Copy/>复制文字</button>
     </div>
-    <VaultDialog ref="vaultDialog" :vault="vault" :name="library?.name"/>
+    <VaultDialog ref="vaultDialog" :vault="vault" :name="library?.name" @later="deferred=true"/>
+    <dialog ref="uploadNotice" aria-label="等待云端同步" @cancel.prevent="vault.skipWait">
+      <div class="card">
+        <h2>正在核对云端同步…</h2>
+        <p>最多等待 15 秒。提前离开不代表上传成功或取消，下次打开此库时会重新核对。</p>
+        <div class="row"><button @click="vault.skipWait">{{ switching?'直接切换':'直接退出' }}</button></div>
+      </div>
+    </dialog>
     <TypographyDialog v-if="settingsOpen" v-model="typography" :source="source"
       :paper="!active?.recovery ? editor?.view.contentDOM : undefined" @close="closeSettings"/>
     <div v-if="unverified" class="restore">
@@ -1172,6 +1215,8 @@ onUnmounted(()=>{
 </template>
 
 <style scoped>
+.notice.incoming { background:var(--mc-side); color:var(--mc-ink) }
+.notice.incoming button { color:var(--mc-accent); background:var(--mc-selected) }
 .desktop { background:var(--mc-paper); color:var(--ink); --settings-width:clamp(300px,26vw,348px) }
 .desktop.configuring { padding-left:var(--settings-width) }
 .desktop aside {

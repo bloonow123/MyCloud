@@ -10,6 +10,16 @@ const receipt=({library,id,requestId,base})=>({library,id,requestId,revision:bas
 // Exercise the same Vue session as WebView2. The backend and the durable
 // draft slot are controlled independently to interrupt different save steps.
 function setup(t,handle,beforeWrite) {
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'localStorage')
+  const acknowledgements=new Map()
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{
+    getItem:key=>acknowledgements.get(key)??null,
+    setItem:(key,value)=>acknowledgements.set(key,value),
+  }})
+  t.after(()=>{
+    if (previous) Object.defineProperty(globalThis,'localStorage',previous)
+    else delete globalThis.localStorage
+  })
   globalThis.window={setTimeout,clearTimeout}
   t.after(()=>{clearMocks();delete globalThis.window})
   const slots=new Map()
@@ -43,6 +53,28 @@ test('desktop: save serializes each immutable editor buffer only once',async t=>
     assert.equal(lib.writes.at(-1).text,text)
   }
   assert.equal(conversions,2)
+})
+
+test('desktop: release a receipt only for a verified durable update of that page',async t=>{
+  let blocked=true
+  const lib=setup(t,(_cmd,request)=>receipt(request),async value=>{
+    if (value===null && blocked) throw new Error('待核草稿无法清理')
+  })
+  const page=await lib.open()
+  edit(page,'第一次')
+  await page.save()
+  assert.match(page.error,/草稿/)
+  blocked=false
+  edit(page,'第二次')
+  await page.save()
+  assert.equal(lib.writes[1].release,undefined)
+  edit(page,'第三次')
+  await page.save()
+  assert.equal(lib.writes[2].release,lib.writes[1].requestId)
+  const other=await lib.open('home','other')
+  edit(other,'其他页')
+  await other.save()
+  assert.equal(lib.writes[3].release,undefined)
 })
 
 test('desktop: pending request is durable before submission, later edits survive confirmation',async t=>{

@@ -3,7 +3,10 @@ import assert from 'node:assert/strict'
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { sameRevision, useVault } from '../src/desktop/vault.ts'
 
-const linked={repo:'owner/notes',branch:'knowledge',enabled:true,automatic:false,lastBackup:null,base:'A',pending:false}
+const settings={backupMinutes:1,cleanup:false,keepAuto:5,keepSync:3,upload:'exit',uploadMinutes:60}
+const linked={...settings,repo:'owner/notes',branch:'knowledge',enabled:true,automatic:false,lastBackup:null,base:'A',pending:false}
+const preview={token:'first',device:'家用电脑',diverged:false,changes:[]}
+const incoming={status:linked,incoming:'B',preview}
 const target={id:'home',name:'本机',treeVersion:1,pages:[]}
 
 function setup(t,handle,host={}) {
@@ -41,8 +44,8 @@ function setup(t,handle,host={}) {
   return {vault,loaded,calls,timers,advance,actions:()=>calls.map(request=>request.action)}
 }
 
-test('desktop vault: default is local only; disabling cancels an already queued sync',async t=>{
-  const {vault,actions,calls,timers}=setup(t,({action})=>({
+test('desktop vault: default is local only; disabling cancels publication on exit',async t=>{
+  const {vault,actions,calls}=setup(t,({action})=>({
     status:{...linked,enabled:!['status','disable'].includes(action)},
   }))
   await vault.attach()
@@ -53,12 +56,7 @@ test('desktop vault: default is local only; disabling cancels an already queued 
   assert.equal(vault.badge.value,'已同步')
   assert.deepEqual(calls[2],{action:'sync',library:'home'})
   vault.committed()
-  const queued=[...timers.values()].find(task=>task.delay===20_000)
-  assert.ok(queued)
   await vault.run({action:'disable'})
-  assert.ok(![...timers.values()].includes(queued))
-  queued.run()
-  vault.committed()
   await vault.finish()
   assert.deepEqual(actions(),['status','connect','sync','disable'])
 })
@@ -89,30 +87,29 @@ test('desktop vault: an unknown join reloads the actual selected library instead
   await vault.recheck()
   assert.equal(vault.locked.value,false)
   assert.deepEqual(loaded,[joined])
-  assert.deepEqual(actions(),['join','status','sync'])
+  assert.deepEqual(actions(),['join','status','check'])
   assert.equal(calls.at(-1).library,'second')
 })
 
-test('desktop vault: automatic backup and queued commits are independent of a late remote receipt',async t=>{
+test('desktop vault: opening checks read-only, editing invalidates a late preview and defers publication',async t=>{
   const first=Promise.withResolvers()
-  let count=0
   const {vault,advance,actions}=setup(t,({action})=>{
-    if (action==='sync' && !count++) return first.promise
+    if (action==='check') return first.promise
     return {status:{...linked,automatic:true}}
   })
   const opening=vault.attach()
   await new Promise(resolve=>setImmediate(resolve))
-  assert.deepEqual(actions(),['status','autoBackup','sync'])
+  assert.deepEqual(actions(),['status','autoBackup','check'])
   assert.equal(vault.locked.value,false)
   vault.committed()
-  vault.committed()
-  first.resolve({status:{...linked,automatic:true}})
+  first.resolve({...incoming,status:{...linked,automatic:true}})
   await opening
-  assert.equal(vault.badge.value,'待同步')
-  await advance(20_000)
-  assert.equal(vault.badge.value,'已同步')
-  await advance(30*60_000)
-  assert.deepEqual(actions(),['status','autoBackup','sync','sync','autoBackup'])
+  assert.equal(vault.badge.value,'待重查')
+  assert.equal(vault.review.value,undefined)
+  await vault.receive()
+  await advance(60_000)
+  await vault.finish()
+  assert.deepEqual(actions(),['status','autoBackup','check','autoBackup'])
 })
 
 test('desktop vault: a failed backup survives successful sync and skipped checks until publication',async t=>{
@@ -123,13 +120,13 @@ test('desktop vault: a failed backup survives successful sync and skipped checks
     return {status,backedUp:action==='backup'}
   })
   await vault.attach()
-  assert.deepEqual(actions(),['status','autoBackup','sync'])
+  assert.deepEqual(actions(),['status','autoBackup','check'])
   assert.equal(vault.badge.value,'已同步 · 备份失败')
   assert.match(vault.error.value,/磁盘空间不足/)
   assert.equal(vault.remoteIssue.value,'')
   assert.equal(vault.locked.value,false)
   fail=false
-  await advance(30*60_000)
+  await advance(60_000)
   await vault.run({action:'status'})
   assert.match(vault.backupIssue.value,/磁盘空间不足/)
   await vault.run({action:'backup'})
@@ -155,16 +152,18 @@ test('desktop vault: exporting a reading copy never confirms a backup or sends l
   assert.match(vault.backupIssue.value,/磁盘空间不足/)
   assert.equal(vault.status.value.lastBackup,null)
   assert.equal(vault.status.value.base,'A')
-  assert.deepEqual(actions(),['status','sync','backup','export','export'])
+  assert.deepEqual(actions(),['status','check','backup','export','export'])
   assert.deepEqual(loaded,[])
 })
 
 test('desktop vault: closed drafts and edits during draft lookup both prevent incoming replacement',async t=>{
   let reason='',draft='上次编辑'
   const {vault,actions,loaded}=setup(t,({action})=>action==='sync'
-    ? {status:linked,incoming:'B'} : {status:{...linked,base:'B'},library:target},
+    ? incoming : {status:{...linked,base:'B'},library:target},
     {blocked:()=>reason,draft:async()=>draft})
   await vault.run({action:'sync'})
+  assert.equal(vault.remoteIssue.value,'')
+  await vault.receive()
   assert.match(vault.remoteIssue.value,/上次编辑/)
   assert.equal(vault.incoming.value,'B')
   draft=undefined
@@ -183,7 +182,7 @@ test('desktop vault: closed drafts and edits during draft lookup both prevent in
 test('desktop vault: unknown application locks stale editors until local recheck, never reapplies',async t=>{
   let offline=true
   const {vault,actions,loaded}=setup(t,({action})=>{
-    if (action==='sync') return {status:linked,incoming:'B'}
+    if (action==='sync') return incoming
     if (action==='apply') throw '丢失接收回执'
     if (action==='current') {
       if (offline) throw '无法核实'
@@ -192,6 +191,7 @@ test('desktop vault: unknown application locks stale editors until local recheck
     return {status:{...linked,base:'B'}}
   })
   await vault.run({action:'sync'})
+  await vault.receive()
   assert.equal(vault.unverified.value,true)
   assert.equal(vault.locked.value,true)
   await vault.run({action:'sync'})
@@ -199,7 +199,7 @@ test('desktop vault: unknown application locks stale editors until local recheck
   await vault.recheck()
   assert.equal(vault.locked.value,false)
   assert.deepEqual(loaded,[target])
-  assert.deepEqual(actions(),['sync','apply','status'])
+  assert.deepEqual(actions(),['sync','apply','status','check'])
   assert.equal(vault.incoming.value,'')
 })
 
@@ -243,10 +243,142 @@ test('desktop vault: exit bounds the wait on a push and does not apply its late 
   const {vault,actions,advance,loaded}=setup(t,()=>late.promise)
   const syncing=vault.run({action:'sync'})
   const closing=vault.finish()
-  await advance(2000)
+  await advance(15_000)
   await closing
   late.resolve({status:linked,incoming:'B'})
   await syncing
   assert.deepEqual(actions(),['sync'])
   assert.deepEqual(loaded,[])
+})
+
+test('desktop vault: no debounce, only changed content uploads on exit or switch; manual suppresses both',async t=>{
+  let status=linked
+  const {vault,actions,advance}=setup(t,()=>({status}))
+  await vault.attach()
+  vault.committed()
+  await advance(60_000)
+  assert.deepEqual(actions(),['status','check'])
+  await vault.finish(true)
+  await vault.finish(true)
+  assert.deepEqual(actions(),['status','check','sync'])
+  status={...linked,upload:'manual'}
+  await vault.run({action:'settings',...settings,upload:'manual'})
+  vault.committed()
+  await vault.finish(true)
+  await vault.finish()
+  assert.deepEqual(actions(),['status','check','sync','settings'])
+})
+
+test('desktop vault: timed checks run after local backup, only manual confirmation applies a remote update',async t=>{
+  const status={...linked,automatic:true,upload:'timed',uploadMinutes:1}
+  const {vault,actions,calls,advance}=setup(t,({action})=>{
+    if (action==='sync') return {...incoming,status}
+    if (action==='apply') return {library:target,status:{...status,base:'B'}}
+    return {status}
+  })
+  await vault.attach()
+  await advance(60_000)
+  await advance(60_000)
+  assert.deepEqual(actions(),['status','autoBackup','check','autoBackup','sync','autoBackup'])
+  assert.equal(vault.badge.value,'待确认')
+  await vault.receive()
+  assert.deepEqual(calls.at(-1),{action:'apply',library:'home',commit:'B',token:'first',mode:'remote',choices:{}})
+  assert.equal(vault.badge.value,'已同步')
+})
+
+test('desktop vault: conflict decisions require fresh approval; failed post-merge upload is not a rollback',async t=>{
+  const choices={'page:1':'local'}
+  const plan={...preview,diverged:true,changes:[{id:'page:1',conflict:true}]}
+  const update=Promise.withResolvers()
+  let applied=false
+  const {vault,actions,calls,loaded}=setup(t,({action})=>{
+    if (action==='check') return {...incoming,preview:plan}
+    if (action==='preview') return update.promise
+    if (action==='apply') {
+      assert.equal(vault.locked.value,true)
+      applied=true
+      return {library:target,status:{...linked,base:'B'},changed:true}
+    }
+    if (action==='sync') throw '网络中断'
+    return {status:applied?{...linked,base:'B'}:linked}
+  })
+  await vault.attach()
+  await vault.receive()
+  const editing=vault.run({action:'preview',mode:'merge',commit:'B',token:'first',choices})
+  await vault.receive()
+  assert.deepEqual(actions(),['status','check','preview'])
+  update.resolve({preview:{...plan,token:'second'}})
+  await editing
+  await vault.receive()
+  assert.deepEqual(calls[3],{action:'apply',library:'home',mode:'merge',commit:'B',token:'second',choices})
+  assert.deepEqual(actions().slice(-2),['sync','status'])
+  assert.equal(vault.status.value.base,'B')
+  assert.match(vault.remoteIssue.value,/本机已应用，云端未确认/)
+  assert.deepEqual(loaded,[target])
+  assert.equal(vault.locked.value,false)
+  assert.notEqual(vault.badge.value,'已同步')
+})
+
+test('desktop vault: an edit while re-previewing prevents reusing decisions and sending changes',async t=>{
+  const refresh=Promise.withResolvers()
+  const {vault,actions}=setup(t,({action})=>action==='preview'?refresh.promise:incoming)
+  await vault.run({action:'check'})
+  const choosing=vault.run({action:'preview',mode:'local',commit:'B',token:'first',choices:{}})
+  vault.committed()
+  refresh.resolve({preview:{...preview,token:'second'}})
+  await choosing
+  assert.equal(vault.review.value,undefined)
+  await vault.receive()
+  await vault.finish()
+  assert.deepEqual(actions(),['check','preview'])
+})
+
+test('desktop vault: a cleanup warning does not turn a verified snapshot into a backup failure',async t=>{
+  const {vault,actions}=setup(t,({action})=>action==='backup'
+    ? {status:linked,backedUp:true,warning:'文件占用'}
+    : {status:linked})
+  await vault.attach()
+  await vault.run({action:'backup'})
+  assert.equal(vault.backupIssue.value,'')
+  assert.equal(vault.cleanupIssue.value,'文件占用')
+  assert.equal(vault.badge.value,'清理待检查')
+  vault.committed()
+  await vault.finish()
+  assert.deepEqual(actions(),['status','check','backup','sync'])
+})
+
+test('desktop vault: a switch can stop waiting without accepting a late reply for the old library',async t=>{
+  const check=Promise.withResolvers()
+  let library='home'
+  const {vault,actions}=setup(t,req=>{
+    if (req.action==='check') return check.promise
+    return {status:{...linked,enabled:req.library==='home'}}
+  },{current:()=>library})
+  const first=vault.attach()
+  await new Promise(resolve=>setImmediate(resolve))
+  vault.committed()
+  const leaving=vault.finish(true)
+  vault.skipWait()
+  assert.equal(await leaving,true)
+  library='work'
+  const second=vault.attach()
+  check.resolve(incoming)
+  await Promise.all([first,second])
+  assert.deepEqual(actions(),['status','check','status'])
+  assert.equal(vault.review.value,undefined)
+  assert.equal(vault.status.value.enabled,false)
+  assert.equal(vault.locked.value,false)
+})
+
+test('desktop vault: saving during startup still allows an exit upload after a clean remote check',async t=>{
+  const check=Promise.withResolvers()
+  const {vault,actions}=setup(t,({action})=>action==='check'?check.promise:{status:linked})
+  const opening=vault.attach()
+  await new Promise(resolve=>setImmediate(resolve))
+  vault.committed()
+  const leaving=vault.finish()
+  check.resolve({status:linked})
+  assert.equal(await leaving,false)
+  await opening
+  assert.deepEqual(actions(),['status','check','sync'])
 })

@@ -180,7 +180,7 @@ fn reopening_repairs_a_substituted_backlink_before_impact_checks() -> Checked<()
         "UPDATE note_links SET anchor=? WHERE source='long'",
         ["b".repeat(32)],
     )?;
-    assert!(!stale(&ws.db)?);
+    assert!(!projection_matches(&ws.db, "long", &link)?);
     drop(ws);
 
     let mut ws = Workspace::open(dir.path(), None)?;
@@ -264,7 +264,28 @@ fn one_level_embed_ignores_nested_cycles_and_rejects_missing_images_and_stale_de
 }
 
 #[test]
-fn incomplete_index_fails_closed_and_rebuild_preserves_anchors() -> Checked<()> {
+fn ordinary_relative_files_and_missing_internal_targets_remain_distinct() -> Checked<()> {
+    let dir = tempdir()?;
+    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
+    save(&mut ws, "scratch", "[原文件](intro.md)", 1);
+    for (i, text) in [
+        "[已删](n0123456789abcdef0123456789abcdef.md)",
+        "[嵌入](missing.md \"mc:embed\")",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let command = json!({"library":ws.id,"id":"scratch","assets":[],"text":text,
+            "base":2,"requestId":uuid::Uuid::from_u128(i as u128+2).to_string()});
+        assert!(ws.save(serde_json::from_value(command)?).is_err());
+    }
+    assert_eq!(active(&ws.db, "scratch")?, 2);
+    Ok(())
+}
+
+#[test]
+fn destructive_preview_repairs_missing_or_substituted_rows_without_changing_anchors() -> Checked<()>
+{
     let dir = tempdir()?;
     let mut ws = Workspace::with_scratch(dir.path(), &["long"])?;
     save(&mut ws, "scratch", "甲", 1);
@@ -272,7 +293,14 @@ fn incomplete_index_fails_closed_and_rebuild_preserves_anchors() -> Checked<()> 
     save(&mut ws, "long", "[见](scratch.md)", 2);
     ws.db
         .execute("DELETE FROM note_links WHERE source='long'", [])?;
-    assert!(backlinks(&ws.db, "scratch").is_err());
+    let preview = crate::organize::query(&mut ws, "organize.deletion", &json!({"id":"scratch"}))?;
+    assert_eq!(preview["backlinks"][0]["id"], "long");
+    ws.db.execute(
+        "UPDATE note_links SET target='other' WHERE source='long'",
+        [],
+    )?;
+    let preview = crate::organize::query(&mut ws, "organize.deletion", &json!({"id":"scratch"}))?;
+    assert_eq!(preview["backlinks"][0]["id"], "long");
     let tx = ws.db.transaction()?;
     rebuild(&tx)?;
     tx.commit()?;
@@ -291,7 +319,7 @@ fn incomplete_index_fails_closed_and_rebuild_preserves_anchors() -> Checked<()> 
         .id;
     assert!(backlinks(&ws.db, &page)?.is_empty());
     ws.db
-        .execute("DELETE FROM link_index WHERE source='long'", [])?;
+        .execute("DELETE FROM note_links WHERE source='long'", [])?;
     drop(ws);
     let mut ws = Workspace::open(dir.path(), None)?;
     assert_eq!(backlinks(&ws.db, "scratch")?.len(), 1);

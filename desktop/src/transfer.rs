@@ -1,143 +1,48 @@
-//! Receiving is a local transaction, never a git checkout into the active library.
-//! Keep the validated source intact until both files and SQLite have committed.
+//! A reviewed candidate is a complete immutable archive. Only its remote
+//! parent, not a locally merged result, becomes the next comparison base.
 use crate::{
     archive::{self, Info},
     files::{
-        Checked, IMAGE_LIMIT, check_dirs, check_image, checked, read_file, sync_dir, valid_id,
+        Checked, IMAGE_LIMIT, check_dirs, check_image, checked, digest, read_file, sync_dir,
         valid_image_name,
     },
     store,
     workspace::{self, Workspace},
 };
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{HashMap, HashSet},
-    fs,
-    io::Write,
-    path::Path,
-};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, fs, io::Write, path::Path};
 use tempfile::{Builder, TempDir};
+#[path = "merge.rs"]
+mod merge;
+pub(crate) use merge::{Choices, Mode};
+use merge::{Proposal, State};
 
 #[cfg(test)]
 #[path = "transfer_tests.rs"]
 mod tests;
 
-#[derive(Serialize, Deserialize)]
-struct Visit {
-    kind: String,
-    subject: String,
-    day: i64,
-    first_ms: i64,
-    last_ms: i64,
-    entries: i64,
-    duration_ms: i64,
-}
-
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Checkpoint {
     pub head: String,
     pub content: String,
-    pub digest: String,
-    visits: Vec<Visit>,
 }
 
 impl Checkpoint {
-    pub fn read(head: String, info: &Info, root: &Path) -> Checked<Self> {
-        Ok(Self {
+    pub fn new(head: String, info: &Info) -> Self {
+        Self {
             head,
             content: info.content.clone(),
-            digest: info.digest.clone(),
-            visits: serde_json::from_slice(&read_file(&root.join("visits.json"), 64 << 20)?)?,
-        })
+        }
     }
     pub fn confirm(&self, db: &Connection) -> Checked<()> {
         db.execute(
-            "UPDATE vault SET base=?1, outgoing=NULL WHERE singleton=1",
+            "UPDATE vault SET base=?1,outgoing=NULL WHERE singleton=1",
             [serde_json::to_string(self)?],
         )?;
         Ok(())
     }
-}
-
-fn visits(db: &Connection) -> Checked<Vec<Visit>> {
-    let mut stmt =
-        db.prepare("SELECT kind,subject,day,first_ms,last_ms,entries,duration_ms FROM visits")?;
-    Ok(stmt
-        .query_map([], |r| {
-            Ok(Visit {
-                kind: r.get(0)?,
-                subject: r.get(1)?,
-                day: r.get(2)?,
-                first_ms: r.get(3)?,
-                last_ms: r.get(4)?,
-                entries: r.get(5)?,
-                duration_ms: r.get(6)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-fn purged(db: &Connection) -> Checked<HashSet<String>> {
-    Ok(db
-        .prepare("SELECT id FROM purged_notes")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-fn removed_images(db: &Connection) -> Checked<HashSet<(String, String)>> {
-    Ok(db
-        .prepare("SELECT note,name FROM purged_assets")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-// Add only the days' deltas accumulated since the common commit. Merged point
-// identities keep their visits with the surviving point, never the old alias.
-fn add_delta(db: &Connection, base: &Checkpoint, extra: &[Visit]) -> Checked<()> {
-    let dropped = purged(db)?;
-    let old: HashMap<_, _> = base
-        .visits
-        .iter()
-        .map(|v| ((&v.kind, &v.subject, v.day), v))
-        .collect();
-    let mut insert=db.prepare(
-        "INSERT INTO visits VALUES(?1,CASE WHEN ?1='point' THEN
-            coalesce((SELECT merged_into FROM points WHERE id=?2),?2) ELSE ?2 END,?3,?4,?5,?6,?7)
-         ON CONFLICT(kind,subject,day) DO UPDATE SET first_ms=min(first_ms,excluded.first_ms),
-            last_ms=max(last_ms,excluded.last_ms),entries=entries+excluded.entries,duration_ms=duration_ms+excluded.duration_ms")?;
-    for v in extra {
-        if v.kind == "page" && dropped.contains(&v.subject) {
-            continue;
-        }
-        let previous = old.get(&(&v.kind, &v.subject, v.day));
-        let count = v.entries - previous.map_or(0, |v| v.entries);
-        let ms = v.duration_ms - previous.map_or(0, |v| v.duration_ms);
-        if count < 0 || ms < 0 {
-            return Err("访问汇总已回退，请核对两端版本".into());
-        }
-        if count != 0 || ms != 0 {
-            insert.execute(params![
-                v.kind, v.subject, v.day, v.first_ms, v.last_ms, count, ms
-            ])?;
-        }
-    }
-    Ok(())
-}
-
-pub fn merge_statistics(
-    ws: &mut Workspace,
-    base: &Checkpoint,
-    incoming: &Checkpoint,
-) -> Checked<()> {
-    if base.content != incoming.content {
-        return Err("不能只合并访问记录".into());
-    }
-    let tx = ws.db.transaction()?;
-    add_delta(&tx, base, &incoming.visits)?;
-    incoming.confirm(&tx)?;
-    tx.commit()?;
-    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,65 +50,243 @@ struct Intent {
     folder: String,
     lineage: String,
     previous: String,
-    head: String,
+    parent: Checkpoint,
+    local: String,
     digest: String,
 }
 
 pub struct Incoming {
     pub library: String,
-    pub previous: String,
+    pub repo: String,
+    pub branch: String,
     pub head: String,
-    pub info: Info,
-    pub dir: TempDir,
+    previous: String,
+    info: Info,
+    dir: TempDir,
+    base: State,
+    local: State,
+    remote: State,
+    version: String,
+    diverged: bool,
+}
+
+fn version(db: &Connection) -> Checked<String> {
+    let versions: (i64, i64) =
+        db.query_row("SELECT tree_version,point_version FROM library", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let revisions = db
+        .prepare("SELECT id,revision FROM notes ORDER BY id")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(digest(&serde_json::to_vec(&(
+        archive::content(db)?,
+        versions,
+        revisions,
+    ))?))
 }
 
 impl Incoming {
-    // No network operations after the editor grants this short application window.
-    pub fn apply(self, ws: &mut Workspace) -> Checked<()> {
-        ws.recover()?;
-        let root = self.dir.path();
-        let (incoming, info) = archive::verified(root)?;
-        let base = read_base(&ws.db)?;
-        if self.library != ws.id
-            || self.previous != base.head
-            || info.digest != self.info.digest
-            || info.lineage != self.info.lineage
-            || archive::snapshot(ws, &info.lineage)?.content != base.content
+    pub fn new(
+        ws: &Workspace,
+        target: (&str, &str),
+        previous: &Checkpoint,
+        base: &Connection,
+        head: String,
+        dir: TempDir,
+        info: Info,
+    ) -> Checked<Self> {
+        let (remote, verified) = archive::verified(dir.path())?;
+        if verified != info
+            || read_base(&ws.db)?.head != previous.head
+            || archive::content(base)? != previous.content
         {
-            return Err("接收前本机内容或远端快照已变化，已暂停".into());
+            return Err("比较基线或快照已改变，请重新检查".into());
         }
+        let local = State::read(&ws.db)?;
+        let base = State::read(base)?;
+        Ok(Self {
+            library: ws.id.clone(),
+            repo: target.0.into(),
+            branch: target.1.into(),
+            head,
+            previous: previous.head.clone(),
+            version: version(&ws.db)?,
+            diverged: local != base,
+            local,
+            remote: State::read(&remote)?,
+            base,
+            dir,
+            info,
+        })
+    }
+    pub fn default_mode(&self) -> Mode {
+        if self.diverged {
+            Mode::Merge
+        } else {
+            Mode::Remote
+        }
+    }
+    fn recheck(&self, ws: &Workspace) -> Checked<()> {
+        if self.library != ws.id
+            || self.previous != read_base(&ws.db)?.head
+            || version(&ws.db)? != self.version
+            || !ws
+                .db
+                .prepare(
+                    "SELECT 1 FROM vault WHERE lineage=? AND repo=? AND branch=? AND enabled=1",
+                )?
+                .exists([&self.info.lineage, &self.repo, &self.branch])?
+        {
+            return Err("本机版本或同步目标已变化，请重新检查差异".into());
+        }
+        Ok(())
+    }
+    fn proposal(&self, ws: &Workspace, mode: Mode, choices: &Choices) -> Checked<Proposal> {
+        self.recheck(ws)?;
+        let mut result = merge::compare(&self.base, &self.local, &self.remote, mode, choices);
+        if mode == Mode::Merge && result.blocked.is_none() {
+            let (remote, info) = archive::verified(self.dir.path())?;
+            if info != self.info {
+                return Err("暂存版本已变化".into());
+            }
+            if let Err(error) =
+                result
+                    .state
+                    .check_dependencies(&self.local, &self.remote, &ws.db, &remote)
+            {
+                result.blocked = Some(store::describe(error));
+            }
+        }
+        Ok(result)
+    }
+    fn token(&self, mode: Mode, choices: &Choices) -> Checked<String> {
+        Ok(digest(&serde_json::to_vec(&(
+            &self.library,
+            &self.repo,
+            &self.branch,
+            &self.previous,
+            &self.head,
+            &self.info.digest,
+            &self.version,
+            mode,
+            choices,
+        ))?))
+    }
+    pub fn preview(&self, ws: &Workspace, mode: Mode, choices: &Choices) -> Checked<Value> {
+        let result = self.proposal(ws, mode, choices)?;
+        Ok(
+            json!({"token":self.token(mode,choices)?,"device":self.info.device,"diverged":self.diverged,
+            "changes":result.changes,"blocked":result.blocked}),
+        )
+    }
+    pub fn diff(&self, ws: &Workspace, item: &str) -> Checked<Value> {
+        self.recheck(ws)?;
+        let id = item.strip_prefix("page:").ok_or("请选择需要比较的页面")?;
+        let (other, info) = archive::verified(self.dir.path())?;
+        if info != self.info {
+            return Err("暂存版本已变化".into());
+        }
+        let body = |db: &Connection| -> Checked<String> {
+            if db.prepare("SELECT 1 FROM notes WHERE id=?")?.exists([id])? {
+                Ok(store::document_at(db, id)?.1)
+            } else {
+                Ok(String::new())
+            }
+        };
+        Ok(json!({"local":body(&ws.db)?,"remote":body(&other)?}))
+    }
+
+    pub fn prepare(
+        self,
+        ws: &Workspace,
+        mode: Mode,
+        choices: &Choices,
+        token: &str,
+    ) -> Checked<Candidate> {
+        if token != self.token(mode, choices)? {
+            return Err("取舍已变化，请重新预览并确认".into());
+        }
+        let result = self.proposal(ws, mode, choices)?;
+        if let Some(message) = result.blocked {
+            return Err(message.into());
+        }
+        let parent = Checkpoint::new(self.head, &self.info);
+        if self.local == result.state {
+            return Ok(Candidate::Keep(parent));
+        }
+        let (dir, info) = if mode == Mode::Merge {
+            // Construct and validate away from the live database. Recovery never
+            // repeats a merge or needs the network, a draft or a user decision.
+            let work =
+                crate::vault::temporary(ws.root.parent().ok_or("无效工作库")?, ".mycloud-merge-")?;
+            let mut candidate = archive::materialize(self.dir.path(), work.path())?;
+            for file in plan(&candidate, &result.state.assets, false)? {
+                file.apply(&candidate, &ws.root)?;
+            }
+            let tx = candidate.db.transaction()?;
+            result.state.install(&tx, &ws.db, true)?;
+            workspace::inspect(&tx)?;
+            tx.commit()?;
+            let dir = crate::vault::temporary(&crate::vault::backup_dir(ws)?, ".receive-")?;
+            let info = archive::export(&candidate, dir.path(), &self.info.lineage)?;
+            (dir, info)
+        } else {
+            (self.dir, self.info)
+        };
+        let (db, verified) = archive::verified(dir.path())?;
+        if verified != info || State::read(&db)? != result.state {
+            return Err("候选结果与已确认的版本不符".into());
+        }
+        plan(ws, &result.state.assets, false)?;
         let intent = Intent {
-            folder: root
+            folder: dir
+                .path()
                 .file_name()
                 .and_then(|s| s.to_str())
                 .ok_or("暂存目录无效")?
                 .into(),
             lineage: info.lineage,
             previous: self.previous,
-            head: self.head,
+            parent,
+            local: version(&ws.db)?,
             digest: info.digest,
         };
-        let folder = source(ws, &intent)?;
-        if root != folder {
+        if dir.path() != source(ws, &intent)? {
             return Err("快照暂存位置不符".into());
         }
-        // Preflight both the old and new files before durably accepting the change.
-        plan(ws, &incoming, false)?;
-        let record = serde_json::to_string(&intent)?;
-        let written=ws.db.execute("UPDATE vault SET receiving=? WHERE singleton=1 AND receiving IS NULL AND outgoing IS NULL",[record]);
-        if !matches!(written, Ok(1)) || resume(ws).is_err() {
-            // A commit error is not proof of rollback. Retain the recovery material.
-            let _ = self.dir.keep();
-            ws.reconnect()?;
-            resume(ws)?;
-            if read_base(&ws.db)?.head != intent.head {
-                return Err("本次接收尚未确认，请重新核对".into());
-            }
-        }
-        Ok(())
+        Ok(Candidate::Replace(dir, serde_json::to_string(&intent)?))
     }
 }
 
+pub enum Candidate {
+    Keep(Checkpoint),
+    Replace(TempDir, String),
+}
+impl Candidate {
+    pub fn apply(self, ws: &mut Workspace) -> Checked<()> {
+        match self {
+            Self::Keep(parent) => parent.confirm(&ws.db),
+            Self::Replace(dir, record) => {
+                let intent: Intent = serde_json::from_str(&record)?;
+                if version(&ws.db)? != intent.local {
+                    return Err("本机已变化，请重新核对".into());
+                }
+                let written=ws.db.execute("UPDATE vault SET receiving=? WHERE singleton=1 AND receiving IS NULL AND outgoing IS NULL",[record]);
+                if !matches!(written, Ok(1)) || resume(ws).is_err() {
+                    // SQLite may have committed despite an error response.
+                    let _ = dir.keep();
+                    ws.reconnect()?;
+                    resume(ws)?;
+                    if read_base(&ws.db)?.head != intent.parent.head {
+                        return Err("本次接收尚未确认，请重新核对".into());
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
 fn read_base(db: &Connection) -> Checked<Checkpoint> {
     let json: String = db.query_row(
         "SELECT base FROM vault WHERE singleton=1 AND outgoing IS NULL",
@@ -221,20 +304,6 @@ fn source(ws: &Workspace, op: &Intent) -> Checked<std::path::PathBuf> {
     let folder = crate::vault::backup_dir(ws)?.join(&op.folder);
     check_dirs(&folder)?;
     Ok(folder)
-}
-
-fn images(db: &Connection) -> Checked<HashSet<String>> {
-    Ok(db
-        .prepare("SELECT name FROM assets")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-fn pages(db: &Connection) -> Checked<HashMap<String, (i64, String)>> {
-    Ok(db
-        .prepare("SELECT id,revision,digest FROM notes")?
-        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
-        .collect::<rusqlite::Result<_>>()?)
 }
 
 enum ImageChange {
@@ -272,107 +341,10 @@ impl ImageChange {
     }
 }
 
-fn versions(db: &Connection) -> Checked<(i64, i64)> {
-    Ok(
-        db.query_row("SELECT tree_version,point_version FROM library", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?,
-    )
-}
-
-// A remote merge can legitimately move historical visits, never erase them.
-// Compare against the shared baseline, not the as-yet unpushed local deltas.
-pub(crate) fn check_totals(next: &Connection, base: &Checkpoint) -> Checked<()> {
-    let dropped = purged(next)?;
-    let destinations = next
-        .prepare("SELECT id,merged_into FROM points WHERE merged_into IS NOT NULL")?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-    let mut totals = HashMap::new();
-    for v in &base.visits {
-        if v.kind == "page" && dropped.contains(&v.subject) {
-            continue;
-        }
-        let target = destinations.get(&v.subject).unwrap_or(&v.subject);
-        let (entries, ms) = totals
-            .entry((&v.kind, target, v.day))
-            .or_insert((0_i64, 0_i64));
-        *entries = entries.checked_add(v.entries).ok_or("访问统计溢出")?;
-        *ms = ms.checked_add(v.duration_ms).ok_or("访问统计溢出")?;
-    }
-    let mut check=next.prepare(
-        "SELECT 1 FROM visits WHERE kind=? AND subject=? AND day=? AND entries>=? AND duration_ms>=?"
-    )?;
-    for ((kind, subject, day), (entries, ms)) in totals {
-        if !check.exists(params![kind, subject, day, entries, ms])? {
-            return Err("远端缺少原访问汇总，接收已暂停".into());
-        }
-    }
-    Ok(())
-}
-
-// An interrupted publish may expose a mixture of expected old and new bytes.
-// Never accept a third version, an unregistered collision, or a missing original.
-fn plan(ws: &Workspace, next: &Connection, resuming: bool) -> Checked<Vec<ImageChange>> {
-    let old = versions(&ws.db)?;
-    let new = versions(next)?;
-    if old.0 > new.0 || old.1 > new.1 {
-        return Err("页面树或知识点版本回退".into());
-    }
-    let local_purged = purged(&ws.db)?;
-    let remote_purged = purged(next)?;
-    if !local_purged.is_subset(&remote_purged) {
-        return Err("远端缺少已彻底删除的页面记录，不能自动接收".into());
-    }
-    // Historical removals cannot authorize deleting an image imported again later.
-    let mut previous = removed_images(&ws.db)?;
-    let mut removed = HashSet::new();
-    for (note, name) in removed_images(next)? {
-        if local_purged.contains(&note) {
-            if !previous.remove(&(note, name)) {
-                return Err("远端改写了已有的附件清理记录，不能自动接收".into());
-            }
-        } else {
-            removed.insert(name);
-        }
-    }
-    if !previous.is_empty() {
-        return Err("远端缺少已有的附件清理记录，不能自动接收".into());
-    }
-    check_totals(next, &read_base(&ws.db)?)?;
-    // Point merges and damaged anchors retain their original identities. Even
-    // a self-consistent remote database may have dropped a local receipt target.
-    let mut has_point = next.prepare("SELECT 1 FROM points WHERE id=?")?;
-    for id in ws
-        .db
-        .prepare("SELECT id FROM points")?
-        .query_map([], |r| r.get::<_, String>(0))?
-    {
-        if !has_point.exists([id?])? {
-            return Err("远端缺少已有知识点，不能自动接收".into());
-        }
-    }
-    let mut has_anchor = next.prepare("SELECT 1 FROM anchors WHERE id=? AND note=?")?;
-    for pair in ws
-        .db
-        .prepare("SELECT id,note FROM anchors")?
-        .query_map([], |r| Ok([r.get::<_, String>(0)?, r.get(1)?]))?
-    {
-        let pair = pair?;
-        if remote_purged.contains(&pair[1]) {
-            continue;
-        }
-        if !has_anchor.exists(pair)? {
-            return Err("远端缺少已有锚点或来源不符，不能自动接收".into());
-        }
-    }
+fn plan(ws: &Workspace, assets: &BTreeSet<String>, resuming: bool) -> Checked<Vec<ImageChange>> {
+    let existing = State::read(&ws.db)?.assets;
     let mut changes = vec![];
-    let existing = images(&ws.db)?;
-    let assets = images(next)?;
-    for name in existing.difference(&assets) {
-        if !removed.contains(name) {
-            return Err("远端缺少本机登记的附件，且没有对应的新增清理记录".into());
-        }
+    for name in existing.difference(assets) {
         if !valid_image_name(name) {
             return Err("附件名无效".into());
         }
@@ -385,34 +357,19 @@ fn plan(ws: &Workspace, next: &Connection, resuming: bool) -> Checked<Vec<ImageC
         }
     }
     for name in assets {
-        if !valid_image_name(&name) {
+        if !valid_image_name(name) {
             return Err("附件名无效".into());
         }
-        let path = ws.root.join("assets").join(&name);
-        if existing.contains(&name) || resuming && checked(&path, false)? {
-            check_image(&name, &read_file(&path, IMAGE_LIMIT)?)?;
+        let path = ws.root.join("assets").join(name);
+        if existing.contains(name) || resuming && checked(&path, false)? {
+            check_image(name, &read_file(&path, IMAGE_LIMIT)?)?;
         } else if checked(&path, false)? {
             return Err("新附件路径已被占用".into());
         } else {
-            changes.push(ImageChange::Write(name));
+            changes.push(ImageChange::Write(name.clone()));
         }
     }
-    let mut old = pages(&ws.db)?;
-    for (id, (revision, new)) in pages(next)? {
-        if !valid_id(&id) {
-            return Err("页面标识无效".into());
-        }
-        if let Some((rev, hash)) = old.remove(&id)
-            && (rev > revision || rev == revision && hash != new)
-        {
-            return Err("远端修订回退或同一修订正文不同".into());
-        }
-    }
-    if old.keys().any(|id| !remote_purged.contains(id)) {
-        return Err("远端缺少本机页面，不能按删除处理".into());
-    }
-    // Never overwrite an externally changed SQLite body, even if the
-    // registered metadata still agrees with the common checkpoint.
+
     for id in ws
         .db
         .prepare("SELECT id FROM notes")?
@@ -437,38 +394,25 @@ pub fn resume(ws: &mut Workspace) -> Checked<()> {
     if base.head != op.previous
         || info.lineage != op.lineage
         || info.digest != op.digest
-        || archive::snapshot(ws, &op.lineage)?.content != base.content
+        || version(&ws.db)? != op.local
+        || !ws
+            .db
+            .prepare("SELECT 1 FROM vault WHERE lineage=?")?
+            .exists([&op.lineage])?
     {
         return Err("接收记录与快照或本机版本不一致，已保留现场".into());
     }
-    let next = Checkpoint::read(op.head, &info, &root)?;
-    let extra = visits(&ws.db)?;
-    for file in plan(ws, &data, true)? {
+    let next = State::read(&data)?;
+    for file in plan(ws, &next.assets, true)? {
         file.apply(ws, &root)?
     }
     ws.check()?;
-    let incoming_purged = purged(&data)?;
     let tx = ws.db.transaction()?;
-    // A normal fast-forward keeps this installation's receipts and identity.
-    // Deferral permits replacing the projections referenced by those receipts.
-    tx.execute_batch(
-        "PRAGMA defer_foreign_keys=ON;
-        DELETE FROM point_references;
-        DELETE FROM points; DELETE FROM note_links; DELETE FROM link_index;
-        DELETE FROM anchors; DELETE FROM notes; DELETE FROM assets; DELETE FROM visits;
-        DELETE FROM purged_assets; DELETE FROM purged_notes;",
-    )?;
-    for id in &incoming_purged {
-        tx.execute("DELETE FROM operations WHERE note=?", [id])?;
-    }
-    if archive::import(&tx, &root)? != info {
-        return Err("接收中元数据已变化".into());
-    }
-    add_delta(&tx, &base, &extra)?;
-    next.confirm(&tx)?;
-    tx.execute("UPDATE vault SET receiving=NULL WHERE singleton=1", [])?;
-    if workspace::inspect(&tx)? != ws.id {
-        return Err("接收后知识库身份不符".into());
+    next.install(&tx, &data, false)?;
+    op.parent.confirm(&tx)?;
+    tx.execute("UPDATE vault SET receiving=NULL", [])?;
+    if workspace::inspect(&tx)? != ws.id || archive::content(&tx)? != info.content {
+        return Err("接收后知识库身份或内容不符".into());
     }
     tx.commit()?;
     ws.index = Default::default();

@@ -27,7 +27,7 @@ async function setup(t,handle,initial=snapshot,beforePurgeRetry) {
   const writes=[]
   mockIPC((cmd,args)=>{
     if (cmd==='change_tree') {
-      const [record]=storage.values()
+      const record=storage.get('mycloud:desktop:tree:'+args.request.library)
       assert.deepEqual(JSON.parse(record).command,args.request)
       writes.push(structuredClone(args.request))
     }
@@ -53,7 +53,8 @@ test('desktop tree: lost acknowledgement checks the original library and never c
   await reopened.attach(updated)
   assert.deepEqual(reopened.path('new').map(item=>item.id),['root','new'])
   assert.equal(reopened.pending.value,undefined)
-  assert.equal(storage.size,0)
+  assert.equal(storage.has('mycloud:desktop:tree:a'),false)
+  assert.equal(storage.get('mycloud:receipt:a:tree'),writes[0].requestId)
   assert.equal(writes.length,1)
 })
 
@@ -114,11 +115,12 @@ test('desktop tree: the last page can be removed, reconciled and restored from a
   await tree.submit()
   assert.equal(tree.pending.value,undefined)
   assert.equal(tree.notes.value.length,0)
-  assert.equal(storage.size,0)
+  assert.equal(storage.has('mycloud:desktop:tree:a'),false)
   current={...snapshot,treeVersion:3}
   const result=await tree.submit({action:'restore',id:'root',parent:null,title:'root'})
   assert.equal(result.id,'root')
   assert.equal(writes.length,2)
+  assert.equal(writes[1].release,writes[0].requestId)
 })
 
 test('desktop tree: extraction receipts identify the new child, never the original page',async t=>{
@@ -209,5 +211,6 @@ test('desktop tree: move helper and purge receipt reconcile cleanly',async t=>{
   const reconciled=await tree.submit()
   assert.equal(reconciled.id,'trashed')
   assert.equal(tree.pending.value,undefined)
-  assert.equal(storage.size,0)
+  assert.equal(storage.has('mycloud:desktop:tree:a'),false)
+  assert.equal(storage.get('mycloud:receipt:a:tree'),writes[1].requestId)
 })

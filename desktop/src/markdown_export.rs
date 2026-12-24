@@ -273,6 +273,7 @@ impl Book<'_> {
                     // necessarily a MyCloud page. Keep unknown paths intact.
                     if let Some((id, None)) = page
                         && !self.pages.contains_key(id)
+                        && !references::page_id(id)
                         && !self.removed.contains(id)
                         && title.as_ref() != "mc:embed"
                     {
@@ -320,9 +321,11 @@ pub(crate) fn write(ws: &Workspace, dest: &Path) -> Checked<usize> {
         ws,
         dest,
         pages: HashMap::new(),
-        removed: ws.db.prepare(
-            "SELECT id FROM notes WHERE deleted_at IS NOT NULL UNION ALL SELECT id FROM purged_notes"
-        )?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?,
+        removed: ws
+            .db
+            .prepare("SELECT id FROM notes WHERE deleted_at IS NOT NULL")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?,
         points: HashMap::new(),
         images: HashSet::new(),
     };
@@ -419,7 +422,7 @@ mod tests {
         let text = format!(
             "[![空 格 \\[图\\]](assets/{name} \"图 1\")](scratch.md)\n\n\
              ![**另一幅**][x]\n\n[x]: assets/{name} \"图 2\"\n\n\
-             [外部](intro.md \"原链接\") [失效](missing.md)\n\n\
+             [外部](intro.md \"原链接\") [失效](missing.md) [已删](n0123456789abcdef0123456789abcdef.md)\n\n\
              ~~~\n![代码](assets/bogus)\n~~~"
         );
         let output = book.render(&text, "../", None)?;
@@ -427,7 +430,9 @@ mod tests {
             "[![空 格 \\[图\\]](../assets/{name} \"图 1\")](../随手记.md)"
         )));
         assert!(output.contains("~~~\n![代码](assets/bogus)\n~~~"));
-        assert!(output.contains("[外部](intro.md \"原链接\") 失效（页面不可用）"));
+        assert!(
+            output.contains("[外部](intro.md \"原链接\") 失效（页面不可用） 已删（页面不可用）")
+        );
         let start = text.find("![**").unwrap();
         let end = text[start..].find('\n').unwrap() + start;
         assert_eq!(

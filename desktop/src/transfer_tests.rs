@@ -1,501 +1,613 @@
 use super::*;
-use crate::{files::digest, points, vault};
-use serde_json::json;
-use std::fs;
+use crate::{discovery, organize, points, references, vault};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use tempfile::tempdir;
 use uuid::Uuid;
 
-fn save(ws: &mut Workspace, n: u128, text: &str) -> Checked<()> {
-    ws.save(serde_json::from_value(
-        json!({"library":ws.id,"id":"scratch",
-        "requestId":Uuid::from_u128(n).to_string(),"base":ws.pages()?[0].revision,
-        "text":text,"assets":[]}),
-    )?)
-    .unwrap();
+fn id(n: u128) -> String {
+    Uuid::from_u128(n).to_string()
+}
+
+fn local(root: &TempDir) -> Checked<Workspace> {
+    let dir = root.path().join("local");
+    fs::create_dir(&dir)?;
+    Workspace::with_scratch(&dir, &["other"])
+}
+
+fn save(ws: &mut Workspace, key: u128, note: &str, text: &str, assets: Value) -> Checked<()> {
+    let request = json!({"library":ws.id,"id":note,"requestId":id(key),
+        "base":references::active(&ws.db,note)?,"text":text,"assets":assets});
+    ws.save(serde_json::from_value(request)?).unwrap();
     Ok(())
 }
 
-fn common(ws: &Workspace) -> Checked<()> {
-    let seed = tempdir()?;
-    let info = archive::export(ws, seed.path(), &ws.id)?;
-    Checkpoint::read("a".repeat(40), &info, seed.path())?.confirm(&ws.db)
+fn tree(ws: &mut Workspace, key: u128, mut command: Value) -> Checked<()> {
+    command["library"] = json!(ws.id);
+    command["requestId"] = json!(id(key));
+    command["base"] = json!(ws.tree_version()?);
+    ws.change_tree(serde_json::from_value(command)?).unwrap();
+    Ok(())
+}
+
+fn purge(ws: &mut Workspace, note: &str) -> Checked<()> {
+    for (key, op, action) in [
+        (100, "organize.deletion", "delete"),
+        (101, "organize.purge", "purge"),
+    ] {
+        let preview = organize::query(ws, op, &json!({"id":note}))?;
+        let mut command = json!({"id":note,"action":action,"revision":preview["revision"],"token":preview["token"]});
+        if action == "delete" {
+            command["parent"] = Value::Null
+        }
+        tree(ws, key, command)?;
+    }
+    Ok(())
+}
+
+// Create one exact comparison base and an independent second installation.
+struct Base {
+    snapshot: TempDir,
+    checkpoint: Checkpoint,
+    lineage: String,
+}
+
+impl Base {
+    fn fork(ws: &Workspace) -> Checked<(Self, Workspace)> {
+        let lineage: String = ws
+            .db
+            .query_row("SELECT lineage FROM vault", [], |r| r.get(0))?;
+        let snapshot = tempdir()?;
+        let info = archive::export(ws, snapshot.path(), &lineage)?;
+        let other = ws.root.with_file_name("remote");
+        fs::create_dir(&other)?;
+        let remote = archive::materialize(snapshot.path(), &other)?;
+        let checkpoint = Checkpoint::new("a".repeat(40), &info);
+        ws.db.execute(
+            "UPDATE vault SET repo='user/repo',branch='data',enabled=1",
+            [],
+        )?;
+        checkpoint.confirm(&ws.db)?;
+        Ok((
+            Self {
+                snapshot,
+                checkpoint,
+                lineage,
+            },
+            remote,
+        ))
+    }
+
+    fn incoming(&self, ws: &Workspace, remote: &Workspace) -> Checked<Incoming> {
+        let (base, _) = archive::verified(self.snapshot.path())?;
+        let staged = Builder::new()
+            .prefix(".receive-")
+            .rand_bytes(16)
+            .tempdir_in(vault::backup_dir(ws)?)?;
+        let info = archive::export(remote, staged.path(), &self.lineage)?;
+        Incoming::new(
+            ws,
+            ("user/repo", "data"),
+            &self.checkpoint,
+            &base,
+            "b".repeat(40),
+            staged,
+            info,
+        )
+    }
+}
+
+fn reviewed(
+    ws: &Workspace,
+    incoming: Incoming,
+    mode: Mode,
+    choices: &Choices,
+) -> Checked<Candidate> {
+    let preview = incoming.preview(ws, mode, choices)?;
+    assert!(preview["blocked"].is_null(), "{preview}");
+    incoming.prepare(ws, mode, choices, preview["token"].as_str().unwrap())
 }
 
 #[test]
-fn interrupted_receive_finishes_once_or_preserves_an_unexpected_file() -> Checked<()> {
-    for state in ["accepted", "unexpected", "missing"] {
-        let dir = tempdir()?;
-        let root = dir.path().join("test");
-        fs::create_dir(&root)?;
-        let mut ws = Workspace::with_scratch(&root, &[])?;
-        save(&mut ws, 1, "本机旧版本")?;
-        common(&ws)?;
-        let other = tempdir()?;
-        let mut remote = Workspace::with_scratch(other.path(), &[])?;
-        save(&mut remote, 1, "本机旧版本")?;
-        save(&mut remote, 2, "同步更新\n")?;
-        let incoming = Builder::new()
-            .prefix(".receive-")
-            .rand_bytes(16)
-            .tempdir_in(vault::backup_dir(&ws)?)?;
-        let info = archive::export(&remote, incoming.path(), &ws.id)?;
-        let intent = Intent {
-            folder: incoming
-                .path()
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .into(),
-            lineage: ws.id.clone(),
-            previous: "a".repeat(40),
-            head: "b".repeat(40),
-            digest: info.digest,
-        };
-        ws.db.execute(
-            "UPDATE vault SET receiving=?",
-            [serde_json::to_string(&intent)?],
+fn interrupted_receive_resumes_exact_candidate_or_preserves_the_original() -> Checked<()> {
+    for phase in [
+        "accepted",
+        "deleted",
+        "written",
+        "unexpected",
+        "missing",
+        "occupied",
+    ] {
+        let root = tempdir()?;
+        let mut ws = local(&root)?;
+        let old = b"GIF89a-old";
+        let old_name = format!("{}.gif", digest(old));
+        let new = b"GIF89a-new";
+        let new_name = format!("{}.gif", digest(new));
+        let assets = ws.root.join("assets");
+        let old_file = assets.join(&old_name);
+        let new_file = assets.join(&new_name);
+        save(
+            &mut ws,
+            1,
+            "scratch",
+            &format!("![旧](assets/{old_name})"),
+            json!([{"name":old_name,"data":STANDARD.encode(old)}]),
         )?;
-        match state {
+        save(&mut ws, 2, "other", "原稿", json!([]))?;
+        let (base, mut remote) = Base::fork(&ws)?;
+        purge(&mut remote, "scratch")?;
+        let text = format!("更新 ![图](assets/{new_name})");
+        save(
+            &mut remote,
+            3,
+            "other",
+            &text,
+            json!([{"name":new_name,"data":STANDARD.encode(new)}]),
+        )?;
+
+        let incoming = base.incoming(&ws, &remote)?;
+        let Candidate::Replace(dir, record) =
+            reviewed(&ws, incoming, Mode::Remote, &Choices::new())?
+        else {
+            panic!("expected a replacement")
+        };
+        let stage = dir.keep();
+        ws.db.execute("UPDATE vault SET receiving=?", [&record])?;
+        match phase {
+            "deleted" => fs::remove_file(&old_file)?,
+            "written" => {
+                fs::remove_file(&old_file)?;
+                fs::write(&new_file, new)?
+            }
             "unexpected" => {
                 ws.db
-                    .execute("UPDATE notes SET content='外部写入' WHERE id='scratch'", [])?;
+                    .execute("UPDATE notes SET content='意外改动' WHERE id='other'", [])?;
             }
-            "missing" => fs::remove_file(incoming.path().join("notes/scratch.md"))?,
+            "missing" => fs::remove_file(stage.join(archive::DATABASE))?,
+            "occupied" => fs::write(&new_file, b"unrelated")?,
             _ => {}
         }
-        let before: String =
-            ws.db
-                .query_row("SELECT content FROM notes WHERE id='scratch'", [], |r| {
+        let path = ws.root.clone();
+        let identity = ws.id.clone();
+        drop(ws);
+        if matches!(phase, "unexpected" | "missing" | "occupied") {
+            assert!(Workspace::open(&path, None).is_err(), "{phase}");
+            let db = Connection::open(path.join(archive::DATABASE))?;
+            assert!(
+                db.prepare("SELECT 1 FROM vault WHERE receiving=?")?
+                    .exists([record])?
+            );
+            assert_eq!(read_base(&db)?.head, base.checkpoint.head);
+            assert!(stage.is_dir());
+            assert_eq!(fs::read(&old_file)?, old);
+            if phase == "occupied" {
+                assert_eq!(fs::read(&new_file)?, b"unrelated");
+            }
+            let before: String =
+                db.query_row("SELECT content FROM notes WHERE id='other'", [], |r| {
                     r.get(0)
                 })?;
-        drop(ws);
-        if matches!(state, "unexpected" | "missing") {
-            assert!(Workspace::open(&root, None).is_err());
-            let db = Connection::open(root.join("mycloud.sqlite3"))?;
             assert_eq!(
                 before,
-                db.query_row("SELECT content FROM notes WHERE id='scratch'", [], |r| {
-                    r.get::<_, String>(0)
-                })?
+                if phase == "unexpected" {
+                    "意外改动"
+                } else {
+                    "原稿"
+                }
             );
-        } else {
-            for _ in 0..2 {
-                let ws = Workspace::open(&root, None)?;
-                assert_eq!(store::document(&ws, "scratch")?, (3, "同步更新\n".into()));
-                assert_eq!(read_base(&ws.db)?.head, intent.head);
-                assert!(
-                    ws.db
-                        .prepare("SELECT 1 FROM vault WHERE receiving IS NULL")?
-                        .exists([])?
-                );
-                assert!(
-                    ws.db
-                        .prepare("SELECT 1 FROM operations WHERE revision=2")?
-                        .exists([])?
-                );
-            }
+            continue;
         }
-    }
-    Ok(())
-}
-
-#[test]
-fn individually_valid_remote_must_also_preserve_local_point_and_anchor_identities() -> Checked<()> {
-    let dir = tempdir()?;
-    let mut ws = Workspace::with_scratch(dir.path(), &[])?;
-    let point = json!({"library":ws.id,"action":"put","base":1,"name":"待理解",
-        "id":Uuid::from_u128(19).to_string(),"requestId":Uuid::from_u128(25).to_string(),
-        "description":"","binding":null});
-    let result = points::query(&mut ws, "points.change", &point)?;
-    assert_eq!(result["version"], 2);
-    common(&ws)?;
-    let other = tempdir()?;
-    let mut remote = Workspace::with_scratch(other.path(), &[])?;
-    remote
-        .db
-        .execute("UPDATE library SET point_floor=2,point_version=2", [])?;
-    save(&mut remote, 9, "不应写入")?;
-    let stage = Builder::new()
-        .prefix(".receive-")
-        .rand_bytes(16)
-        .tempdir_in(vault::backup_dir(&ws)?)?;
-    let info = archive::export(&remote, stage.path(), &ws.id)?;
-    let change = Incoming {
-        library: ws.id.clone(),
-        dir: stage,
-        previous: "a".repeat(40),
-        head: "b".repeat(40),
-        info,
-    };
-    assert!(change.apply(&mut ws).is_err());
-    assert_eq!(store::document(&ws, "scratch")?.1, "");
-    assert!(
-        ws.db
-            .prepare("SELECT 1 FROM vault WHERE receiving IS NULL")?
-            .exists([])?
-    );
-    drop(ws);
-    Workspace::open(dir.path(), None)?;
-    Ok(())
-}
-
-#[test]
-fn receiving_remote_purge_removes_files_orphan_assets_and_blocks_external_edits() -> Checked<()> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let root = tempdir()?;
-    let a_dir = root.path().join("A");
-    let b_dir = root.path().join("B");
-    fs::create_dir(&a_dir)?;
-    fs::create_dir(&b_dir)?;
-    let mut remote = Workspace::with_scratch(&a_dir, &[])?;
-    remote
-        .change_tree(serde_json::from_value(json!({
-            "library":remote.id,"action":"create","requestId":Uuid::from_u128(1).to_string(),
-            "base":1,"parent":null,"title":"远端待清"
-        }))?)
-        .unwrap();
-    let victim = remote
-        .pages()?
-        .into_iter()
-        .find(|p| p.title == "远端待清")
-        .unwrap()
-        .id;
-    let only_bytes = b"GIF89a-sync-only";
-    let only_img = format!("{}.gif", digest(only_bytes));
-    let shared_bytes = b"GIF89a-sync-shared";
-    let shared_img = format!("{}.gif", digest(shared_bytes));
-    let spare_bytes = b"GIF89a-spare";
-    let spare = format!("{}.gif", digest(spare_bytes));
-    // This image was purged once before being imported again. The old
-    // record must not authorize deleting the re-imported copy.
-    remote.db.execute(
-        "INSERT INTO purged_notes VALUES('retired',strftime('%Y-%m-%d %H:%M:%f','now','+8 hours'))",
-        [],
-    )?;
-    remote
-        .db
-        .execute("INSERT INTO purged_assets VALUES('retired',?)", [&spare])?;
-    remote
-        .save(serde_json::from_value(json!({
-            "library":remote.id,"id":victim,"base":1,"requestId":Uuid::from_u128(2).to_string(),
-            "text":format!("![独](assets/{only_img})\n![共](assets/{shared_img})"),
-            "assets":[
-                {"name":only_img,"data":STANDARD.encode(only_bytes)},
-                {"name":shared_img,"data":STANDARD.encode(shared_bytes)}
-            ]
-        }))?)
-        .unwrap();
-    remote
-        .save(serde_json::from_value(json!({
-            "library":remote.id,"id":"scratch","base":1,"requestId":Uuid::from_u128(3).to_string(),
-            "text":format!("保留 ![共](assets/{shared_img}) ![另](assets/{spare})"),
-            "assets":[{"name":spare,"data":STANDARD.encode(spare_bytes)}]
-        }))?)
-        .unwrap();
-    // No page uses this image now, but the library still owns it.
-    remote
-        .save(serde_json::from_value(json!({
-            "library":remote.id,"id":"scratch","base":2,"requestId":Uuid::from_u128(30).to_string(),
-            "text":format!("保留 ![共](assets/{shared_img})"),
-            "assets":[]
-        }))?)
-        .unwrap();
-    crate::references::query(
-        &remote,
-        "anchors",
-        &json!({"id":victim,"base":2,"kind":"range","start":0,"end":1,"anchor":"a".repeat(32)}),
-    )?;
-    crate::discovery::visit(
-        &mut remote,
-        "visit",
-        &json!({"kind":"page","id":victim,"source":Uuid::from_u128(4).to_string(),"sequence":1,"elapsedMs":1200}),
-    )?;
-
-    // Seed local B from A's snapshot and record a shared checkpoint + local operation + extra local visit.
-    let seed = tempdir()?;
-    let seed_info = archive::export(&remote, seed.path(), &remote.id)?;
-    let mut local = archive::materialize(seed.path(), &b_dir)?;
-    Checkpoint::read("a".repeat(40), &seed_info, seed.path())?.confirm(&local.db)?;
-    let lineage = remote.id.clone();
-    local
-        .db
-        .execute("UPDATE vault SET lineage=? WHERE singleton=1", [&lineage])?;
-    // Add an existing local completed operation on victim (testing FK cleanup on receive).
-    local.db.execute(
-        "INSERT INTO operations(request,fingerprint,note,revision) VALUES(?,'fp',?,2)",
-        params![Uuid::from_u128(5).to_string(), &victim],
-    )?;
-    // Add extra local visit on victim after common base.
-    crate::discovery::visit(
-        &mut local,
-        "visit",
-        &json!({"kind":"page","id":victim,"source":Uuid::from_u128(6).to_string(),"sequence":1,"elapsedMs":900}),
-    )?;
-
-    // Now delete & purge victim on remote A.
-    let del = crate::organize::query(&mut remote, "organize.deletion", &json!({"id":victim}))?;
-    remote
-        .change_tree(serde_json::from_value(json!({
-            "library":remote.id,"action":"delete","requestId":Uuid::from_u128(7).to_string(),
-            "base":2,"id":victim,"parent":null,"revision":del["revision"],"token":del["token"]
-        }))?)
-        .unwrap();
-    let purge = crate::organize::query(&mut remote, "organize.purge", &json!({"id":victim}))?;
-    remote
-        .change_tree(serde_json::from_value(json!({
-            "library":remote.id,"action":"purge","requestId":Uuid::from_u128(8).to_string(),
-            "base":3,"id":victim,"revision":purge["revision"],"token":purge["token"]
-        }))?)
-        .unwrap();
-
-    // A modified SQLite body must be detected before any local image deletion.
-    let original = store::document(&local, &victim)?.1;
-    local.db.execute(
-        "UPDATE notes SET content='external edit' WHERE id=?",
-        [&victim],
-    )?;
-    let stage1 = Builder::new()
-        .prefix(".receive-")
-        .rand_bytes(16)
-        .tempdir_in(vault::backup_dir(&local)?)?;
-    let info1 = archive::export(&remote, stage1.path(), &lineage)?;
-    assert!(
-        Incoming {
-            library: local.id.clone(),
-            dir: stage1,
-            previous: "a".repeat(40),
-            head: "b".repeat(40),
-            info: info1,
-        }
-        .apply(&mut local)
-        .is_err()
-    );
-    assert_eq!(
-        local
-            .db
-            .query_row("SELECT content FROM notes WHERE id=?", [&victim], |r| {
-                r.get::<_, String>(0)
-            })?,
-        "external edit"
-    );
-    local.db.execute(
-        "UPDATE notes SET content=? WHERE id=?",
-        params![original, victim],
-    )?;
-
-    // Clean receive removes the page and exclusive image but keeps shared images.
-    let stage2 = Builder::new()
-        .prefix(".receive-")
-        .rand_bytes(16)
-        .tempdir_in(vault::backup_dir(&local)?)?;
-    let info2 = archive::export(&remote, stage2.path(), &lineage)?;
-    // Even an internally consistent snapshot with a real purge cannot use
-    // that purge to silently drop another registered image.
-    remote
-        .db
-        .execute("DELETE FROM assets WHERE name=?", [&spare])?;
-    fs::remove_file(a_dir.join("assets").join(&spare))?;
-    let damaged = Builder::new()
-        .prefix(".receive-")
-        .rand_bytes(16)
-        .tempdir_in(vault::backup_dir(&local)?)?;
-    let info = archive::export(&remote, damaged.path(), &lineage)?;
-    let error = Incoming {
-        library: local.id.clone(),
-        dir: damaged,
-        previous: "a".repeat(40),
-        head: "b".repeat(40),
-        info,
-    }
-    .apply(&mut local)
-    .unwrap_err();
-    assert!(error.to_string().contains("清理记录"));
-    assert_eq!(store::document(&local, &victim)?.1, original);
-    assert!(b_dir.join("assets").join(&only_img).exists());
-    assert_eq!(fs::read(b_dir.join("assets").join(&spare))?, spare_bytes);
-
-    Incoming {
-        library: local.id.clone(),
-        dir: stage2,
-        previous: "a".repeat(40),
-        head: "b".repeat(40),
-        info: info2,
-    }
-    .apply(&mut local)?;
-    assert!(store::document(&local, &victim).is_err());
-    assert!(!b_dir.join("assets").join(&only_img).exists());
-    assert!(b_dir.join("assets").join(&shared_img).exists());
-    assert!(b_dir.join("assets").join(&spare).exists());
-    assert!(
-        local
-            .db
-            .prepare("SELECT 1 FROM purged_assets WHERE note=? AND name=?")?
-            .exists(params![victim, only_img])?
-    );
-    assert!(
-        local
-            .db
-            .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
-            .exists([&victim])?
-    );
-    assert!(
-        !local
-            .db
-            .prepare("SELECT 1 FROM operations WHERE note=?")?
-            .exists([&victim])?
-    );
-    assert!(
-        !local
-            .db
-            .prepare("SELECT 1 FROM visits WHERE kind='page' AND subject=?")?
-            .exists([&victim])?
-    );
-    drop(local);
-    let mut local = Workspace::open(&b_dir, None)?;
-
-    // Neither dropping an old record nor retroactively expanding a past
-    // deletion can be used to justify a missing image.
-    remote
-        .db
-        .execute("DELETE FROM purged_assets WHERE note='retired'", [])?;
-    assert!(
-        matches!(plan(&local, &remote.db, false), Err(e) if e.to_string().contains("缺少已有的附件清理记录"))
-    );
-    remote.db.execute(
-        "INSERT INTO purged_assets VALUES(?,?)",
-        params![victim, spare],
-    )?;
-    assert!(
-        matches!(plan(&local, &remote.db, false), Err(e) if e.to_string().contains("改写了已有的附件清理记录"))
-    );
-
-    // Remote cannot un-purge a page that local already recorded in purged_notes.
-    let unpurged_dir = tempdir()?;
-    let unpurged = Workspace::with_scratch(unpurged_dir.path(), &[])?;
-    unpurged
-        .db
-        .execute("UPDATE library SET tree_version=10,tree_floor=10", [])?;
-    let stage3 = Builder::new()
-        .prefix(".receive-")
-        .rand_bytes(16)
-        .tempdir_in(vault::backup_dir(&local)?)?;
-    let info3 = archive::export(&unpurged, stage3.path(), &lineage)?;
-    assert!(
-        Incoming {
-            library: local.id.clone(),
-            dir: stage3,
-            previous: "b".repeat(40),
-            head: "c".repeat(40),
-            info: info3,
-        }
-        .apply(&mut local)
-        .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn interrupted_remote_purge_receive_resumes_across_file_deletions() -> Checked<()> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    for phase in ["accepted", "image_deleted"] {
-        let root = tempdir()?;
-        let a_dir = root.path().join("A");
-        let b_dir = root.path().join("B");
-        fs::create_dir(&a_dir)?;
-        fs::create_dir(&b_dir)?;
-        let mut remote = Workspace::with_scratch(&a_dir, &[])?;
-        remote
-            .change_tree(serde_json::from_value(json!({
-                "library":remote.id,"action":"create","requestId":Uuid::from_u128(101).to_string(),
-                "base":1,"parent":null,"title":"中断清页"
-            }))?)
-            .unwrap();
-        let victim = remote
-            .pages()?
-            .into_iter()
-            .find(|p| p.title == "中断清页")
-            .unwrap()
-            .id;
-        let only_bytes = b"GIF89a-resume-only";
-        let only_img = format!("{}.gif", digest(only_bytes));
-        remote
-            .save(serde_json::from_value(json!({
-                "library":remote.id,"id":victim,"base":1,"requestId":Uuid::from_u128(102).to_string(),
-                "text":format!("![独](assets/{only_img})"),
-                "assets":[{"name":only_img,"data":STANDARD.encode(only_bytes)}]
-            }))?)
-            .unwrap();
-
-        let seed = tempdir()?;
-        let seed_info = archive::export(&remote, seed.path(), &remote.id)?;
-        let local = archive::materialize(seed.path(), &b_dir)?;
-        Checkpoint::read("a".repeat(40), &seed_info, seed.path())?.confirm(&local.db)?;
-        let lineage = remote.id.clone();
-        local
-            .db
-            .execute("UPDATE vault SET lineage=? WHERE singleton=1", [&lineage])?;
-
-        let del = crate::organize::query(&mut remote, "organize.deletion", &json!({"id":victim}))?;
-        remote
-            .change_tree(serde_json::from_value(json!({
-                "library":remote.id,"action":"delete","requestId":Uuid::from_u128(103).to_string(),
-                "base":2,"id":victim,"parent":null,"revision":del["revision"],"token":del["token"]
-            }))?)
-            .unwrap();
-        let purge = crate::organize::query(&mut remote, "organize.purge", &json!({"id":victim}))?;
-        remote
-            .change_tree(serde_json::from_value(json!({
-                "library":remote.id,"action":"purge","requestId":Uuid::from_u128(104).to_string(),
-                "base":3,"id":victim,"revision":purge["revision"],"token":purge["token"]
-            }))?)
-            .unwrap();
-
-        let incoming = Builder::new()
-            .prefix(".receive-")
-            .rand_bytes(16)
-            .tempdir_in(vault::backup_dir(&local)?)?;
-        let info = archive::export(&remote, incoming.path(), &lineage)?;
-        let intent = Intent {
-            folder: incoming
-                .path()
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .into(),
-            lineage: lineage.clone(),
-            previous: "a".repeat(40),
-            head: "b".repeat(40),
-            digest: info.digest,
-        };
-        local.db.execute(
-            "UPDATE vault SET receiving=?",
-            [serde_json::to_string(&intent)?],
-        )?;
-        let img = b_dir.join("assets").join(&only_img);
-        if phase == "image_deleted" {
-            fs::remove_file(&img)?;
-        }
-        drop(local);
         for _ in 0..2 {
-            let ws = Workspace::open(&b_dir, None)?;
-            assert!(store::document(&ws, &victim).is_err(), "{phase}");
-            assert!(!img.exists(), "{phase}");
-            assert!(
-                ws.db
-                    .prepare("SELECT 1 FROM purged_notes WHERE id=?")?
-                    .exists([&victim])?,
-                "{phase}"
-            );
+            let ws = Workspace::open(&path, None)?;
+            assert_eq!(ws.id, identity);
+            assert!(store::document(&ws, "scratch").is_err());
+            assert_eq!(store::document(&ws, "other")?, (3, text.clone()));
+            assert!(!old_file.exists());
+            assert_eq!(fs::read(&new_file)?, new);
+            assert_eq!(read_base(&ws.db)?.head, "b".repeat(40));
             assert!(
                 ws.db
                     .prepare("SELECT 1 FROM vault WHERE receiving IS NULL")?
-                    .exists([])?,
-                "{phase}"
+                    .exists([])?
             );
-            assert_eq!(read_base(&ws.db)?.head, intent.head);
+            assert!(
+                !ws.db
+                    .prepare("SELECT 1 FROM note_operations WHERE note='scratch'")?
+                    .exists([])?
+            );
+            assert!(
+                ws.db
+                    .prepare("SELECT 1 FROM note_operations WHERE note='other' AND revision=2")?
+                    .exists([])?
+            );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn confirmed_purge_distinguishes_exclusive_shared_reimported_and_foreign_images() -> Checked<()> {
+    let root = tempdir()?;
+    let mut ws = local(&root)?;
+    let assets = ws.root.join("assets");
+    let exclusive = b"GIF89a-only";
+    let shared = b"GIF89a-shared";
+    let spare = b"GIF89a-spare";
+    let sole = format!("{}.gif", digest(exclusive));
+    let both = format!("{}.gif", digest(shared));
+    let reused = format!("{}.gif", digest(spare));
+    save(
+        &mut ws,
+        1,
+        "scratch",
+        &format!("![独](assets/{sole}) ![共](assets/{both}) ![再用](assets/{reused})"),
+        json!([{"name":sole,"data":STANDARD.encode(exclusive)},{"name":both,"data":STANDARD.encode(shared)},
+            {"name":reused,"data":STANDARD.encode(spare)}]),
+    )?;
+    let keep = format!("![共](assets/{both})");
+    save(&mut ws, 2, "other", &keep, json!([]))?;
+    references::query(
+        &ws,
+        "anchors",
+        &json!({"id":"scratch","base":2,"kind":"range","start":0,"end":1,"anchor":"a".repeat(32)}),
+    )?;
+    discovery::visit(
+        &mut ws,
+        "visit",
+        &json!({"kind":"page","id":"scratch","source":id(3),"sequence":1,"elapsedMs":1200}),
+    )?;
+    let (base, mut remote) = Base::fork(&ws)?;
+    purge(&mut remote, "scratch")?;
+    // Same bytes are imported again, then unreferenced. They are still registered.
+    save(
+        &mut remote,
+        4,
+        "other",
+        &format!("{keep} ![再用](assets/{reused})"),
+        json!([{"name":reused,"data":STANDARD.encode(spare)}]),
+    )?;
+    save(&mut remote, 5, "other", &keep, json!([]))?;
+    let before = store::document(&ws, "scratch")?.1;
+    let incoming = base.incoming(&ws, &remote)?;
+    let choices = Choices::new();
+    let preview = incoming.preview(&ws, Mode::Remote, &choices)?;
+    let changes = preview["changes"].as_array().unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|v| v["id"] == "page:scratch" && v["removed"] == true)
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|v| v["id"] == format!("image:{sole}") && v["removed"] == true)
+    );
+    assert!(assets.join(&sole).exists());
+    // Mutation after review cannot authorize any irreversible cleanup.
+    ws.db.execute(
+        "UPDATE notes SET content='external edit' WHERE id='scratch'",
+        [],
+    )?;
+    assert!(
+        incoming
+            .prepare(
+                &ws,
+                Mode::Remote,
+                &choices,
+                preview["token"].as_str().unwrap()
+            )
+            .is_err()
+    );
+    assert!(assets.join(&sole).exists());
+    ws.db
+        .execute("UPDATE notes SET content=? WHERE id='scratch'", [before])?;
+    let outside = root.path().join("outside.gif");
+    fs::hard_link(assets.join(&sole), &outside)?;
+    assert!(reviewed(&ws, base.incoming(&ws, &remote)?, Mode::Remote, &choices).is_err());
+    assert_eq!(fs::read(&outside)?, exclusive);
+    fs::remove_file(outside)?;
+    let user = assets.join("unrelated.txt");
+    fs::write(&user, b"leave me")?;
+    let candidate = reviewed(&ws, base.incoming(&ws, &remote)?, Mode::Remote, &choices)?;
+    candidate.apply(&mut ws)?;
+    assert!(!assets.join(&sole).exists());
+    assert_eq!(fs::read(assets.join(&both))?, shared);
+    assert_eq!(fs::read(assets.join(&reused))?, spare);
+    assert_eq!(fs::read(user)?, b"leave me");
+    assert!(store::registered(&ws, &reused)?);
+    assert!(
+        !ws.db
+            .prepare("SELECT 1 FROM anchors WHERE note='scratch'")?
+            .exists([])?
+    );
+    assert!(
+        !ws.db
+            .prepare("SELECT 1 FROM visits WHERE kind='page' AND subject='scratch'")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
+fn preview_requires_the_same_local_revision_target_and_selection() -> Checked<()> {
+    let root = tempdir()?;
+    let mut ws = local(&root)?;
+    let (base, mut remote) = Base::fork(&ws)?;
+    save(&mut remote, 1, "scratch", "云端更新", json!([]))?;
+    let choices = Choices::new();
+    let incoming = base.incoming(&ws, &remote)?;
+    let p = incoming.preview(&ws, Mode::Remote, &choices)?;
+    save(&mut ws, 2, "scratch", "检查期间手动保存", json!([]))?;
+    assert!(
+        incoming
+            .prepare(&ws, Mode::Remote, &choices, p["token"].as_str().unwrap())
+            .is_err()
+    );
+    let incoming = base.incoming(&ws, &remote)?;
+    let p = incoming.preview(&ws, Mode::Local, &choices)?;
+    assert!(
+        incoming
+            .prepare(&ws, Mode::Remote, &choices, p["token"].as_str().unwrap())
+            .is_err()
+    );
+    let incoming = base.incoming(&ws, &remote)?;
+    let p = incoming.preview(&ws, Mode::Remote, &choices)?;
+    ws.db.execute("UPDATE vault SET branch='different'", [])?;
+    assert!(
+        incoming
+            .prepare(&ws, Mode::Remote, &choices, p["token"].as_str().unwrap())
+            .is_err()
+    );
+    assert_eq!(store::document(&ws, "scratch")?.1, "检查期间手动保存");
+    assert_eq!(read_base(&ws.db)?.head, base.checkpoint.head);
+    Ok(())
+}
+
+#[test]
+fn merge_combines_independent_changes_but_only_the_remote_parent_is_confirmed() -> Checked<()> {
+    let root = tempdir()?;
+    let mut ws = local(&root)?;
+    let (base, mut remote) = Base::fork(&ws)?;
+    tree(
+        &mut ws,
+        1,
+        json!({"action":"rename","id":"scratch","title":"本机改页面名"}),
+    )?;
+    save(&mut ws, 2, "other", "本机改另一篇", json!([]))?;
+    save(&mut remote, 3, "scratch", "# 云端改的是正文标题", json!([]))?;
+    tree(
+        &mut remote,
+        4,
+        json!({"action":"create","parent":null,"title":"仅在云端新增"}),
+    )?;
+    let incoming = base.incoming(&ws, &remote)?;
+    assert!(incoming.default_mode() == Mode::Merge);
+    let choices = Choices::new();
+    let p = incoming.preview(&ws, Mode::Merge, &choices)?;
+    assert!(
+        p["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["title"] == "仅在云端新增" && item["removed"] == false),
+        "{p}"
+    );
+    let candidate = reviewed(&ws, incoming, Mode::Merge, &choices)?;
+    assert_eq!(store::document(&ws, "scratch")?.1, "");
+    candidate.apply(&mut ws)?;
+    let identity = ws.id.clone();
+    let path = ws.root.clone();
+    drop(ws);
+    let ws = Workspace::open(&path, None)?;
+    assert_eq!(ws.id, identity);
+    assert_eq!(store::document(&ws, "scratch")?.1, "# 云端改的是正文标题");
+    assert_eq!(store::document(&ws, "other")?.1, "本机改另一篇");
+    let pages = ws.pages()?;
+    assert_eq!(pages.len(), 3);
+    assert!(
+        pages
+            .iter()
+            .any(|p| p.id == "scratch" && p.title == "本机改页面名")
+    );
+    let parent = read_base(&ws.db)?;
+    assert_eq!(parent.head, "b".repeat(40));
+    assert_eq!(parent.content, archive::content(&remote.db)?);
+    assert_ne!(parent.content, archive::content(&ws.db)?);
+    Ok(())
+}
+
+fn point(ws: &mut Workspace, n: u128, name: &str, binding: Value) -> Checked<()> {
+    let version: i64 = ws
+        .db
+        .query_row("SELECT point_version FROM library", [], |r| r.get(0))?;
+    let request = json!({"library":ws.id,"action":"put","base":version,"name":name,
+        "id":id(n),"requestId":id(n+1000),"description":"","binding":binding});
+    let result = points::query(ws, "points.change", &request)?;
+    assert_eq!(result["id"], id(n), "{result}");
+    Ok(())
+}
+
+#[test]
+fn equal_revision_different_body_requires_a_choice_and_never_rebinds_by_line_number() -> Checked<()>
+{
+    let root = tempdir()?;
+    let mut ws = local(&root)?;
+    let (base, mut remote) = Base::fork(&ws)?;
+    save(&mut ws, 1, "scratch", "本机第一行", json!([]))?;
+    save(&mut remote, 2, "scratch", "云端第一行", json!([]))?;
+    let choices = Choices::new();
+    let incoming = base.incoming(&ws, &remote)?;
+    let body = incoming.diff(&ws, "page:scratch")?;
+    assert_eq!(body["local"], "本机第一行");
+    assert_eq!(body["remote"], "云端第一行");
+    let p = incoming.preview(&ws, Mode::Merge, &choices)?;
+    assert!(p["blocked"].is_string());
+    assert_eq!(p["changes"][0]["conflict"], true);
+    let remote_body = Choices::from([("page:scratch".to_owned(), merge::Side::Remote)]);
+    let p = incoming.preview(&ws, Mode::Merge, &remote_body)?;
+    assert!(p["blocked"].is_null());
+    assert_ne!(p["changes"][0]["result"], "双方一致");
+    point(
+        &mut ws,
+        10,
+        "本机知识",
+        json!({"note":"scratch","anchor":"a".repeat(32),"revision":2,
+        "kind":"range","start":0,"end":1}),
+    )?;
+    let incoming = base.incoming(&ws, &remote)?;
+    let p = incoming.preview(&ws, Mode::Merge, &remote_body)?;
+    assert!(p["blocked"].is_string(), "{p}");
+    // An explicit whole-cloud choice may discard a local-only point. Its
+    // receipt and anchor must disappear together, not attach to remote text.
+    let p = incoming.preview(&ws, Mode::Remote, &choices)?;
+    assert!(
+        p["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == format!("point:{}", id(10)) && v["removed"] == true)
+    );
+    reviewed(&ws, incoming, Mode::Remote, &choices)?.apply(&mut ws)?;
+    assert_eq!(store::document(&ws, "scratch")?, (3, "云端第一行".into()));
+    assert!(!ws.db.prepare("SELECT 1 FROM points UNION ALL SELECT 1 FROM point_operations UNION ALL SELECT 1 FROM anchors")?.exists([])?);
+    workspace::inspect(&ws.db)?;
+    Ok(())
+}
+
+#[test]
+fn individually_valid_edits_cannot_create_broken_dependencies_or_invalid_trees() -> Checked<()> {
+    for case in ["sibling", "point", "cycle", "link", "edit"] {
+        let root = tempdir()?;
+        let mut ws = local(&root)?;
+        let (base, mut remote) = Base::fork(&ws)?;
+        let mut choices = Choices::new();
+        match case {
+            "sibling" => {
+                tree(
+                    &mut ws,
+                    1,
+                    json!({"action":"rename","id":"scratch","title":"同名"}),
+                )?;
+                tree(
+                    &mut remote,
+                    2,
+                    json!({"action":"rename","id":"other","title":"同名"}),
+                )?;
+            }
+            "point" => {
+                point(&mut ws, 11, "同名", Value::Null)?;
+                point(&mut remote, 12, "同名", Value::Null)?;
+            }
+            "cycle" => {
+                tree(
+                    &mut ws,
+                    1,
+                    json!({"action":"move","id":"scratch","parent":"other","before":null}),
+                )?;
+                tree(
+                    &mut remote,
+                    2,
+                    json!({"action":"move","id":"other","parent":"scratch","before":null}),
+                )?;
+                choices.insert("page:other".into(), merge::Side::Remote);
+            }
+            "link" => {
+                save(&mut ws, 1, "scratch", "[依赖](other.md)", json!([]))?;
+                purge(&mut remote, "other")?;
+            }
+            _ => {
+                save(&mut ws, 1, "other", "保留这篇", json!([]))?;
+                purge(&mut remote, "other")?;
+            }
+        }
+        let before = archive::content(&ws.db)?;
+        let incoming = base.incoming(&ws, &remote)?;
+        let p = incoming.preview(&ws, Mode::Merge, &choices)?;
+        assert!(p["blocked"].is_string(), "{case}: {p}");
+        assert!(
+            incoming
+                .prepare(&ws, Mode::Merge, &choices, p["token"].as_str().unwrap())
+                .is_err()
+        );
+        assert_eq!(archive::content(&ws.db)?, before);
+        assert_eq!(read_base(&ws.db)?.head, base.checkpoint.head);
+    }
+    Ok(())
+}
+
+#[test]
+fn merged_points_do_not_add_the_same_visits_twice() -> Checked<()> {
+    let root = tempdir()?;
+    let mut ws = local(&root)?;
+    point(&mut ws, 10, "旧知识", Value::Null)?;
+    let before = archive::content(&ws.db)?;
+    discovery::visit(
+        &mut ws,
+        "visit",
+        &json!({"kind":"point","id":id(10),"source":id(80),"sequence":1,"elapsedMs":1200}),
+    )?;
+    assert_eq!(archive::content(&ws.db)?, before);
+    let (base, mut remote) = Base::fork(&ws)?;
+    save(&mut ws, 3, "other", "本机更新", json!([]))?;
+    point(&mut remote, 11, "新知识", Value::Null)?;
+    let preview = points::query(
+        &mut remote,
+        "points.preview",
+        &json!({"id":id(10),"target":id(11)}),
+    )?;
+    let command = json!({"action":"merge","library":remote.id,"base":preview["version"],
+        "id":id(10),"target":id(11),"requestId":id(30),"token":preview["token"]});
+    let receipt = points::query(&mut remote, "points.change", &command)?;
+    assert_eq!(receipt["id"], id(11), "{receipt}");
+    let incoming = base.incoming(&ws, &remote)?;
+    reviewed(&ws, incoming, Mode::Merge, &Choices::new())?.apply(&mut ws)?;
+    assert_eq!(points::resolve(&ws.db, &id(10))?, Some(id(11)));
+    let ms: i64 = ws.db.query_row(
+        "SELECT sum(duration_ms) FROM visits WHERE kind='point' AND subject=?",
+        [id(11)],
+        |r| r.get(0),
+    )?;
+    assert_eq!(ms, 1200);
+    Ok(())
+}
+
+#[test]
+fn independent_appends_survive_and_name_choices_do_not_discard_other_pages() -> Checked<()> {
+    for same_name in [false, true] {
+        let root = tempdir()?;
+        let mut ws = local(&root)?;
+        let (base, mut other) = Base::fork(&ws)?;
+        tree(
+            &mut ws,
+            1,
+            json!({"action":"create","parent":null,"title":"甲"}),
+        )?;
+        let name = if same_name { "甲" } else { "乙" };
+        tree(
+            &mut other,
+            2,
+            json!({"action":"create","parent":null,"title":name}),
+        )?;
+        save(&mut other, 3, "other", "应当保留的修改", json!([]))?;
+        let incoming = base.incoming(&ws, &other)?;
+        let mut choices = Choices::new();
+        if same_name {
+            let before = incoming.preview(&ws, Mode::Merge, &choices)?;
+            let conflict = before["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["conflict"] == true)
+                .unwrap();
+            choices.insert(conflict["id"].as_str().unwrap().into(), merge::Side::Local);
+        }
+        let p = incoming.preview(&ws, Mode::Merge, &choices)?;
+        assert!(p["blocked"].is_null(), "{p}");
+        let candidate =
+            incoming.prepare(&ws, Mode::Merge, &choices, p["token"].as_str().unwrap())?;
+        candidate.apply(&mut ws)?;
+        assert_eq!(ws.pages()?.len(), if same_name { 3 } else { 4 });
+        assert_eq!(store::document(&ws, "other")?.1, "应当保留的修改");
     }
     Ok(())
 }

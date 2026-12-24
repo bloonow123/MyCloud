@@ -30,7 +30,7 @@ function setup(t,handle) {
     assert.equal(cmd,'knowledge')
     if (op==='points.change') {
       writes.push(structuredClone(args))
-      assert.deepEqual(JSON.parse([...storage.values()][0]).command,args)
+      assert.deepEqual(JSON.parse(storage.get('mycloud:desktop:points:'+library)).command,args)
     }
     const data=await handle(op,args)
     return {library,...data}
@@ -50,8 +50,12 @@ test('desktop points: a lost merge receipt survives reopening without publishing
   const reopened=useDesktopPoints('home')
   assert.equal((await reopened.submit()).id,'to')
   assert.ok(reopened.byId.value.has('to'))
-  assert.equal(storage.size,0)
+  assert.equal(storage.has('mycloud:desktop:points:home'),false)
+  assert.equal(storage.get('mycloud:receipt:home:points'),writes[0].requestId)
   assert.equal(writes.length,1)
+  await reopened.submit(merge)
+  assert.equal(writes[1].release,writes[0].requestId)
+  assert.equal(storage.get('mycloud:receipt:home:points'),writes[0].requestId)
 })
 
 test('desktop points: lookup failure and absent receipt require a separate checked retry',async t=>{

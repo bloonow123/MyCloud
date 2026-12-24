@@ -75,18 +75,20 @@ struct Snapshot {
     detached: Vec<Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Command {
     library: String,
     request_id: String,
     base: i64,
     id: String,
+    #[serde(skip_serializing)]
+    release: Option<String>,
     #[serde(flatten)]
     action: Action,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Action {
     Put {
@@ -466,6 +468,7 @@ fn preview(ws: &Workspace, id: &str, target: &str) -> Checked<Value> {
     if id == target || !request_valid(id) || !request_valid(target) {
         return Err("请选择不同的知识点合并".into());
     }
+    references::verify_projection(&ws.db)?;
     let list = load(ws)?;
     let old = list
         .points
@@ -560,11 +563,17 @@ fn apply(ws: &Workspace, request: &Command, hash: &str) -> Checked<Value> {
         "INSERT INTO point_operations(request,fingerprint,action,point,version) VALUES(?,?,?,?,?)",
         params![request.request_id, hash, action, point, version],
     )?;
+    if let Some(release) = &request.release {
+        db.execute(
+            "DELETE FROM point_operations WHERE request=? AND version<=?",
+            params![release, request.base],
+        )?;
+    }
     Ok(json!({"id":point,"requestId":request.request_id,"version":version,"action":action}))
 }
 
 fn receipt(db: &Connection, request: &Command, hash: &str) -> Checked<Option<Value>> {
-    if db.prepare("SELECT 1 FROM operations WHERE request=?1 UNION ALL SELECT 1 FROM tree_operations WHERE request=?1")?
+    if db.prepare("SELECT 1 FROM note_operations WHERE request=?1 UNION ALL SELECT 1 FROM tree_operations WHERE request=?1")?
         .exists([&request.request_id])? {
         return Err("此标识已用于笔记或页面树变更".into());
     }
@@ -611,11 +620,14 @@ fn change(ws: &Workspace, args: &Value, lookup: bool) -> Checked<Value> {
     {
         return Err("知识库、知识点或操作标识无效".into());
     }
-    let hash = digest(&serde_json::to_vec(args)?);
+    let hash = digest(&serde_json::to_vec(&request)?);
     if let Some(found) = receipt(&ws.db, &request, &hash)? {
         return Ok(found);
     }
     if lookup {
+        if version(&ws.db)? != request.base {
+            return Err("查无凭据且知识点版本已变化，请核对，不能重试".into());
+        }
         return Ok(json!({"found":false}));
     }
     let tx = ws.db.unchecked_transaction()?;

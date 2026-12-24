@@ -1,4 +1,5 @@
 import { computed, ref, shallowRef } from 'vue'
+import { acknowledge, previousReceipt } from './receipts.ts'
 import { desktopCall } from './api.ts'
 import type { KnowledgePoint, PointChange, Link } from '../points'
 
@@ -65,7 +66,7 @@ export function useDesktopPoints(library:string) {
     retry.value=false
     try {
       if (change) {
-        const command={...change,base,library,requestId:crypto.randomUUID()}
+        const command={...change,base,library,requestId:crypto.randomUUID(),...previousReceipt(library,'points')}
         const record={command,digest:await checksum(command)}
         try {
           if (localStorage.getItem(key)!==null) throw new Error()
@@ -100,6 +101,7 @@ export function useDesktopPoints(library:string) {
       await refresh()
       if (version.value<receipt.version) throw new Error('变更已确认，请重新读取云图。')
       finish()
+      acknowledge(library,'points',receipt.requestId)
       return {id,command}
     } catch(error) {
       if (!pending.value) throw error

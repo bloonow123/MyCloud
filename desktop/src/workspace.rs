@@ -1,7 +1,5 @@
 //! A workspace owns the writer lock for the lifetime of its SQLite connection.
-use crate::files::{
-    Checked, check_dirs, checked, create, publish_new, sync_dir, valid_id, valid_image_name,
-};
+use crate::files::{Checked, check_dirs, checked, create, publish_new, sync_dir};
 use crate::store;
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -13,11 +11,12 @@ use std::{
 const DB: &str = "mycloud.sqlite3";
 const LOCK: &str = ".writer";
 const APPLICATION: i64 = 0x4d434c44; // MCLD, distinct from the Web and D1 libraries.
-pub(crate) const VERSION: i64 = 9;
+pub(crate) const VERSION: i64 = 10;
 
 const SCHEMA: &str = "
     CREATE TABLE library(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL,
+        note_count INTEGER NOT NULL DEFAULT 0 CHECK(note_count>=0),
         tree_version INTEGER NOT NULL DEFAULT 1 CHECK(tree_version>0),
         point_version INTEGER NOT NULL DEFAULT 1 CHECK(point_version>0),
         tree_floor INTEGER NOT NULL DEFAULT 1 CHECK(tree_floor>0 AND tree_floor<=tree_version),
@@ -35,7 +34,7 @@ const SCHEMA: &str = "
     CREATE UNIQUE INDEX sibling_titles ON notes(ifnull(parent,''),title) WHERE deleted_at IS NULL;
     CREATE TABLE assets(name TEXT PRIMARY KEY NOT NULL, pending TEXT);
     CREATE INDEX publishing_images ON assets(pending) WHERE pending IS NOT NULL;
-    CREATE TABLE operations(
+    CREATE TABLE note_operations(
         request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
         note TEXT NOT NULL REFERENCES notes(id), revision INTEGER NOT NULL CHECK(revision>0)
     );";
@@ -54,6 +53,7 @@ pub(crate) fn empty_schema(tx: &rusqlite::Transaction<'_>) -> Checked<()> {
 
 pub(crate) struct Workspace {
     pub index: crate::discovery::Index,
+    pub visit_sequences: std::collections::HashMap<String, i64>,
     pub root: PathBuf,
     pub db: Connection,
     pub id: String,
@@ -63,12 +63,18 @@ pub(crate) struct Workspace {
 
 // A renamed directory may still contain valid-looking files, while SQLite
 // and the lock handle continue referring to the originals.
-type FileKey = (u64, u64);
+pub(crate) type FileKey = (u64, u64);
 
-fn file_key(path: &Path) -> Checked<FileKey> {
+pub(crate) fn file_key(path: &Path) -> Checked<FileKey> {
     #[cfg(windows)]
     {
-        let info = winapi_util::file::information(&File::open(path)?)?;
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS lets CreateFile open a directory for metadata too.
+        let file = File::options()
+            .read(true)
+            .custom_flags(0x02000000)
+            .open(path)?;
+        let info = winapi_util::file::information(&file)?;
         Ok((info.volume_serial_number(), info.file_index()))
     }
     #[cfg(unix)]
@@ -133,7 +139,7 @@ fn connect(path: &Path) -> Checked<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL")?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL")?;
     if db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))? != "delete" {
         return Err("工作区必须使用 SQLite 回滚日志".into());
     }
@@ -162,6 +168,9 @@ fn open_database(path: &Path) -> Checked<(Connection, String)> {
     )?;
     let db = connect(path)?;
     let id = inspect(&db)?;
+    if id == crate::archive::PORTABLE_ID {
+        return Err("这是存档副本，请先恢复到新目录或下载并接入".into());
+    }
     Ok((db, id))
 }
 
@@ -189,7 +198,7 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
     }
     db.prepare("SELECT id,title,revision,digest,content FROM notes LIMIT 0")?;
     db.prepare("SELECT name,pending FROM assets LIMIT 0")?;
-    db.prepare("SELECT request,fingerprint,note,revision FROM operations LIMIT 0")?;
+    db.prepare("SELECT request,fingerprint,note,revision FROM note_operations LIMIT 0")?;
     db.prepare(
         "SELECT request,fingerprint,action,note,tree_version,pending FROM tree_operations LIMIT 0",
     )?;
@@ -202,7 +211,6 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
     {
         return Err("删除凭据索引不完整".into());
     }
-    // Only a pristine tree may have neither pages nor purge records.
     // A parent reference can exist and still be part of a disconnected cycle.
     let valid: bool = db.query_row(
         "WITH RECURSIVE active AS (SELECT id,parent,position FROM notes WHERE deleted_at IS NULL),
@@ -211,10 +219,10 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
            UNION ALL SELECT n.id FROM active n JOIN reachable r ON n.parent=r.id
          )
          SELECT (SELECT count(*) FROM reachable)=(SELECT count(*) FROM active)
-            AND (tree_version=1 OR EXISTS(SELECT 1 FROM notes) OR EXISTS(SELECT 1 FROM purged_notes))
+            AND note_count=(SELECT count(*) FROM notes)
            AND NOT EXISTS (SELECT 1 FROM active GROUP BY parent
              HAVING min(position)<>1 OR max(position)<>count(*) OR count(DISTINCT position)<>count(*))
-           AND NOT EXISTS (SELECT 1 FROM operations JOIN tree_operations USING(request))
+           AND NOT EXISTS (SELECT 1 FROM note_operations JOIN tree_operations USING(request))
            AND tree_version=max(tree_floor,coalesce((SELECT max(tree_version) FROM tree_operations WHERE pending IS NULL),1))
            AND NOT (EXISTS(SELECT 1 FROM assets WHERE pending IS NOT NULL)
                     AND EXISTS(SELECT 1 FROM tree_operations WHERE pending IS NOT NULL))
@@ -227,7 +235,7 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
     }
     let consistent: bool = db.query_row(
         "SELECT point_version=max(point_floor,coalesce((SELECT max(version) FROM point_operations),1))
-         AND NOT EXISTS (SELECT 1 FROM point_operations JOIN operations USING(request))
+         AND NOT EXISTS (SELECT 1 FROM point_operations JOIN note_operations USING(request))
          AND NOT EXISTS (SELECT 1 FROM point_operations JOIN tree_operations USING(request))
          FROM library WHERE singleton=1",
         [],
@@ -262,24 +270,6 @@ pub(crate) fn inspect(db: &Connection) -> Checked<String> {
         .exists([])?
     {
         return Err("本机接收记录不完整或与未决操作冲突".into());
-    }
-    if db
-        .prepare("SELECT 1 FROM notes JOIN purged_notes USING(id) LIMIT 1")?
-        .exists([])?
-    {
-        return Err("已彻底删除记录与现存页面冲突".into());
-    }
-    let mut purged = db.prepare("SELECT id,purged_at FROM purged_notes")?;
-    for note in purged.query_map([], |r| r.get::<_, String>(0))? {
-        if !valid_id(&note?) {
-            return Err("已彻底删除的页面标识无效".into());
-        }
-    }
-    let mut assets = db.prepare("SELECT name FROM purged_assets")?;
-    for name in assets.query_map([], |r| r.get::<_, String>(0))? {
-        if !valid_image_name(&name?) {
-            return Err("已彻底删除的图片标识无效".into());
-        }
     }
     Ok(id)
 }
@@ -329,6 +319,7 @@ impl Workspace {
         }
         let mut workspace = Self {
             index: Default::default(),
+            visit_sequences: Default::default(),
             root: root.to_owned(),
             db,
             id,
@@ -341,7 +332,7 @@ impl Workspace {
     }
 
     pub fn check(&self) -> Checked<()> {
-        // Check the asset directory after the database header. A pre-v9
+        // Check the asset directory after the database header. A pre-v10
         // workspace must be refused by version, never given a new directory.
         let assets = self.root.join("assets");
         check_dirs(&assets)?;
@@ -421,7 +412,21 @@ mod tests {
             VERSION
         );
         assert!(reopened.pages()?.is_empty());
-        assert!(!crate::references::stale(&reopened.db)?);
+        let tables: i64 = reopened.db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(tables, 12);
+        let lineage: String = reopened
+            .db
+            .query_row("SELECT lineage FROM vault", [], |r| r.get(0))?;
+        assert_ne!(lineage, id);
+        assert!(
+            reopened
+                .db
+                .query_row("PRAGMA secure_delete", [], |r| r.get::<_, bool>(0))?
+        );
         Ok(())
     }
 
@@ -450,7 +455,12 @@ mod tests {
         fs::create_dir(&root)?;
         drop(Workspace::create(&root)?);
         let path = root.join(DB);
-        for (app, version) in [(APPLICATION, VERSION + 1), (0x4d434431, 1), (0x4d59434c, 1)] {
+        for (app, version) in [
+            (APPLICATION, 9),
+            (APPLICATION, VERSION + 1),
+            (0x4d434431, 1),
+            (0x4d59434c, 1),
+        ] {
             let db = connect(&path)?;
             db.pragma_update(None, "application_id", app)?;
             db.pragma_update(None, "user_version", version)?;
@@ -460,6 +470,20 @@ mod tests {
             assert_eq!(fs::read(&path)?, before);
             assert!(!dir.path().join("library.backups").exists());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unrestored_snapshot_cannot_become_an_active_library() -> Checked<()> {
+        let dir = tempdir()?;
+        let ws = Workspace::create(dir.path())?;
+        ws.db
+            .execute("UPDATE library SET id=?", [crate::archive::PORTABLE_ID])?;
+        drop(ws);
+        let path = dir.path().join(DB);
+        let before = fs::read(&path)?;
+        assert!(Workspace::open(dir.path(), None).is_err());
+        assert_eq!(fs::read(&path)?, before);
         Ok(())
     }
 
@@ -475,19 +499,6 @@ mod tests {
         let previous = fs::read(&path)?;
         assert!(Workspace::open(root, None).is_err());
         assert_eq!(fs::read(path)?, previous);
-        Ok(())
-    }
-
-    #[test]
-    fn malformed_purge_evidence_is_rejected_on_open() -> Checked<()> {
-        let dir = tempdir()?;
-        let ws = Workspace::create(dir.path())?;
-        ws.db.execute_batch(
-            "INSERT INTO purged_notes VALUES('gone','removed');
-             INSERT INTO purged_assets VALUES('gone','../scratch.md');",
-        )?;
-        drop(ws);
-        assert!(Workspace::open(dir.path(), None).is_err());
         Ok(())
     }
 }

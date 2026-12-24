@@ -9,7 +9,7 @@ test('desktop: narrow writing, stable paper, keyboard source selection and retur
   await p.getByRole('button',{name:'本机备份',pressed:true}).waitFor()
   await p.keyboard.press('Escape')
   await click('从 GitHub 接入')
-  await p.getByRole('button',{name:'GitHub 同步',pressed:true}).waitFor()
+  await p.getByRole('button',{name:'云端同步',pressed:true}).waitFor()
   await p.keyboard.press('Escape')
   await click('打开知识库')
   await click('展开：甲')
@@ -958,4 +958,126 @@ test('desktop: trace revalidates the exact citation and opens the source line, n
   await click('查看知识点：论点')
   await p.getByRole('button',{name:'第 3 行 · 嵌入'}).click()
   await p.locator('.stat').filter({hasText:'第 3 行'}).waitFor()
+})
+
+test('desktop: local backup selection, retention, validation and deletion stay scoped to the current library',async t=>{
+  const {p,click}=await workspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__,invoke=ipc.invoke
+    const status={enabled:false,automatic:false,backupMinutes:30,keepAuto:5,keepSync:3,cleanup:false,upload:'exit',uploadMinutes:60}
+    const backups=['manual','sync'].map((kind,i)=>({id:String(i),kind,time:'备份'+i,pages:2,assets:3,bytes:1024}))
+    window.requested=[]
+    ipc.invoke=(cmd,args)=>{
+      if(cmd!=='vault') return invoke(cmd,args)
+      const req=args.request
+      window.requested.push(req)
+      if(req.action==='settings') Object.assign(status,req)
+      if(req.action==='automatic') status.automatic=req.enabled
+      if(req.action==='backups') return {backups}
+      if(req.action==='removeBackups') return {backups:backups.filter(b=>!req.ids.includes(b.id)),message:'删除完成'}
+      return {status:{...status},message:req.action==='verify'?'核验成功':''}
+    }
+  })
+  await click('打开知识库')
+  await click('备份与同步')
+  await p.getByText('备份间隔与清理策略').click()
+  await p.getByRole('checkbox',{name:'自动清理'}).check()
+  await p.getByLabel('自动备份保留份数').fill('0')
+  await click('应用策略')
+  assert.equal(await p.evaluate(()=>window.requested.length),1)
+  await p.getByLabel('自动备份保留份数').fill('6')
+  await click('应用策略')
+  assert.deepEqual(await p.evaluate(()=>window.requested.at(-1)),{
+    action:'settings',library:'test',backupMinutes:30,keepAuto:6,keepSync:3,cleanup:true,upload:'exit',uploadMinutes:60,
+  })
+  await p.getByRole('checkbox',{name:'自动备份'}).check()
+  await p.getByText(/开库及每 30 分钟/).waitFor()
+  await click('管理本机备份')
+  await click('核验 备份0')
+  await p.getByText('核验成功',{exact:true}).waitFor()
+  await p.getByRole('checkbox',{name:'选择 备份1'}).check()
+  await click('删除所选')
+  await p.getByText(/永久删除 1 份 · 1.0 KiB/).waitFor()
+  await click('取消')
+  assert.equal(await p.evaluate(()=>window.requested.at(-1).action),'verify')
+  await click('删除所选')
+  await click('确认删除')
+  await p.getByText('删除完成',{exact:true}).waitFor()
+  assert.deepEqual(await p.evaluate(()=>window.requested.at(-1)),{action:'removeBackups',library:'test',ids:['1']})
+  assert.equal(await p.getByRole('checkbox',{name:'选择 备份1'}).count(),0)
+  await click('恢复 备份0')
+  assert.deepEqual(await p.evaluate(()=>window.requested.at(-1)),{action:'restore',library:'test',backupId:'0'})
+})
+
+test('desktop: open never overwrites, review compares Markdown and only the approved proposal is submitted',async t=>{
+  const {p,click}=await workspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__,invoke=ipc.invoke
+    const status={enabled:true,base:'A',automatic:false,repo:'example/notes',branch:'data',upload:'exit'}
+    const change={id:'page:a',title:'数学 / 极限',local:'修改正文',remote:'修改正文',removed:false,body:true,conflict:true,result:'待选择'}
+    const preview={token:'first',device:'公司电脑',diverged:true,changes:[change],blocked:'请先选择'}
+    window.requested=[]
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd!=='vault') return invoke(cmd,args)
+      const req=args.request
+      window.requested.push(req)
+      if(req.action==='check') return {status,incoming:'B',preview}
+      if(req.action==='diff') return {diff:{local:'公共段落\n本机修改',remote:'公共段落\n云端修改'}}
+      if(req.action==='preview') return {preview:{...preview,token:'approved',blocked:null,changes:[{...change,result:'采用云端，舍弃本机变化'}]}}
+      if(req.action==='apply') return {status:{...status,base:'B'},library:await invoke('select_library',{action:'open'})}
+      return {status}
+    }
+  })
+  await click('打开知识库')
+  await click('查看差异')
+  const modal=p.getByRole('dialog',{name:'备份与同步'})
+  await modal.getByText(/公司电脑/).waitFor()
+  assert.deepEqual(await p.evaluate(()=>window.requested.map(r=>r.action)),['status','check'])
+  await click('对照正文')
+  await modal.getByText(/云端修改/).waitFor()
+  assert.equal(await modal.getByText(/公共段落/).count(),0)
+  await click('查看完整正文')
+  assert.equal(await modal.getByLabel('本机正文',{exact:true}).inputValue(),'公共段落\n本机修改')
+  await modal.getByRole('button',{name:'稍后处理'}).click()
+  await click('备份与同步')
+  assert.equal(await modal.getByRole('button',{name:'核对结果'}).isDisabled(),true)
+  await click('保留云端')
+  await modal.getByText(/舍弃本机变化/).waitFor()
+  await click('核对结果')
+  assert.equal(await p.evaluate(()=>window.requested.at(-1).action),'preview')
+  await click('确认合并')
+  await modal.waitFor({state:'hidden'})
+  assert.deepEqual(await p.evaluate(()=>window.requested.at(-1)),{
+    action:'apply',commit:'B',token:'approved',mode:'merge',choices:{'page:a':'remote'},library:'test',
+  })
+})
+
+test('desktop: switching can stop waiting on a network check without disabling local library selection',async t=>{
+  const {p,click}=await workspace(t)
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__,invoke=ipc.invoke
+    const status={enabled:true,automatic:false,base:'A',upload:'exit'}
+    ipc.invoke=async(cmd,args)=>{
+      if(cmd==='vault' && args.request.action==='status') {
+        if(args.request.library==='test') return {status}
+        window.newSettings=true
+        return {status:{enabled:false,automatic:false}}
+      }
+      if(cmd==='vault' && args.request.action==='check') {
+        return new Promise(resolve=>{window.release=()=>resolve({status,incoming:'B'})})
+      }
+      if(cmd==='select_library' && args.action==='create') return {id:'other',name:'新库',pages:[],treeVersion:1}
+      if(cmd==='knowledge' && args.library==='other') return {library:'other',version:1,points:[],redirects:{},detached:[]}
+      return invoke(cmd,args)
+    }
+  })
+  await click('打开知识库')
+  await p.getByLabel('查看整库同步状态').filter({hasText:'检查云端'}).waitFor()
+  await p.getByRole('button',{name:/切换知识库/}).click()
+  await click('直接切换')
+  await click('新建知识库')
+  await p.getByRole('button',{name:'新建第一个页面'}).waitFor()
+  await p.evaluate(()=>window.release())
+  await p.waitForFunction(()=>window.newSettings)
+  assert.equal(await p.getByText(/云端有变更/).count(),0)
 })
