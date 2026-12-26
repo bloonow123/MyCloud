@@ -7,7 +7,3 @@ desktop/target/
 desktop/gen/
 frontend/node_modules/
 frontend/test-results/
-.cloud/
-.cloud-demo/
-.cloud-trial/
-.cloud-write.lock

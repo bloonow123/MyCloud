@@ -445,7 +445,7 @@ function buffered(state: EditorState, { from, to }: Span) {
 }
 
 
-// Only coalesce in-flight reads for this editor, never keep image bytes in a draft.
+// Coalesce concurrent reads only. A subsequent read must see changed image bytes.
 function coalescingReader(read:ImageReader):ImageReader {
   const pending=new Map<string,Promise<string>>()
   return url=>{

@@ -504,10 +504,10 @@ button.islands:not(:disabled):hover { background-color:#cbe7dc; color:#0d584f; b
 .desktop aside :deep(nav) { flex:0 1 auto; min-height:65px; max-height:none; margin:0 }
 .desktop aside:has(.outline-toggle[aria-expanded=true]) :deep(nav) { max-height:40vh }
 .desktop aside :deep(.node) { height:32px; color:var(--ink) }
-.desktop aside :deep(.node.current),.tab.chosen,.entry[aria-pressed=true] {
+.desktop aside :deep(.node.current),.tab.chosen {
   background:var(--pale); color:var(--accent); font-weight:600;
 }
-.desktop aside :deep(.node:not(.current):is(:hover,.opened)) { background:#e3ede7 }
+.desktop aside :deep(.node:not(.current):hover) { background:#e3ede7 }
 .desktop aside :deep(.page-link svg) { width:15px; color:var(--muted) }
 .outline-toggle { justify-content:space-between; margin-top:7px }
 .outline { flex:0 1 auto; min-height:29px; max-height:22vh; margin:0 2px 0 10px }
@@ -517,7 +517,6 @@ button.islands:not(:disabled):hover { background-color:#cbe7dc; color:#0d584f; b
 .page-points button i { flex:none; width:8px; height:8px; border-radius:50%; opacity:.8 }
 .page-points button span { color:inherit; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .page-points small { margin-left:auto; font-size:11px; font-variant-numeric:tabular-nums }
-.no-points { display:block; padding:5px 10px }
 .mountains {
   flex:1 3 114px; min-height:62px; max-height:155px;
   margin:auto -14px 0; pointer-events:none;
@@ -529,7 +528,6 @@ button.islands:not(:disabled):hover { background-color:#cbe7dc; color:#0d584f; b
 .shelf .settings { margin-left:auto }
 .device { justify-content:flex-start; gap:8px; color:var(--muted); flex:none; padding-inline:8px; height:32px }
 .device span { text-align:left; overflow:hidden; text-overflow:ellipsis; flex:1 }
-.device small { color:var(--accent); font-size:12px }
 .device svg,.shelf svg { width:16px }
 @media (max-height:680px) {
   .brand { height:48px }

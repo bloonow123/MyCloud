@@ -1,4 +1,4 @@
-import { EditorState, StateEffect, StateField, type Text } from '@codemirror/state'
+import { StateEffect, StateField, type Text } from '@codemirror/state'
 import { EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view'
 import { ensureSyntaxTree } from '@codemirror/language'
 import { isolateHistory } from '@codemirror/commands'

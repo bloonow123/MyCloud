@@ -62,8 +62,6 @@ header>.icon svg { width:19px; height:19px }
 .tab .close-tab svg { width:14px }
 header>.icon { flex:none }
 .new-page { margin-left:-10px }
-.editors .lookup-match { background:#ffe298; box-shadow:0 0 0 2px #ffe298; border-radius:2px }
-
 .actions { gap:14px; margin-left:auto }
 .modes { background:#f1f3f7; border-radius:8px; padding:3px; gap:1px }
 .modes button { color:#646f84; font-size:13px; height:28px; padding:0 11px; gap:6px }
@@ -125,10 +123,6 @@ footer { padding:0 18px 0 26px; border-top:1px solid var(--line); font-size:12px
   font-variant-numeric:tabular-nums; color:#69768c; height:39px; gap:20px }
 footer .status { gap:7px }
 footer .status svg { width:15px; height:15px; color:#46866f }
-.link-list { max-height:46vh; overflow:auto }
-.link-list>* { width:100%; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px }
-.link-list span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.link-list small { flex:none; color:var(--muted); font-size:12px }
 i { width:6px; height:6px; background:#dc952a; border-radius:50%; display:inline-block }
 .stat { margin-left:auto }
 .empty { position:absolute; inset:0; display:grid; place-content:center; background:#ffffffea }
