@@ -27,9 +27,8 @@ button.primary:hover:not(:disabled),button.save:hover:not(:disabled) { backgroun
 .editors .cm-scroller { color:var(--ink) }
 .editors .cm-content ::selection,.editors .cm-content::selection { background:#c8e9df }
 .editors .cm-live .mc-strong { color:#174e45 }
-.editors .cm-live .mc-link[data-page-id],.editors .mc-embed-node summary button { color:var(--mc-citation) }
-.editors .mc-embed-node { background:var(--mc-paper); border-color:var(--line); border-left-color:var(--mc-citation) }
-.editors .mc-embed-node summary,.editors .cm-live .mc-table th,
+.editors .cm-live .mc-link[data-url] { color:var(--mc-citation) }
+.editors .cm-live .mc-table th,
 .editors .cm-live .cm-line.mc-code,.editors .cm-live .mc-inline-code { background:#eef3ef }
 .editors .cm-live .cm-line.mc-quote { border-color:#71a696; background:var(--sidebar); color:#405a54 }
 .editors .cm-panels { background:var(--sidebar); color:var(--ink) }

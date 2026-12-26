@@ -7,7 +7,7 @@ export type Connection = {
   from:string; to:string; fromName:string; toName:string; items:Citation[]
 }
 
-// Group on stable identities, not titles. Keep the source of each occurrence
+// Group on the full addresses, not titles. Keep the source of each occurrence
 // so zooming out and back never turns an aggregate into a synthetic citation.
 export function connections(layout:Layout, layer:Layer) {
   const areas = layer==='region' ? layout.regions : layer==='group' ? layout.groups : []
@@ -20,7 +20,7 @@ export function connections(layout:Layout, layer:Layer) {
       if (!target || source===link.target) continue
       const from = layer==='region' ? (dot.region ?? source) : layer==='group' ? (dot.group ?? source) : source
       const to = layer==='region' ? (target.region ?? link.target) : layer==='group' ? (target.group ?? link.target) : link.target
-      const key = from+':'+to
+      const key = JSON.stringify([from,to])
       let edge = pairs.get(key)
       if (!edge) {
         edge = {from,to,fromName:labels.get(from) ?? dot.point.name,toName:labels.get(to) ?? target.point.name,items:[]}

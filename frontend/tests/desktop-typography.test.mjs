@@ -1,35 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { workspace } from './desktop-browser.mjs'
+import { writing as fixture, content as editorContent } from './editor-browser.mjs'
 
 const key='mycloud:desktop:typography'
 const note='第一段\n\n\n\n第二段\n\n~~~js\nconst x = 42\n~~~'
 
 async function writing(t) {
-  const {p,click}=await workspace(t)
-  const content=p.locator('.cm-content:visible')
+  const {p,click,saved,reload}=await fixture(t,{text:note},{text:note},{width:820,height:540})
   const dialog=p.getByRole('dialog',{name:'排版设置'})
   const number=(name,value)=>dialog.getByRole('spinbutton',{name,exact:true}).fill(String(value))
-  const writes=[]
-  t.after(()=>assert.deepEqual(writes,[]))
-  await p.exposeFunction('unexpectedWrite',cmd=>writes.push(cmd))
-  async function open() {
-    await p.evaluate(text=>{
-      const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
-      ipc.invoke=async(cmd,args)=>{
-        if(cmd==='list_fonts') return ['Consolas','Microsoft YaHei','SimSun']
-        if(cmd==='read_note') return {id:args.id,text,revision:1,assets:[]}
-        if(cmd==='save_note'||cmd==='change_tree'||(cmd==='vault' && args.request.action!=='status')) {
-          await window.unexpectedWrite(cmd)
-        }
-        return invoke(cmd,args)
-      }
-    },note)
-    await click('打开知识库')
-    await content.waitFor()
-  }
-  await open()
-  return {p,click,content,dialog,number,reload:async()=>{await p.reload();await open()}}
+  t.after(()=>assert.deepEqual(saved,[]))
+  return {p,click,content:editorContent(p),dialog,number,reload}
 }
 
 const typography=locator=>locator.evaluate(el=>{
@@ -56,16 +37,14 @@ test('desktop typography: live preview and Escape preserve pending edits, select
   assert.equal(await p.evaluate(()=>getSelection().toString()),'第')
   await p.keyboard.press('Control+z')
   assert.equal(await first.innerText(),'第一段')
-  await p.locator('.status').filter({hasText:'已保存到本机'}).waitFor()
+  await p.locator('.status').filter({hasText:'已保存'}).waitFor()
 })
 
 test('desktop typography: local preferences survive hidden tabs and reload without changing paragraph navigation',async t=>{
   const {p,click,content,dialog,number,reload}=await writing(t)
   await p.setViewportSize({width:1360,height:860})
-  await click('展开：甲')
-  await click('乙')
+  await p.getByRole('tab',{name:'乙'}).click()
   await p.getByRole('tab',{name:'乙',selected:true}).waitFor()
-  await click('收起侧栏')
   await content.press('Control+,')
   await dialog.getByRole('combobox',{name:'正文字体'}).selectOption('SimSun')
   await number('正文字号',20)

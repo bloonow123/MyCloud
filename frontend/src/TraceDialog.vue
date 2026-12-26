@@ -1,46 +1,43 @@
 <script setup lang="ts">
-import { computed, nextTick, onDeactivated, ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { ArrowRight, BookOpen, X } from '@lucide/vue'
-import { bindingLabel, type KnowledgePoint } from './points'
+import { isLit, type KnowledgePoint } from './points'
 import type { Citation, Connection } from './citations'
 
 const props = defineProps<{byId:ReadonlyMap<string,KnowledgePoint>}>()
-const emit = defineEmits<{active:[value:boolean]; select:[id:string]; read:[citation:Citation]}>()
+const emit = defineEmits<{select:[id:string]; read:[citation:Citation]}>()
 const modal = ref<HTMLDialogElement>()
 const entries = shallowRef<Connection[]>([])
 const search = ref('')
 const limit = ref(40)
 const rows = computed(()=>{
-  const q=search.value.trim().toLowerCase()
+  const q=search.value
   const results=[]
   for (const edge of entries.value) {
     for (const item of edge.items) {
       const source=props.byId.get(item.from), target=props.byId.get(item.link.target)
-      if (!source || !target) continue
-      if (q && ![source.name,target.name,edge.fromName,edge.toName]
-          .some(s=>s.toLowerCase().includes(q))) continue
-      const binding=source.binding
-      results.push({edge,item,source,target,binding})
+      if (!source || !target || !isLit(source) || !isLit(target)) continue
+      if (q && ![source.name,source.path,target.name,target.path,edge.fromName,edge.toName]
+          .some(s=>s.includes(q))) continue
+      results.push({edge,item,source,target})
     }
   }
   return results
 })
 
-async function open(edges:Connection[]) {
+function open(edges:Connection[]) {
   entries.value=edges
   search.value=''
   limit.value=40
-  emit('active',true)
-  await nextTick()
   modal.value?.showModal()
 }
 defineExpose({open})
 function close() {
   modal.value?.close()
   entries.value=[]
-  emit('active',false)
 }
-onDeactivated(close)
+// Rows contain line numbers from the previous index version. Never reuse them.
+watch(()=>props.byId,()=>{if (modal.value?.open) close()})
 </script>
 
 <template>
@@ -48,18 +45,17 @@ onDeactivated(close)
     <div class="card">
       <button class="icon close" aria-label="关闭引用清单" @click="close"><X/></button>
       <h2>引用清单 <span>{{ rows.length }} 处</span></h2>
-      <input v-model="search" type="search" aria-label="筛选引用" placeholder="查找领域或知识点" @input="limit=40">
+      <input v-model="search" type="search" aria-label="筛选引用" placeholder="筛选清单中的名称或路径" @input="limit=40">
       <div class="results">
         <p v-if="!rows.length">没有匹配的引用。</p>
-        <article v-for="({edge,item,source,target,binding},i) in rows.slice(0,limit)" :key="i">
+        <article v-for="({edge,item,source,target},i) in rows.slice(0,limit)" :key="i">
           <small v-if="!i || edge!==rows[i-1].edge">{{ edge.fromName }} → {{ edge.toName }} · {{ edge.items.length }} 处</small>
           <div class="relation">
-            <button @click="close();emit('select',source.id)">{{ source.name }}</button>
-            <ArrowRight/><button @click="close();emit('select',target.id)">{{ target.name }}</button>
+            <button :title="source.path" @click="close();emit('select',source.id)">{{ source.name }}</button>
+            <ArrowRight/><button :title="target.path" @click="close();emit('select',target.id)">{{ target.name }}</button>
           </div>
-          <p>{{ item.link.embed?'嵌入':'引用' }} · 第 {{ item.link.line+1 }} 行</p>
-          <button v-if="binding?.state==='ok'" class="read" @click="close();emit('read',item)"><BookOpen/>打开出处：{{ bindingLabel(binding) }}</button>
-          <span v-else>未绑定有效原文</span>
+          <p>目标：{{ target.path }}</p>
+          <button class="read" @click="close();emit('read',item)"><BookOpen/>打开出处：{{ source.path }} · 第 {{ item.link.line }} 行</button>
         </article>
         <button v-if="rows.length>limit" @click="limit+=40">显示更多引用</button>
       </div>

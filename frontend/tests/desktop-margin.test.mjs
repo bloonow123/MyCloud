@@ -1,106 +1,29 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { workspace } from './desktop-browser.mjs'
+import { writing, content, dirty } from './editor-browser.mjs'
 
-test('desktop: a blank library waits for the first explicit page creation',async t=>{
-  const {p,click}=await workspace(t)
-  await p.evaluate(()=>{
-    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
-    const pages=[], library='test'
-    window.calls=[]
-    ipc.invoke=async(cmd,args)=>{
-      if(cmd==='select_library'){
-        window.calls.push(args.action)
-        return {id:library,name:'空库',treeVersion:1,pages:[]}
-      }
-      if(cmd==='change_tree'){
-        const {action,title,parent,requestId,base}=args.request
-        window.calls.push([action,title,parent])
-        pages.push({id:'first',title,parent,position:1,revision:1})
-        return {library,action,requestId,id:'first',treeVersion:base+1}
-      }
-      if(cmd==='read_tree') return {library,treeVersion:1+pages.length,notes:[...pages]}
-      if(cmd==='read_note'){
-        window.calls.push(args.id)
-        return {id:args.id,revision:1,text:'',assets:[]}
-      }
-      if(cmd==='knowledge' && args.op==='points.list') return {library,version:1,points:[],redirects:{},detached:[]}
-      return invoke(cmd,args)
-    }
-  })
-  assert.equal(await p.getByRole('button',{name:/示例/}).count(),0)
-  await click('新建知识库')
-  const first=p.getByRole('button',{name:'新建第一个页面'})
-  await first.waitFor()
-  assert.equal(await p.getByRole('tab').count(),0)
-  assert.equal(await p.locator('.node').count(),0)
-  assert.deepEqual(await p.evaluate(()=>window.calls),['create'])
-  await first.click()
-  await p.getByLabel('页面标题',{exact:true}).fill('数学')
-  await click('创建')
-  await p.getByRole('tab',{name:'数学',selected:true}).waitFor()
-  await p.getByText('暂无知识点').waitFor()
-  assert.deepEqual(await p.evaluate(()=>window.calls),['create',['create','数学',null],'first'])
-})
+const begin=name=>'<a name="mycloud:'+name+'"></a>'
+const end='<!-- /mycloud -->'
+const article=[
+  '# 概述','',begin('定义域'),'','定义'.repeat(55),'',begin('示例'),'','共同原文','',end,'',end,'',
+  begin('数据'),'','| 变量 | 数值 |','| --- | --- |','| x | 1 |','',end,'','总结',
+].join('\n')
 
-async function article(t) {
-  const {p,click}=await workspace(t)
-  await p.setViewportSize({width:1160,height:860})
-  await p.evaluate(()=>{
-    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
-    const text=['# 概述','','定义'.repeat(55),'','共同原文','','举例','',
-      '| 变量 | 数值 |','| --- | --- |','| x | 1 |','','总结'].join('\n')
-    const point=(name,start,end,state='ok')=>({
-      id:name,name,description:'',references:[],visits:null,
-      binding:{note:'a',title:'甲',kind:'range',revision:1,anchor:name,start,end,state},
-    })
-    const points=[point('示例',4,7),point('定义域',2,5),point('数据',8,11),point('失效',12,13,'unresolved')]
-    ipc.invoke=async(cmd,args)=>{
-      if(cmd==='read_note' && args.id==='a') return {id:'a',revision:1,text,assets:[]}
-      if(cmd==='knowledge' && args.op==='points.list') {
-        const reply=await invoke(cmd,args)
-        return {...reply,points:[...points,...reply.points]}
-      }
-      return invoke(cmd,args)
-    }
-  })
-  await click('打开知识库')
-  const list=p.locator('.page-points')
+test('nested point ranges and wrapped source numbers align with text, tables and typography',async t=>{
+  const {p,click}=await writing(t,{text:article},{},{width:1160,height:1000})
   const margin=p.locator('.mc-knowledge-margin:visible')
-  await margin.locator('span[title="定义域"]').first().waitFor()
-  return {p,click,list,margin}
-}
-
-test('desktop: live source numbers align with wrapped rows and tables, blending only overlapping knowledge',async t=>{
-  const {p,click,list,margin}=await article(t)
-  const outline=p.getByRole('button',{name:'本篇大纲'})
-  const knowledge=p.getByRole('button',{name:'本篇知识点'})
-  assert.ok((await outline.boundingBox()).y<(await knowledge.boundingBox()).y)
-  assert.deepEqual(await list.locator('button span').allTextContents(),['定义域','示例','数据','失效'])
-  assert.ok(await list.getByRole('button',{name:/失效.*待定位/}).isDisabled())
-  await outline.click()
-  assert.ok(await list.isVisible())
-  await knowledge.click()
-  await outline.click()
-  assert.ok(!await list.isVisible())
-  await p.getByRole('button',{name:'概述'}).waitFor()
-  await knowledge.click()
-
-  await p.locator('.mc-table').waitFor()
-  const numbers=await margin.locator('span').allTextContents()
-  assert.deepEqual(numbers.filter(Boolean),['1','3','5','7','9','13'])
   const number=n=>margin.getByText(String(n),{exact:true})
-  assert.equal(await number(13).getAttribute('title'),null)
+  await margin.locator('span[title="定义域、示例"]').first().waitFor()
+  assert.equal(await number(23).getAttribute('title'),null)
   const ink=n=>number(n).evaluate(el=>getComputedStyle(el).backgroundImage)
-  const first=await ink(3),second=await ink(7)
+  const first=await ink(5),second=await ink(17)
   assert.notEqual(first,second)
-  assert.equal(await ink(5),first+', '+second)
-  assert.equal(await number(5).getAttribute('title'),'定义域、示例')
-  const paragraph=p.locator('.cm-line').filter({hasText:'定义'})
+  assert.match(await ink(9),/gradient\(.+gradient\(/)
+  assert.equal(await number(9).getAttribute('title'),'定义域、示例')
+  const paragraph=p.locator('.cm-line').filter({hasText:'定义定义'})
   const wrapped=await paragraph.boundingBox()
-  assert.ok(wrapped.height>(await number(5).boundingBox()).height*1.5)
-  assert.ok(Math.abs((await number(3).boundingBox()).height-wrapped.height)<2)
-  // Measure the digits themselves, not just CodeMirror's full-height wrapper.
+  assert.ok(wrapped.height>(await number(9).boundingBox()).height*1.5)
+  assert.ok(Math.abs((await number(5).boundingBox()).height-wrapped.height)<2)
   assert.ok((await margin.boundingBox()).width<36)
   const firstCenter=el=>{
     const text=document.createRange()
@@ -112,11 +35,11 @@ test('desktop: live source numbers align with wrapped rows and tables, blending 
     // Mode and typography changes schedule CodeMirror's next measure pass.
     await p.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
     const firstLine=await paragraph.evaluate(firstCenter)
-    const digit=await number(3).evaluate(firstCenter)
+    const digit=await number(5).evaluate(firstCenter)
     assert.ok(Math.abs(digit-firstLine)<2,`first line at ${firstLine}, number at ${digit}`)
   }
   await checkFirstLine()
-  for (const n of [1,5,9]) {
+  for (const n of [1,9,17]) {
     const offset=await number(n).evaluate(el=>{
       const text=document.createRange()
       text.selectNodeContents(el)
@@ -126,18 +49,17 @@ test('desktop: live source numbers align with wrapped rows and tables, blending 
     assert.ok(Math.abs(offset)<1,`line ${n} is off center by ${offset}px`)
   }
 
-  await list.getByRole('button',{name:/数据/}).click()
-  await number(10).waitFor()
-  assert.equal(await number(10).getAttribute('title'),'数据')
-  await list.getByRole('button',{name:/示例/}).click()
-  await p.locator('.stat').filter({hasText:'第 5 行'}).waitFor()
-  assert.equal(await list.locator('.here').count(),2)
+
+  await p.evaluate(()=>window.note.jump(17))
+  await number(18).waitFor()
+  assert.equal(await number(18).getAttribute('title'),'数据')
+  await p.evaluate(()=>window.note.jump(9))
   await click('源码')
   await margin.waitFor({state:'hidden'})
-  await p.locator('.raw .cm-lineNumbers').getByText('10',{exact:true}).waitFor()
+  await p.locator('.raw .cm-lineNumbers').getByText('18',{exact:true}).waitFor()
   await click('即时编辑')
-  await number(9).waitFor()
-  assert.equal(await number(9).getAttribute('title'),'数据')
+  await number(17).waitFor()
+  assert.equal(await number(17).getAttribute('title'),'数据')
   await checkFirstLine()
   await click('排版设置')
   await p.getByRole('spinbutton',{name:'正文字号',exact:true}).fill('14')
@@ -147,22 +69,66 @@ test('desktop: live source numbers align with wrapped rows and tables, blending 
   await checkFirstLine()
 })
 
-test('desktop: unsaved edits, tab changes and undo preserve the correct knowledge positions',async t=>{
-  const {p,click,list,margin}=await article(t)
-  const overlap=margin.locator('span[title="定义域、示例"]')
-  const editor=p.locator('.cm-content:visible')
+test('unsaved edits, tab changes and undo preserve the correct knowledge positions',async t=>{
+  const {p}=await writing(t,{text:article})
+  const overlap=p.locator('.mc-knowledge-margin:visible span[title="定义域、示例"]')
+  const editor=content(p)
   await editor.press('Control+Home')
   await p.keyboard.insertText('序言\n\n')
-  await overlap.filter({hasText:'7'}).waitFor()
-  await list.getByText('5–7',{exact:true}).waitFor()
-  await click('展开：甲')
-  await click('乙')
-  await list.getByText('精度').waitFor()
-  assert.deepEqual(await list.locator('button span').allTextContents(),['精度'])
+  await overlap.filter({hasText:'11'}).waitFor()
+  assert.deepEqual(await p.evaluate(()=>window.structure.a.points.map(p=>[p.name,p.line,p.endLine])),
+    [['定义域',5,15],['示例',9,13],['数据',17,23]])
+  await p.getByRole('tab',{name:'乙'}).click()
   assert.equal(await overlap.count(),0)
   await p.getByRole('tab',{name:'甲'}).click()
-  await overlap.filter({hasText:'7'}).waitFor()
+  await overlap.filter({hasText:'11'}).waitFor()
   await editor.press('Control+z')
-  await overlap.filter({hasText:'5'}).waitFor()
-  await list.getByText('3–5',{exact:true}).waitFor()
+  await overlap.filter({hasText:'9'}).waitFor()
+  assert.equal(await p.evaluate(()=>window.note.text()),article)
+})
+
+test('marker boundaries reveal on click and selection, with no implicit knowledge from code examples',async t=>{
+  const text=['引子','',begin('有效'),'','真实内容','',end,'',
+    '~~~md',begin('代码'),end,'~~~','',
+    '$$','',begin('公式'),end,'','$$','',
+    '<!--',begin('示例'),'-->','',
+    '$$',begin('未闭合公式'),end].join('\n')
+  const {p}=await writing(t,{text})
+  await p.waitForFunction(()=>window.structure.a?.points.length===1)
+  assert.equal(await p.evaluate(()=>window.structure.a.points[0].name),'有效')
+  assert.equal(await p.locator('.mc-boundary').count(),2)
+  await p.locator('.mc-boundary').first().click()
+  await p.getByText(begin('有效'),{exact:true}).first().waitFor()
+  await p.evaluate(()=>window.note.jump(3,1,window.note.text().indexOf('~~~md')-4))
+  assert.equal(await p.locator('.mc-boundary').count(),0)
+  assert.equal(await p.evaluate(()=>window.note.text()),text)
+})
+
+test('collect wraps complete lines, rejects crossed or duplicate ranges and does not save the Markdown',async t=>{
+  const {p,notes}=await writing(t,{text:article})
+  const collect=(name,from,to)=>p.evaluate(([name,from,to])=>{
+    const {view}=window.note
+    view.dispatch({selection:{anchor:view.state.doc.line(from).from,head:view.state.doc.line(to).to}})
+    return window.note.collect(name)
+  },[name,from,to])
+  assert.equal(await collect('示例',5,5),false)
+  assert.equal(await collect('截断已有点',5,9),false)
+  assert.equal(await collect('截断表格',18,18),false)
+  assert.equal(await collect('嵌套',5,5),true)
+  await dirty(p)
+  assert.equal(notes.a.text,article)
+  await p.waitForFunction(()=>window.structure.a?.points.length===4)
+  const text=await p.evaluate(()=>window.note.text())
+  assert.equal(text,article.replace('定义'.repeat(55),begin('嵌套')+'\n\n'+'定义'.repeat(55)+'\n\n'+end))
+  await p.keyboard.press('Control+z')
+  assert.equal(await p.evaluate(()=>window.note.text()),article)
+})
+
+test('long outlines include headings below 3000 lines and exclude examples',async t=>{
+  const doc=['# 标题','','~~~md','# 代码','~~~','','$$','','## 示例','','$$','','一段\n'.repeat(10000),'## 末尾'].join('\n')
+  const {p}=await writing(t,{text:doc})
+  await p.waitForFunction(()=>window.structure.a?.headings.length===2)
+  const headings=await p.evaluate(()=>window.structure.a.headings)
+  assert.deepEqual(headings.map(h=>h.text),['标题','末尾'])
+  assert.equal(headings[1].line,doc.split('\n').length)
 })

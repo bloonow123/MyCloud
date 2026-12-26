@@ -1,20 +1,7 @@
-import { StateEffect, StateField, type EditorState } from '@codemirror/state'
+import type { EditorState } from '@codemirror/state'
 import { BlockType, gutter, GutterMarker, ViewPlugin, type BlockInfo, type EditorView, type ViewUpdate } from '@codemirror/view'
 import { ParagraphSpace } from './live'
-
-export type PagePoint = {
-  id:string; name:string; hue:number
-  range?:{first:number; last:number}
-}
-
-export const setPagePoints=StateEffect.define<readonly PagePoint[]>()
-export const pagePointState=StateField.define<readonly PagePoint[]>({
-  create:()=>[],
-  update(value,tr) {
-    for (const effect of tr.effects) if (effect.is(setPagePoints)) return effect.value
-    return value
-  },
-})
+import { structureState } from './editorStructure'
 
 class LineLabel extends GutterMarker {
   constructor(readonly number:string,readonly title:string,readonly layers:string) { super() }
@@ -38,8 +25,8 @@ function label(state:EditorState, block:BlockInfo, gap=false) {
   const first=state.doc.lineAt(block.from).number
   const last=gap ? first : state.doc.lineAt(block.to).number
   const names=[], layers=[]
-  for (const {name,range,hue} of state.field(pagePointState)) {
-    if (!range || range.last<first || range.first>last) continue
+  for (const {name,line,endLine,hue} of state.field(structureState).points) {
+    if (endLine<first || line>last) continue
     names.push(name)
     const ink='hsl('+hue+' 54% 46% / 18%)'
     layers.push('linear-gradient('+ink+','+ink+')')
@@ -52,7 +39,7 @@ const margin=gutter({
   class:'cm-lineNumbers mc-knowledge-margin',
   lineMarker:(view,block)=>label(view.state,block),
   widgetMarker:(view,widget,block)=>label(view.state,block,widget instanceof ParagraphSpace),
-  lineMarkerChange:update=>update.startState.field(pagePointState)!==update.state.field(pagePointState),
+  lineMarkerChange:update=>update.startState.field(structureState)!==update.state.field(structureState),
 })
 
 // Only the digits move. The background and the gutter hit area retain
@@ -93,7 +80,7 @@ export const knowledgeMargin=[margin,ViewPlugin.fromClass(class {
   constructor(view:EditorView) { view.requestMeasure(alignNumbers) }
   update(update:ViewUpdate) {
     if (update.geometryChanged || update.viewportChanged ||
-        update.startState.field(pagePointState)!==update.state.field(pagePointState)) {
+        update.startState.field(structureState)!==update.state.field(structureState)) {
       update.view.requestMeasure(alignNumbers)
     }
   }

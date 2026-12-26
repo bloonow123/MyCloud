@@ -1,274 +1,383 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod archive;
-mod discovery;
-mod files;
 #[cfg(windows)]
 mod fonts;
-mod markdown_export;
-mod organize;
-mod points;
-mod references;
-mod station;
-mod store;
-mod transfer;
-mod tree;
-mod vault;
-mod workspace;
+mod git;
 
-use files::Checked;
-use serde::{Deserialize, Serialize};
-use std::{
-    path::Path,
-    sync::{Mutex, MutexGuard},
+use base64::{Engine, engine::general_purpose::STANDARD};
+use mycloud::{
+    files::{self, Document, Result, Save},
+    library::{Listing, Workspace},
+    markdown, organize, query, todos,
 };
-use store::{Failure, Note, Page, Receipt, Save};
-use tauri::{State, WebviewWindow};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+};
+use tauri::{Emitter, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
-use tree::{Change, TreeReceipt};
-use workspace::Workspace;
-
-#[derive(Deserialize, Clone, Copy)]
-#[serde(rename_all = "camelCase")]
-enum Action {
-    Open,
-    Create,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Library {
-    id: String,
-    name: String,
-    pages: Vec<Page>,
-    tree_version: i64,
-}
-
-fn describe(ws: &Workspace) -> Checked<Library> {
-    Ok(Library {
-        id: ws.id.clone(),
-        name: ws
-            .root
-            .file_name()
-            .ok_or("目录名无效")?
-            .to_string_lossy()
-            .into_owned(),
-        pages: ws.pages()?,
-        tree_version: ws.tree_version()?,
-    })
-}
 
 #[derive(Default)]
-struct Desktop(Mutex<Option<Workspace>>);
+struct Desktop(RwLock<Option<Arc<Workspace>>>);
 
 impl Desktop {
-    fn active(&self) -> Checked<MutexGuard<'_, Option<Workspace>>> {
-        self.0
-            .lock()
-            .map_err(|_| "本机工作区异常，请重新启动".into())
+    // Readers only pin the old session. Writes also hold a shared lease so a
+    // workspace switch cannot retire their destination mid-operation.
+    fn current(&self, session: &str) -> Result<Arc<Workspace>> {
+        self.with(session, |ws| Ok(ws.clone()))
     }
-
-    fn select(&self, current: Option<&str>, action: Action, folder: &Path) -> Checked<Library> {
-        let mut active = self.active()?;
-        if active.as_ref().map(|w| w.id.as_str()) != current {
-            return Err("工作区已切换，请重新加载".into());
+    fn with<T>(&self, session: &str, f: impl FnOnce(&Arc<Workspace>) -> Result<T>) -> Result<T> {
+        let active = self.0.read().unwrap();
+        let ws = active
+            .as_ref()
+            .filter(|w| w.session == session)
+            .ok_or("知识库已经切换")?;
+        f(ws)
+    }
+    fn open(
+        &self,
+        window: &WebviewWindow,
+        current: Option<&str>,
+        folder: &Path,
+    ) -> Result<Listing> {
+        let (ws, rx) = Workspace::new(folder)?;
+        let mut previous = self.0.write().unwrap();
+        if previous.as_ref().map(|w| w.session.as_str()) != current {
+            return Err("知识库已经切换".into());
         }
-        // Keep the old lock and editor valid until the candidate has recovered
-        // and passed the complete library checks.
-        let candidate = match action {
-            Action::Open => Workspace::open(folder, current)?,
-            Action::Create => Workspace::create(folder)?,
-        };
-        let info = describe(&candidate)?;
-        *active = Some(candidate);
-        Ok(info)
+        let handle = window.clone();
+        ws.watch(rx, move |notice| {
+            let _ = handle.emit("library-changed", notice);
+        });
+        let listing = ws.listing();
+        *previous = Some(ws);
+        Ok(listing)
     }
 }
-
+fn folder(window: &WebviewWindow, title: &str) -> Result<Option<PathBuf>> {
+    window
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_title(title)
+        .blocking_pick_folder()
+        .map(|p| p.into_path().map_err(|_| "请选择本机目录".to_string()))
+        .transpose()
+}
 #[tauri::command(async)]
-fn list_fonts() -> Result<Vec<String>, String> {
+fn list_fonts() -> Result<Vec<String>> {
     #[cfg(windows)]
     {
         fonts::families()
     }
     #[cfg(not(windows))]
-    Err("当前系统不支持读取字体列表".into())
+    {
+        Ok(vec![])
+    }
 }
-
 #[tauri::command(async)]
-fn current_library(state: State<'_, Desktop>) -> Result<Option<Library>, String> {
-    state
-        .active()
-        .and_then(|mut guard| {
-            let Some(ws) = guard.as_mut() else {
-                return Ok(None);
-            };
-            // A WebView reload can interrupt a tree command without closing the library.
-            ws.recover()?;
-            describe(ws).map(Some)
-        })
-        .map_err(store::describe)
+fn current_library(state: State<'_, Desktop>) -> Option<Listing> {
+    state.0.read().unwrap().as_ref().map(|w| w.listing())
 }
-
 #[tauri::command(async)]
 fn select_library(
     window: WebviewWindow,
     state: State<'_, Desktop>,
     current: Option<String>,
-    action: Action,
-) -> Result<Option<Library>, String> {
-    let title = match action {
-        Action::Open => "打开本地知识库",
-        Action::Create => "选择空文件夹以新建知识库",
-    };
-    // No filesystem path or general filesystem permission crosses the IPC boundary.
-    let Some(selection) = window
-        .dialog()
-        .file()
-        .set_parent(&window)
-        .set_title(title)
-        .blocking_pick_folder()
+    name: Option<String>,
+) -> Result<Option<Listing>> {
+    if let Some(n) = &name {
+        files::component(n)?;
+        if files::hidden_dir(n) {
+            return Err("请使用普通目录名".into());
+        }
+    }
+    let Some(parent) = folder(
+        &window,
+        if name.is_some() {
+            "选择新知识库的上级目录"
+        } else {
+            "打开普通 Markdown 目录"
+        },
+    )?
     else {
         return Ok(None);
     };
-    let root = selection.into_path().map_err(|_| "请选择本机目录")?;
-    state
-        .select(current.as_deref(), action, &root)
-        .map(Some)
-        .map_err(store::describe)
+    let root = if let Some(n) = name {
+        let dir = files::entry(&files::root(&parent)?, &n)?;
+        std::fs::create_dir(&dir).map_err(|e| format!("无法新建目录：{e}"))?;
+        dir
+    } else {
+        parent
+    };
+    state.open(&window, current.as_deref(), &root).map(Some)
 }
-
 #[tauri::command(async)]
-fn knowledge(
+fn clone_repository(
+    window: WebviewWindow,
     state: State<'_, Desktop>,
-    library: String,
-    op: String,
-    args: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    dispatch_knowledge(&state, &library, &op, &args).map_err(store::describe)
+    current: Option<String>,
+    url: String,
+    name: String,
+) -> Result<Option<Listing>> {
+    let Some(parent) = folder(&window, "选择克隆目标的上级目录")? else {
+        return Ok(None);
+    };
+    let dir = git::clone_repository(&files::root(&parent)?, &url, &name)?;
+    state.open(&window, current.as_deref(), &dir).map(Some)
 }
-
-fn dispatch_knowledge(
-    state: &Desktop,
-    library: &str,
-    op: &str,
-    args: &serde_json::Value,
-) -> Checked<serde_json::Value> {
-    let mut guard = state.active()?;
-    let ws = guard
-        .as_mut()
-        .filter(|ws| ws.id == library)
-        .ok_or("知识库已切换")?;
-    // A lost point receipt may leave the previous connection unusable.
-    // Its lookup reconnects before recovery, just like note and tree lookups.
-    if op != "points.lookup" {
-        ws.recover()?;
-    }
-    let mut result = match op {
-        "visit" | "recent" => discovery::visit(ws, op, args),
-        "search" | "rebuild" => {
-            if op == "rebuild" {
-                let tx = ws.db.transaction().map_err(|_| "无法准备重建")?;
-                references::rebuild(&tx)?;
-                tx.commit().map_err(|_| "未能确认反链重建结果")?;
-            }
-            let index = ws.index.clone();
-            drop(guard);
-            discovery::search(state, library, index, op, args)
-        }
-        "targets" | "anchors" | "preview" | "detach" | "image" | "backlinks" => {
-            references::query(ws, op, args)
-        }
-        name if name.starts_with("points.") => points::query(ws, op, args),
-        name if name.starts_with("organize.") => organize::query(ws, op, args),
-        _ => return Err("未知的知识库操作".into()),
-    }?;
-    result["library"] = library.into();
-    Ok(result)
-}
-
 #[tauri::command(async)]
-fn read_tree(state: State<'_, Desktop>, library: String) -> Result<TreeSnapshot, String> {
-    let mut guard = state.active().map_err(store::describe)?;
-    let ws = guard
-        .as_mut()
-        .filter(|w| w.id == library)
-        .ok_or("知识库已切换")?;
-    ws.recover().map_err(store::describe)?;
-    Ok(TreeSnapshot {
-        library,
-        tree_version: ws.tree_version().map_err(store::describe)?,
-        notes: ws.pages().map_err(store::describe)?,
+fn git_operation(
+    state: State<'_, Desktop>,
+    session: String,
+    request: git::GitRequest,
+) -> Result<git::GitResult> {
+    state.with(&session, |ws| {
+        let _exclusive = ws.mutations.write().unwrap();
+        git::execute(&ws.root, request)
+    })
+}
+#[tauri::command(async)]
+fn list_library(state: State<'_, Desktop>, session: String, rescan: bool) -> Result<Listing> {
+    let ws = state.current(&session)?;
+    if rescan {
+        let _shared = ws.mutations.read().unwrap();
+        ws.scan(None)?;
+    }
+    Ok(ws.listing())
+}
+#[tauri::command(async)]
+fn read_article(state: State<'_, Desktop>, session: String, path: String) -> Result<Document> {
+    let ws = state.current(&session)?;
+    Document::read(&files::article(&ws.root, &path)?)
+}
+#[tauri::command(async)]
+fn save_article(
+    state: State<'_, Desktop>,
+    session: String,
+    path: String,
+    version: String,
+    text: String,
+) -> Result<Save> {
+    state.with(&session, |ws| {
+        ws.edit(&path, || {
+            let result = files::save(&files::article(&ws.root, &path)?, &version, &text)?;
+            ws.change(&path);
+            Ok(result)
+        })
+    })
+}
+#[tauri::command(async)]
+fn restore_article(
+    state: State<'_, Desktop>,
+    session: String,
+    path: String,
+    text: String,
+) -> Result<String> {
+    state.with(&session, |ws| {
+        ws.edit(&path, || {
+            files::create(&files::article(&ws.root, &path)?, text.as_bytes())?;
+            ws.change(&path);
+            Ok(files::digest(text.as_bytes()))
+        })
+    })
+}
+#[tauri::command(async)]
+fn organize_files(
+    state: State<'_, Desktop>,
+    session: String,
+    request: organize::Action,
+) -> Result<organize::Outcome> {
+    state.with(&session, |ws| organize::perform(ws, request))
+}
+#[tauri::command(async)]
+fn read_image(
+    state: State<'_, Desktop>,
+    session: String,
+    path: String,
+    url: String,
+) -> Result<String> {
+    let ws = state.current(&session)?;
+    let (target, _) = markdown::resolve(&path, &url).ok_or("仅显示库内相对路径图片")?;
+    files::data_url(&ws.root, &target)
+}
+#[tauri::command(async)]
+fn write_image(
+    state: State<'_, Desktop>,
+    session: String,
+    path: String,
+    data: String,
+) -> Result<String> {
+    state.with(&session, |ws| {
+        ws.edit(&path, || {
+            let bytes = STANDARD.decode(data).map_err(|_| "图片数据无效")?;
+            let target = files::insert_image(&ws.root, &path, &bytes)?;
+            Ok(markdown::relative(&path, &target, None))
+        })
+    })
+}
+#[tauri::command(async)]
+fn paste_markdown(
+    state: State<'_, Desktop>,
+    session: String,
+    source: String,
+    path: String,
+    text: String,
+) -> Result<String> {
+    state.with(&session, |ws| {
+        ws.edit(&path, || organize::paste(ws, &source, &path, &text))
+    })
+}
+#[tauri::command(async)]
+fn search_library(
+    state: State<'_, Desktop>,
+    session: String,
+    query: String,
+    scope: String,
+    offset: usize,
+) -> Result<query::Results> {
+    query::search(&state.current(&session)?.snapshot(), &query, &scope, offset)
+}
+#[tauri::command(async)]
+fn search_hits(
+    state: State<'_, Desktop>,
+    session: String,
+    path: String,
+    version: String,
+    query: String,
+    offset: usize,
+) -> Result<Vec<query::Hit>> {
+    query::hits(
+        &state.current(&session)?.snapshot(),
+        &path,
+        &version,
+        &query,
+        offset,
+    )
+}
+#[tauri::command(async)]
+fn list_points(state: State<'_, Desktop>, session: String) -> Result<Vec<query::Point>> {
+    query::points(&state.current(&session)?.snapshot())
+}
+#[tauri::command(async)]
+fn backlinks(
+    state: State<'_, Desktop>,
+    session: String,
+    path: String,
+) -> Result<Vec<query::Occurrence>> {
+    query::backlinks(&state.current(&session)?.snapshot(), &path)
+}
+#[tauri::command(async)]
+fn diagnostics(state: State<'_, Desktop>, session: String) -> Result<Vec<query::Occurrence>> {
+    let ws = state.current(&session)?;
+    query::problems(&ws.snapshot(), &ws.root)
+}
+#[tauri::command(async)]
+fn locate(
+    state: State<'_, Desktop>,
+    session: String,
+    path: String,
+    url: Option<String>,
+    point: Option<String>,
+) -> Result<query::Location> {
+    let c = state.current(&session)?.snapshot();
+    let (target, fragment) = if let Some(u) = url {
+        markdown::resolve(&path, &u).ok_or("不是库内文章链接")?
+    } else {
+        (path, point.map(|name| format!("mycloud:{name}")))
+    };
+    query::locate(&c, &target, fragment.as_deref())
+}
+#[tauri::command]
+fn link_url(path: String, target: String, point: Option<String>) -> String {
+    markdown::relative(
+        &path,
+        &target,
+        point.map(|name| format!("mycloud:{name}")).as_deref(),
+    )
+}
+#[tauri::command(async)]
+fn read_todos(state: State<'_, Desktop>, session: String) -> Result<todos::Todos> {
+    todos::read(&state.current(&session)?.root)
+}
+#[tauri::command(async)]
+fn write_todos(
+    state: State<'_, Desktop>,
+    session: String,
+    items: Vec<String>,
+    version: Option<String>,
+) -> Result<todos::Todos> {
+    state.with(&session, |ws| {
+        ws.edit(".mycloud/todos.json", || {
+            todos::write(&ws.root, items, version)
+        })
     })
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TreeSnapshot {
-    library: String,
-    tree_version: i64,
-    notes: Vec<Page>,
-}
-
+// Only an explicit click can reach this command. Never shell-open arbitrary
+// Markdown destinations (notably file: URIs or executable paths).
 #[tauri::command(async)]
-fn change_tree(state: State<'_, Desktop>, request: Change) -> Result<TreeReceipt, Failure> {
-    let mut guard = state.active().map_err(|_| Failure::unknown())?;
-    let ws = guard
-        .as_mut()
-        .ok_or_else(|| Failure::rejected("未打开知识库".into()))?;
-    ws.change_tree(request)
-}
-
-#[tauri::command(async)]
-fn lookup_tree(state: State<'_, Desktop>, request: Change) -> Result<Option<TreeReceipt>, String> {
-    let mut guard = state.active().map_err(store::describe)?;
-    let ws = guard.as_mut().ok_or("未打开知识库")?;
-    ws.lookup_tree(&request).map_err(store::describe)
-}
-
-#[tauri::command(async)]
-fn read_note(state: State<'_, Desktop>, library: String, id: String) -> Result<Note, String> {
-    let mut active = state.active().map_err(store::describe)?;
-    let ws = active
-        .as_mut()
-        .filter(|w| w.id == library)
-        .ok_or("知识库已切换")?;
-    ws.read(&id).map_err(store::describe)
-}
-
-#[tauri::command(async)]
-fn save_note(state: State<'_, Desktop>, request: Save) -> Result<Receipt, Failure> {
-    let mut active = state.active().map_err(|_| Failure::unknown())?;
-    let ws = active
-        .as_mut()
-        .ok_or_else(|| Failure::rejected("未打开知识库".into()))?;
-    ws.save(request)
-}
-
-#[tauri::command(async)]
-fn lookup_save(state: State<'_, Desktop>, request: Save) -> Result<store::SaveLookup, String> {
-    let mut active = state.active().map_err(store::describe)?;
-    let ws = active.as_mut().ok_or("未打开知识库")?;
-    ws.lookup(&request).map_err(store::describe)
+fn open_web(url: String) -> Result<()> {
+    let uri = tauri::Url::parse(&url).map_err(|_| "网址无效")?;
+    if !matches!(uri.scheme(), "https" | "http")
+        || !uri.has_host()
+        || !uri.username().is_empty()
+        || uri.password().is_some()
+    {
+        return Err("仅允许打开不带凭据的 HTTP 或 HTTPS 网址".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let wide: Vec<_> = uri.as_str().encode_utf16().chain([0]).collect();
+        // SAFETY: the URL has been parsed and re-serialized, and its UTF-16
+        // buffer, including the terminator, outlives this synchronous call.
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                null(),
+                wide.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as usize > 32 {
+            return Ok(());
+        }
+    }
+    Err("无法打开系统浏览器".into())
 }
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Desktop::default())
-        .manage(vault::Service::default())
         .invoke_handler(tauri::generate_handler![
             list_fonts,
             current_library,
-            vault::vault,
-            knowledge,
             select_library,
-            read_tree,
-            change_tree,
-            lookup_tree,
-            read_note,
-            save_note,
-            lookup_save
+            clone_repository,
+            git_operation,
+            list_library,
+            read_article,
+            save_article,
+            restore_article,
+            organize_files,
+            read_image,
+            write_image,
+            paste_markdown,
+            search_library,
+            search_hits,
+            list_points,
+            backlinks,
+            diagnostics,
+            locate,
+            link_url,
+            open_web,
+            read_todos,
+            write_todos
         ])
         .run(tauri::generate_context!())
         .expect("无法启动 MyCloud 桌面窗口");

@@ -1,5 +1,4 @@
 import type { KnowledgePoint } from './points'
-import type { PageTreeState } from './tree'
 
 export type Position = { x:number; y:number }
 export type PlacedPoint = Position & { point:KnowledgePoint; region:string|null; group:string|null }
@@ -127,7 +126,7 @@ function fillGroup(group:Area, previous:Layout|undefined, old:Area|undefined,
     used[slot]=1
     const dot=dots.get(id)!
     const col=slot%cols, row=Math.floor(slot/cols)
-    // Stagger the grid and vary each point by stable ID, not by visit, status
+    // Stagger the grid and vary each point by address, not by line, status
     // or insertion order. Offsets stay within ±50/±26, so the old slot is
     // recoverable by division and neighbours stay over 100 units apart.
     let hash=2166136261
@@ -179,7 +178,7 @@ function fillGroup(group:Area, previous:Layout|undefined, old:Area|undefined,
   }
 }
 
-// Unbound points have positions, never a synthetic island. Reserve previous
+// Root articles and TODOs have positions, never a synthetic island. Reserve previous
 // positions first, then look outward from the citing islands' centroid.
 function placeOutside(dots:Map<string,PlacedPoint>, regions:Area[], previous?:Layout) {
   const loose=[...dots.values()].filter(d=>d.region===null)
@@ -236,7 +235,7 @@ function placeOutside(dots:Map<string,PlacedPoint>, regions:Area[], previous?:La
   }
 }
 
-export function layoutPoints(points:readonly KnowledgePoint[], tree:Pick<PageTreeState,'path'> & Partial<Pick<PageTreeState,'notes'>>, previous?:Layout):Layout {
+export function layoutPoints(points:readonly KnowledgePoint[], directories:readonly string[], previous?:Layout):Layout {
   const regions=new Map<string,Area>(), groups=new Map<string,Area>(), directs=new Map<string,Area>()
   const children=new Map<string,Area[]>()
   const dots=new Map<string,PlacedPoint>()
@@ -268,24 +267,25 @@ export function layoutPoints(points:readonly KnowledgePoint[], tree:Pick<PageTre
   }
 
   for (const point of points) {
-    const binding=point.binding
-    const [root,branch]=binding?.state==='ok' ? tree.path(binding.note) : []
-    if (!root) {
+    const path='path' in point ? point.path : ''
+    const first=path.indexOf('/')
+    if (first<0) {
       dots.set(point.id,{point,region:null,group:null,x:0,y:0})
       continue
     }
-    const regionId=root.id
-    const region=ensureRegion(regionId,root.title)
+    const regionId=path.slice(0,first)
+    const region=ensureRegion(regionId,regionId)
     region.members.push(point.id)
-    if (branch) {
-      const group=ensureGroup(branch.id,branch.title,regionId)
+    const second=path.indexOf('/',first+1)
+    if (second>0) {
+      const group=ensureGroup(path.slice(0,second),path.slice(first+1,second),regionId)
       group.members.push(point.id)
-      dots.set(point.id,{point,region:regionId,group:branch.id,x:0,y:0})
+      dots.set(point.id,{point,region:regionId,group:group.id,x:0,y:0})
     } else {
       const directId='@'+regionId
       let box=directs.get(directId)
       if (!box) {
-        box=area(directId,root.title,regionId)
+        box=area(directId,regionId,regionId)
         directs.set(directId,box)
         children.get(regionId)!.push(box)
       }
@@ -295,11 +295,12 @@ export function layoutPoints(points:readonly KnowledgePoint[], tree:Pick<PageTre
     neighbours.set(point.id,[])
   }
 
-  for (const page of tree.notes?.value ?? []) {
-    if (!page.parent) ensureRegion(page.id,page.title)
-  }
-  for (const page of tree.notes?.value ?? []) {
-    if (page.parent && regions.has(page.parent)) ensureGroup(page.id,page.title,page.parent)
+  // Include empty islands, but not articles or deeper subdirectories.
+  for (const path of directories) {
+    const [region,group,child]=path.split('/',3)
+    if (child) continue
+    ensureRegion(region,region)
+    if (group) ensureGroup(path,group,region)
   }
 
   for (const point of points) {
@@ -337,4 +338,21 @@ export function layoutPoints(points:readonly KnowledgePoint[], tree:Pick<PageTre
   }
   placeOutside(dots,all,previous)
   return {dots,regions:all,groups:[...groups.values()],direct:[...directs.values()]}
+}
+
+// A retained layout owns the latest point data as well as its coordinates.
+// Do not repack islands or rebuild their coastlines for text and edge changes.
+export function updateMap(layout:Layout,points:readonly KnowledgePoint[],directories:readonly string[]) {
+  if (layout.dots.size!==points.length || points.some(p=>!layout.dots.has(p.id))) return 'layout'
+  const areas=new Set([...layout.regions,...layout.groups].map(a=>a.id))
+  if (areas.size!==directories.length || directories.some(path=>!areas.has(path))) return 'layout'
+  let edges=false
+  for (const p of points) {
+    const dot=layout.dots.get(p.id)!
+    const old=dot.point.references
+    if (!edges && (old.length!==p.references.length || old.some((link,i)=>
+      link.target!==p.references[i].target || link.line!==p.references[i].line))) edges=true
+    dot.point=p
+  }
+  return edges?'edges':'content'
 }

@@ -1,0 +1,283 @@
+use crate::{
+    files::{self, Result},
+    library::{Catalog, Note},
+    markdown,
+};
+use rayon::prelude::*;
+use serde::Serialize;
+use std::path::Path;
+
+const PAGE: usize = 100;
+#[derive(Serialize)]
+pub struct Group {
+    pub path: String,
+    pub version: String,
+    pub count: usize,
+}
+#[derive(Serialize)]
+pub struct Results {
+    pub total: usize,
+    pub files: usize,
+    pub groups: Vec<Group>,
+}
+
+pub fn search(c: &Catalog, q: &str, scope: &str, offset: usize) -> Result<Results> {
+    c.complete()?;
+    if q.is_empty() {
+        return Err("请输入搜索内容".into());
+    }
+    let dir = format!("{scope}/");
+    let groups: Vec<_> = c
+        .entries
+        .par_iter()
+        .filter(|e| !e.dir && (scope.is_empty() || e.path.starts_with(&dir)))
+        .filter_map(|e| {
+            let n = c.notes.get(&e.path)?;
+            let count = files::body(&n.text).matches(q).count();
+            (count > 0).then(|| Group {
+                path: e.path.clone(),
+                version: n.version.clone(),
+                count,
+            })
+        })
+        .collect();
+    Ok(Results {
+        total: groups.iter().map(|g| g.count).sum(),
+        files: groups.len(),
+        groups: groups.into_iter().skip(offset).take(PAGE).collect(),
+    })
+}
+#[derive(Serialize)]
+pub struct Hit {
+    line: usize,
+    column: usize,
+    before: String,
+    after: String,
+}
+pub fn hits(c: &Catalog, path: &str, version: &str, q: &str, offset: usize) -> Result<Vec<Hit>> {
+    let note = c.note(path).ok_or("目标已移动或被删除")?;
+    if note.version != version || q.is_empty() {
+        return Err("内容已变化，请刷新搜索结果".into());
+    }
+    let text = files::body(&note.text);
+    let mut hits = Vec::new();
+    let mut number = 0;
+    // Keep byte cursors for slicing, but give CodeMirror one-based UTF-16 columns.
+    for (row, line) in text.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let mut last = 0;
+        let mut column = 1;
+        for (at, _) in line.match_indices(q) {
+            column += line[last..at].encode_utf16().count();
+            last = at;
+            number += 1;
+            if number <= offset {
+                continue;
+            }
+            let before = &line[..at];
+            let start = before.char_indices().rev().nth(35).map_or(0, |t| t.0);
+            hits.push(Hit {
+                line: row + 1,
+                column,
+                before: before[start..].to_string(),
+                after: line[at + q.len()..].chars().take(55).collect(),
+            });
+            if hits.len() == PAGE {
+                return Ok(hits);
+            }
+        }
+    }
+    Ok(hits)
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Point {
+    version: String,
+    path: String,
+    name: String,
+    line: usize,
+    end_line: usize,
+    references: Vec<Edge>,
+}
+#[derive(Serialize, Clone)]
+pub struct Edge {
+    path: String,
+    name: String,
+    line: usize,
+}
+
+pub fn points(c: &Catalog) -> Result<Vec<Point>> {
+    c.complete()?;
+    let mut points = Vec::new();
+    let mut index = std::collections::HashMap::new();
+    for entry in &c.entries {
+        let Some(doc) = c.notes.get(&entry.path) else {
+            continue;
+        };
+        for point in &doc.data.points {
+            index.insert((entry.path.as_str(), point.name.as_str()), points.len());
+            points.push(Point {
+                version: doc.version.clone(),
+                path: entry.path.clone(),
+                name: point.name.clone(),
+                line: point.line,
+                end_line: point.end_line,
+                references: vec![],
+            })
+        }
+    }
+    for (path, note) in &c.notes {
+        for link in &note.data.links {
+            if link.image {
+                continue;
+            }
+            let (Some(origin), Some(name)) = (&link.origin, &link.point) else {
+                continue;
+            };
+            let target = c.actual(&link.target);
+            if let Some(&from) = index.get(&(path.as_str(), origin.as_str()))
+                && index.contains_key(&(target, name.as_str()))
+            {
+                points[from].references.push(Edge {
+                    path: target.into(),
+                    name: name.clone(),
+                    line: link.line,
+                });
+            }
+        }
+    }
+    Ok(points)
+}
+#[derive(Serialize)]
+pub struct Location {
+    path: String,
+    line: usize,
+    version: String,
+    excerpt: String,
+}
+pub fn locate(c: &Catalog, path: &str, fragment: Option<&str>) -> Result<Location> {
+    let doc = c.note(path).ok_or("文章不存在或尚未完成索引")?;
+    let (line, start, end) = match fragment.filter(|s| !s.is_empty()) {
+        Some(f) if f.starts_with("mycloud:") => {
+            let p = doc
+                .data
+                .points
+                .iter()
+                .find(|p| p.name == f[8..])
+                .ok_or("目标知识点不存在或有歧义")?;
+            (p.line, p.line + 1, p.end_line.saturating_sub(1))
+        }
+        Some(f) => {
+            let h = doc
+                .data
+                .headings
+                .iter()
+                .find(|h| h.title == f || h.title.replace(' ', "-").eq_ignore_ascii_case(f))
+                .ok_or("未找到对应的章节")?;
+            (h.line, h.line, usize::MAX)
+        }
+        None => (1, 1, usize::MAX),
+    };
+    let excerpt = files::body(&doc.text)
+        .lines()
+        .skip(start - 1)
+        .take(end.saturating_sub(start - 1))
+        .take(60)
+        .filter(|l| !l.starts_with("<a name=\"mycloud:") && l.trim() != "<!-- /mycloud -->")
+        .collect::<Vec<_>>()
+        .join("\n")
+        .chars()
+        .take(2400)
+        .collect();
+    Ok(Location {
+        path: c.actual(path).to_string(),
+        line,
+        version: doc.version.clone(),
+        excerpt,
+    })
+}
+#[derive(Serialize)]
+pub struct Occurrence {
+    path: String,
+    line: usize,
+    version: String,
+    target: String,
+    point: Option<String>,
+    image: bool,
+    alias: String,
+    origin: Option<String>,
+    message: String,
+}
+fn occurrence(path: &str, n: &Note, link: &markdown::Link, message: &str) -> Occurrence {
+    Occurrence {
+        path: path.into(),
+        line: link.line,
+        version: n.version.clone(),
+        target: link.target.clone(),
+        point: link.point.clone(),
+        image: link.image,
+        alias: link.alias.clone(),
+        origin: link.origin.clone(),
+        message: message.into(),
+    }
+}
+pub fn backlinks(c: &Catalog, path: &str) -> Result<Vec<Occurrence>> {
+    c.complete()?;
+    let mut list = Vec::new();
+    for (source, i) in c.incoming.get(&path.to_lowercase()).into_iter().flatten() {
+        let doc = &c.notes[source];
+        let link = &doc.data.links[*i];
+        if !link.image {
+            list.push(occurrence(source, doc, link, ""))
+        }
+    }
+    list.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    Ok(list)
+}
+pub fn problems(c: &Catalog, root: &Path) -> Result<Vec<Occurrence>> {
+    c.complete()?;
+    let mut list = Vec::new();
+    for entry in &c.entries {
+        let Some(note) = c.notes.get(&entry.path) else {
+            continue;
+        };
+        for issue in &note.data.issues {
+            list.push(Occurrence {
+                path: entry.path.clone(),
+                line: issue.line,
+                version: note.version.clone(),
+                target: String::new(),
+                point: None,
+                image: false,
+                alias: String::new(),
+                origin: None,
+                message: issue.message.clone(),
+            })
+        }
+        for link in &note.data.links {
+            let message = if link.image {
+                if files::asset(root, &link.target).is_ok_and(|p| p.is_file()) {
+                    continue;
+                }
+                "图片不可用"
+            } else if !files::is_article(&link.target) {
+                continue;
+            } else if let Some(target) = c.note(&link.target) {
+                if link
+                    .point
+                    .as_ref()
+                    .is_some_and(|p| !target.data.points.iter().any(|t| &t.name == p))
+                {
+                    "知识点不存在或有歧义"
+                } else {
+                    continue;
+                }
+            } else {
+                "文章不可用"
+            };
+            list.push(occurrence(&entry.path, note, link, message));
+        }
+    }
+    Ok(list)
+}

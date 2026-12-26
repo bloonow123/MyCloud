@@ -1,247 +1,338 @@
-//! Managed files only. Validate directory ancestors before opening the workspace
-//! or publishing a batch; derive every leaf name from a validated ID or digest.
-use pulldown_cmark::{Event, Options, Parser, Tag};
+//! File boundary shared by editor saves, automatic link edits and the TODO file.
+//! IPC paths are always slash-separated and relative to the selected directory.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
-    error::Error,
-    fs::File,
-    io::{self, Read, Write},
-    path::{Component, Path},
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
-pub(crate) type Checked<T> = Result<T, Box<dyn Error>>;
-pub(crate) const TEXT_LIMIT: u64 = 16 * 1024 * 1024;
-pub(crate) const IMAGE_LIMIT: u64 = 8 * 1024 * 1024;
-
-pub(crate) fn digest(bytes: &[u8]) -> String {
+pub type Result<T> = std::result::Result<T, String>;
+pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-
-pub(crate) fn valid_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    bytes.len() <= 64
-        && bytes.first().is_some_and(u8::is_ascii_lowercase)
-        && id
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
-        && !matches!(id, "con" | "prn" | "aux" | "nul")
-        && !matches!(
-            bytes,
-            [b'c', b'o', b'm', b'0'..=b'9'] | [b'l', b'p', b't', b'0'..=b'9']
-        )
+pub fn body(raw: &str) -> &str {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw)
 }
-
-pub(crate) fn checked(path: &Path, directory: bool) -> Checked<bool> {
-    let info = match path.symlink_metadata() {
-        Ok(info) => info,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.into()),
-    };
-    if (directory && !info.is_dir()) || (!directory && !info.is_file()) {
-        return Err("工作区路径不是普通文件或目录".into());
+pub fn is_article(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".md")
+}
+pub fn hidden_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case(".mycloud")
+        || name.to_ascii_lowercase().ends_with(".assets")
+}
+pub fn assets(article: &str) -> String {
+    format!("{}.assets", &article[..article.len() - 3])
+}
+pub fn join(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
     }
+}
+pub fn component(name: &str) -> Result<()> {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if name.is_empty()
+        || name.ends_with([' ', '.'])
+        || name
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+        || matches!(
+            stem.as_str(),
+            "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
+        )
+        || (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(
+                &stem[3..],
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+    {
+        return Err(format!("文件或目录名无效：{name}"));
+    }
+    Ok(())
+}
+pub fn redirected(info: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         if info.file_attributes() & 0x400 != 0 {
-            return Err("工作区路径不能包含重解析点".into());
-        }
-        if !directory && winapi_util::file::information(&File::open(path)?)?.number_of_links() != 1
-        {
-            return Err("工作区文件不能是硬链接".into());
+            return true;
         }
     }
-    #[cfg(unix)]
+    info.file_type().is_symlink()
+}
+pub fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(m) if redirected(&m) => Err("不通过链接或重解析点读写文件".into()),
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+pub fn root(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err("请选择本机目录".into());
+    }
+    let dir = dunce::canonicalize(path).map_err(|e| e.to_string())?;
+    if !dir.is_dir()
+        || dir
+            .file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
     {
-        use std::os::unix::fs::MetadataExt;
-        if !directory && info.nlink() != 1 {
-            return Err("工作区文件不能是硬链接".into());
-        }
+        return Err("请选择普通文件目录".into());
     }
-    Ok(true)
+    fs::read_dir(&dir).map_err(|e| format!("无法打开目录：{e}"))?;
+    Ok(dir)
 }
 
-pub(crate) fn check_dirs(root: &Path) -> Checked<()> {
-    if !root.is_absolute() {
-        return Err("请选择本机独立目录".into());
+// Missing leaf is allowed for exclusive creation. Never follow a junction,
+// including one which replaced a directory since the last scan.
+fn child(root: &Path, rel: &str, allow_assets: bool) -> Result<PathBuf> {
+    if !metadata(root)?.is_some_and(|m| m.is_dir()) {
+        return Err("知识库目录已不可用".into());
     }
-    for component in root.components() {
-        match component {
-            Component::ParentDir | Component::CurDir => return Err("工作区路径不能跳转".into()),
-            #[cfg(windows)]
-            Component::Prefix(p) => {
-                use std::path::Prefix;
-                if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
-                    return Err("请选择本机磁盘上的目录".into());
-                }
-            }
-            #[cfg(windows)]
-            Component::Normal(name) => {
-                let name = name.to_string_lossy();
-                if name.ends_with(['.', ' ']) || name.contains(':') {
-                    return Err("工作区目录名无效".into());
-                }
-            }
-            _ => {}
+    let mut p = root.to_owned();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        component(part)?;
+        if hidden_dir(part) && !(allow_assets && part.to_ascii_lowercase().ends_with(".assets")) {
+            return Err("不能操作资源或保留目录".into());
+        }
+        p.push(part);
+        let m = metadata(&p)?;
+        if parts.peek().is_some() && !m.is_some_and(|m| m.is_dir()) {
+            return Err(format!("父目录不存在：{part}"));
         }
     }
-    // Resolving first would follow an ancestor link before we could reject it.
-    for parent in root.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        checked(parent, true)?;
+    Ok(p)
+}
+pub fn entry(root: &Path, rel: &str) -> Result<PathBuf> {
+    child(root, rel, false)
+}
+pub fn article(root: &Path, rel: &str) -> Result<PathBuf> {
+    if !is_article(rel) || rel.rsplit('/').next().unwrap().len() <= 3 {
+        return Err("请选择 Markdown 文章".into());
     }
+    entry(root, rel)
+}
+pub fn asset(root: &Path, rel: &str) -> Result<PathBuf> {
+    child(root, rel, true)
+}
+
+fn retry<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for ms in [20, 60, 120] {
+        match f() {
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+                std::thread::sleep(Duration::from_millis(ms))
+            }
+            other => return other,
+        }
+    }
+    f()
+}
+pub fn text(path: &Path) -> Result<String> {
+    let bytes = retry(|| fs::read(path)).map_err(|e| format!("无法读取文件：{e}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| "文件不是有效的 UTF-8，未转换或覆盖")?;
+    if text.contains('\0') {
+        return Err("文件包含二进制内容，未作为 Markdown 打开".into());
+    }
+    Ok(text)
+}
+#[derive(Serialize, Debug)]
+pub struct Document {
+    pub text: String,
+    pub version: String,
+}
+impl Document {
+    pub fn read(path: &Path) -> Result<Self> {
+        let text = text(path)?;
+        Ok(Self {
+            version: digest(text.as_bytes()),
+            text,
+        })
+    }
+}
+#[derive(Serialize, Debug)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum Save {
+    Saved { version: String },
+    Conflict { disk: Option<Document> },
+}
+
+fn stage(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let mut f = tempfile::Builder::new()
+        .prefix(".mycloud-write-")
+        .tempfile_in(path.parent().ok_or("目标无父目录")?)
+        .map_err(|e| format!("无法创建临时文件：{e}"))?;
+    f.write_all(bytes)
+        .and_then(|_| f.as_file().sync_all())
+        .map_err(|e| format!("无法完整写入文件：{e}"))?;
+    Ok(f)
+}
+pub fn create(path: &Path, bytes: &[u8]) -> Result<()> {
+    stage(path, bytes)?
+        .persist_noclobber(path)
+        .map_err(|e| format!("无法新建，目标可能已存在：{}", e.error))?;
     Ok(())
 }
-
-pub(crate) fn sync_dir(_dir: &Path) -> Checked<()> {
+pub fn save(path: &Path, base: &str, new: &str) -> Result<Save> {
+    if new.contains('\0') {
+        return Err("正文含空字符，未写入".into());
+    }
+    let hash = digest(new.as_bytes());
+    let Some(info) = metadata(path)? else {
+        return Ok(Save::Conflict { disk: None });
+    };
+    let disk = Document::read(path)?;
+    if disk.text == new {
+        return Ok(Save::Saved { version: hash });
+    }
+    if disk.version != base {
+        return Ok(Save::Conflict { disk: Some(disk) });
+    }
+    if info.permissions().readonly() {
+        return Err("文件只读，仍保留未保存内容".into());
+    }
+    let staged = stage(path, new.as_bytes())?;
     #[cfg(unix)]
-    File::open(_dir)?.sync_all()?;
-    Ok(())
-}
-
-pub(crate) fn create(path: &Path, bytes: &[u8]) -> Checked<()> {
-    let mut file = File::create_new(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
-}
-
-// Never overwrite an existing name, and do not discard a durable stage if
-// the rename fails: it may already be named in a committed image record.
-pub(crate) fn publish_new(stage: &Path, target: &Path) -> Checked<()> {
-    let mut file = tempfile::TempPath::try_from_path(stage)?;
-    file.disable_cleanup(true);
-    file.persist_noclobber(target).map_err(|e| e.error)?;
-    Ok(())
-}
-
-pub(crate) fn read_file(path: &Path, limit: u64) -> Checked<Vec<u8>> {
-    if !checked(path, false)? {
-        return Err("工作区缺少文件，请保留现场".into());
+    fs::set_permissions(staged.path(), info.permissions()).map_err(|e| e.to_string())?;
+    // Staging can take time. Re-read immediately before atomic publication.
+    if metadata(path)?.is_none() {
+        return Ok(Save::Conflict { disk: None });
     }
-    let file = File::open(path)?;
-    let size = file.metadata()?.len();
-    if size > limit {
-        return Err("文件超出大小限制".into());
-    }
-    let mut data = Vec::with_capacity(size as usize);
-    file.take(limit.saturating_add(1)).read_to_end(&mut data)?;
-    if data.len() as u64 > limit {
-        return Err("文件超出大小限制".into());
-    }
-    Ok(data)
-}
-
-pub(crate) fn valid_image_name(name: &str) -> bool {
-    let Some((hash, ext)) = name.split_once('.') else {
-        return false;
-    };
-    hash.len() == 64
-        && hash.bytes().all(|b| matches!(b, b'a'..=b'f' | b'0'..=b'9'))
-        && matches!(ext, "png" | "jpg" | "gif" | "webp")
-}
-
-pub(crate) fn images(text: &str) -> Checked<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
-    if !text.contains("![") {
-        return Ok(names);
-    }
-    let options = Options::ENABLE_MATH | Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    for event in Parser::new_ext(text, options) {
-        let Event::Start(Tag::Image { dest_url, .. }) = event else {
-            continue;
-        };
-        // Other links stay in the Markdown; they never become filesystem reads.
-        if let Some(name) = dest_url.strip_prefix("assets/") {
-            if !valid_image_name(name) {
-                return Err("受管图片必须使用有效的摘要文件名".into());
+    let current = Document::read(path)?;
+    if current.text != disk.text {
+        return Ok(if current.text == new {
+            Save::Saved { version: hash }
+        } else {
+            Save::Conflict {
+                disk: Some(current),
             }
-            names.insert(name.to_owned());
-        }
+        });
     }
-    Ok(names)
+    staged
+        .persist(path)
+        .map_err(|e| format!("文件可能正被占用，未完成保存：{}", e.error))?;
+    Ok(Save::Saved { version: hash })
 }
 
-pub(crate) fn check_image(name: &str, data: &[u8]) -> Checked<()> {
-    if data.len() as u64 > IMAGE_LIMIT || !valid_image_name(name) {
-        return Err("图片大小或文件名无效".into());
+fn image_kind(bytes: &[u8]) -> Result<(&'static str, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Ok(("image/png", "png"))
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Ok(("image/jpeg", "jpg"))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Ok(("image/gif", "gif"))
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Ok(("image/webp", "webp"))
+    } else if bytes.starts_with(b"BM") {
+        Ok(("image/bmp", "bmp"))
+    } else {
+        Err("无法识别图片，请使用 PNG、JPEG、GIF、WebP 或 BMP".into())
     }
-    let valid = match &name[65..] {
-        "png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "jpg" => data.starts_with(b"\xff\xd8\xff"),
-        "gif" => data.starts_with(b"GIF89a") || data.starts_with(b"GIF87a"),
-        "webp" => data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"),
-        _ => false,
-    };
-    if !valid || name[..64] != digest(data) {
-        return Err("图片类型或内容摘要不符".into());
+}
+pub fn image_bytes(root: &Path, rel: &str) -> Result<Vec<u8>> {
+    let path = asset(root, rel)?;
+    let bytes = fs::read(path).map_err(|e| format!("无法读取图片：{e}"))?;
+    image_kind(&bytes)?;
+    Ok(bytes)
+}
+pub fn data_url(root: &Path, rel: &str) -> Result<String> {
+    let bytes = image_bytes(root, rel)?;
+    let (mime, _) = image_kind(&bytes)?;
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+}
+pub fn insert_image(root: &Path, rel: &str, bytes: &[u8]) -> Result<String> {
+    if !article(root, rel)?.is_file() {
+        return Err("请先保存或重新打开文章".into());
     }
-    Ok(())
+    let (_, ext) = image_kind(bytes)?;
+    let dir = assets(rel);
+    let folder = asset(root, &dir)?;
+    if !folder.exists() {
+        fs::create_dir(&folder).map_err(|e| e.to_string())?
+    }
+    let target = format!("{dir}/{}.{ext}", digest(bytes));
+    let path = asset(root, &target)?;
+    if path.exists() {
+        if fs::read(&path).map_err(|e| e.to_string())? != bytes {
+            return Err("同名图片内容不同，未覆盖".into());
+        }
+    } else {
+        create(&path, bytes)?
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
-
     #[test]
-    fn identifiers_are_safe_leaf_components_on_all_hosts() {
-        for id in [
-            "", "ABC", "2id", "_x", "../x", "/x", r"..\x", "x:stream", "con", "nul", "aux", "prn",
-            "com1", "lpt9",
+    fn open_paths_never_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        for bad in [
+            "../a.md",
+            "C:/a.md",
+            "C:a.md",
+            "/a.md",
+            "..\\a.md",
+            ".git/a.md",
+            "CON.md",
+            "a .",
+            "a:b.md",
+            "a.assets/x.md",
+            "file.jpg",
         ] {
-            assert!(!valid_id(id), "{id:?}");
-        }
-        assert!(valid_id("com1-safe_note"));
-        assert!(valid_id(&"a".repeat(64)));
-        assert!(!valid_id(&"a".repeat(65)));
-        assert!(check_dirs(Path::new("relative")).is_err());
-        let dir = tempdir().unwrap();
-        assert!(check_dirs(&dir.path().join("nested/../sibling")).is_err());
-    }
-
-    #[test]
-    fn managed_reads_preserve_bytes_bound_size_and_reject_file_aliases() {
-        let dir = tempdir().unwrap();
-        let note = dir.path().join("note.md");
-        let raw = "原文\r\n".as_bytes();
-        create(&note, raw).unwrap();
-        assert!(create(&note, b"replacement").is_err());
-        assert!(read_file(&note, raw.len() as u64 - 1).is_err());
-        assert_eq!(read_file(&note, raw.len() as u64).unwrap(), raw);
-        assert!(check_dirs(&note.join("assets")).is_err());
-        std::fs::hard_link(&note, dir.path().join("alias.md")).unwrap();
-        assert!(read_file(&note, TEXT_LIMIT).is_err());
-    }
-
-    #[test]
-    fn only_markdown_images_reference_managed_files() {
-        let name = format!("{}.png", digest(b"sample"));
-        let second = format!("{}.jpg", digest(b"second"));
-        let text = format!(
-            "![空 格 \\[图\\]](assets/{name} \"图 1\")\n\n![](assets/{second})\n\n![远程](https://example.org/a.png)"
-        );
-        assert_eq!(images(&text).unwrap(), BTreeSet::from([name, second]));
-        let example = "![仅示例](assets/not-a-real-file.png)";
-        let literal = format!(
-            "\\{example}\n\n<!-- {example} -->\n\n~~~md\n{example}\n~~~\n\n    {example}\n\n`{example}`\n\n${example}$\n\n[普通链接](assets/sample.png)"
-        );
-        assert!(images(&literal).unwrap().is_empty());
-        for path in ["../x", r"..\a.png", "/x", "a.svg", "x.png?cache"] {
-            assert!(images(&format!("![](assets/{path})")).is_err());
+            assert!(article(tmp.path(), bad).is_err(), "{bad}");
         }
     }
-
     #[test]
-    fn image_hash_extension_and_file_signature_must_all_agree() {
-        let gif = b"GIF89aexample";
-        let hash = digest(gif);
-        let name = format!("{hash}.gif");
-        check_image(&name, gif).unwrap();
-        assert!(check_image(&name, b"GIF89achanged").is_err());
-        assert!(check_image(&format!("{hash}.webp"), gif).is_err());
-        assert!(check_image(&format!("{hash}.gif:extra.gif"), gif).is_err());
-        assert!(check_image(&format!("{hash}0.gif"), gif).is_err());
-        assert!(check_image(&name, &vec![0; IMAGE_LIMIT as usize + 1]).is_err());
+    fn exact_save_and_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("试写.md");
+        let a = "\u{feff}甲 \r\n\n **中文** \r\n";
+        create(&p, a.as_bytes()).unwrap();
+        assert!(create(&p, b"ignored").is_err());
+        let base = Document::read(&p).unwrap().version;
+        assert!(matches!(save(&p, &base, a), Ok(Save::Saved { .. })));
+        let b = a.replace('甲', "乙");
+        fs::write(&p, &b).unwrap();
+        assert!(matches!(
+            save(&p, &base, "丙"),
+            Ok(Save::Conflict { disk: Some(_) })
+        ));
+        assert_eq!(text(&p).unwrap(), b);
+        assert!(matches!(save(&p, &base, &b), Ok(Save::Saved { .. })));
+        let ver = digest(b.as_bytes());
+        assert!(matches!(save(&p, &ver, a), Ok(Save::Saved { .. })));
+        assert_eq!(text(&p).unwrap(), a);
+        fs::remove_file(&p).unwrap();
+        assert!(matches!(
+            save(&p, &base, a),
+            Ok(Save::Conflict { disk: None })
+        ));
+        assert!(!p.exists())
+    }
+    #[test]
+    fn independent_assets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let png = b"\x89PNG\r\n\x1a\n12345";
+        for name in ["甲.md", "乙.md"] {
+            create(&root.join(name), b"").unwrap();
+            let img = insert_image(root, name, png).unwrap();
+            assert_eq!(image_bytes(root, &img).unwrap(), png);
+            assert!(img.starts_with(&assets(name)));
+        }
     }
 }

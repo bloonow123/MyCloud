@@ -1,6 +1,6 @@
 [package]
 name = "mycloud"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -13,16 +13,18 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+notify = "8.2"
+rayon = "1.12"
+percent-encoding = "2"
+dunce = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 base64 = "0.22"
 sha2 = "0.10"
-uuid = "1"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-winapi-util = "0.1"
-windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
+trash = {version = "5.4.2", default-features = false, features = ["coinit_apartmentthreaded"]}
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
 
 [profile.release]
 strip = true

@@ -1,36 +1,55 @@
 <script setup lang="ts">
-import { ArrowLeft, CloudDownload, FolderClock, FolderOpen, FolderPlus } from '@lucide/vue'
-
-defineProps<{ current?:string; busy:boolean; error:string }>()
-defineEmits<{
-  choose:[action:'open'|'create']
-  recover:[source:'backup'|'github']
-  back:[]
-}>()
+import {ref} from 'vue'
+import {ArrowLeft, FolderOpen, FolderPlus, GitBranch} from '@lucide/vue'
+import Modal from './Modal.vue'
+defineProps<{current?:string; busy:boolean; error:string}>()
+const emit=defineEmits<{choose:[name?:string,url?:string];back:[];clear:[]}>()
+const action=ref<'new'|'clone'>()
+const name=ref(''),url=ref('')
+function start(mode:'new'|'clone'){
+  name.value=url.value=''
+  emit('clear')
+  action.value=mode
+}
+function close(){action.value=undefined;emit('clear')}
 </script>
-
 <template>
   <section class="picker" aria-label="选择本地知识库">
     <div class="logo"><img src="./cloud.svg" alt="">MyCloud</div>
     <div class="choose">
       <h1>本地知识库</h1>
-      <p>打开已有的知识库，或选择一个空文件夹开始写作。</p>
+      <p>打开一个 Markdown 目录，或从一篇新文章开始。</p>
       <div class="choices">
-        <button class="primary" :disabled="busy" @click="$emit('choose','open')"><FolderOpen/>打开知识库</button>
-        <button :disabled="busy" @click="$emit('choose','create')"><FolderPlus/>新建知识库</button>
+        <button class="primary" :disabled="busy" @click="emit('choose')"><FolderOpen/>打开知识库</button>
+        <button :disabled="busy" @click="start('new')"><FolderPlus/>新建知识库</button>
       </div>
       <div class="more">
-        <button :disabled="busy" @click="$emit('recover','backup')"><FolderClock/>恢复本机备份</button>
-        <button :disabled="busy" @click="$emit('recover','github')"><CloudDownload/>从 GitHub 接入</button>
+        <button :disabled="busy" @click="start('clone')"><GitBranch/>从 Git 克隆</button>
       </div>
       <div class="feedback" aria-live="polite">
         <span v-if="busy">正在准备知识库…</span>
-        <span v-else-if="error" role="alert">{{ error }}</span>
-        <span v-else-if="current">切换前会保留未保存的草稿，不会自动发布正文。</span>
+        <span v-else-if="error&&!action" role="alert">{{error}}</span>
       </div>
     </div>
-    <button class="back" v-if="current" :disabled="busy" :title="current" @click="$emit('back')"><ArrowLeft/><span>返回「{{ current }}」</span></button>
-    <div v-else class="hint">笔记与图片保存在这台电脑上，无需联网。</div>
+    <button class="back" v-if="current" :disabled="busy" @click="emit('back')"><ArrowLeft/><span>返回「{{current}}」</span></button>
+    <div v-else class="hint">本地写作无需网络，知识库中的文件可以直接使用。</div>
+    <Modal v-if="action" :title="action==='clone'?'从 Git 克隆':'新建知识库'" :busy="busy" @close="close">
+      <form @submit.prevent="emit('choose',name.trim(),action==='clone'?url.trim():undefined)">
+        <template v-if="action==='clone'">
+          <label for="remote-url">仓库地址</label>
+          <input v-model="url" id="remote-url" placeholder="https://… 或 SSH 地址" autofocus required>
+          <small>使用系统 Git 配置，请勿在地址中填写口令或令牌。</small>
+        </template>
+        <label for="new-library">本地目录名</label>
+        <input v-model="name" id="new-library" :autofocus="action==='new'" placeholder="例如：我的笔记" required>
+        <small>下一步选择存放位置，在其中新建此目录。</small>
+        <div v-if="error" role="alert">{{error}}</div>
+        <div class="row">
+          <button type="button" :disabled="busy" @click="close">取消</button>
+          <button class="primary" :disabled="busy||!name.trim()||action==='clone'&&!url.trim()">{{busy?'处理中…':'选择存放位置'}}</button>
+        </div>
+      </form>
+    </Modal>
     <svg class="landscape" viewBox="0 0 860 740" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">
       <defs>
         <linearGradient id="mist" x2="0" y2="1">

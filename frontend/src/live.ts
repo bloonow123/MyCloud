@@ -1,13 +1,12 @@
 import { EditorState, Facet, StateEffect, StateField, type Extension, type Range } from '@codemirror/state'
-import { Decoration, EditorView, ViewPlugin, WidgetType, type ViewUpdate } from '@codemirror/view'
+import { Decoration, EditorView, ViewPlugin, hoverTooltip, WidgetType, type ViewUpdate } from '@codemirror/view'
 import { paragraphKeys, tableCells } from './blockKeys'
 import { syntaxTree } from '@codemirror/language'
 import { GFM, parser, type MarkdownConfig } from '@lezer/markdown'
 import katex from 'katex'
-import { Embed, type EmbedActions, type OpenPage, type PointNavigation } from './embeds'
+import { linkURL, pointMarker, structureState } from './editorStructure'
+import type { SyntaxNode } from '@lezer/common'
 import './live.css'
-
-import { desktopCall, desktopLibrary } from './desktop/api'
 
 // Let Markdown consume escapes, inline code and fences before recognizing math.
 export const mathSyntax: MarkdownConfig = {
@@ -63,288 +62,266 @@ function formula(el: HTMLElement, text: string, displayMode: boolean) {
   }
 }
 
-function renderTable(root: HTMLElement, source: string) {
-  const lines = source.split('\n')
-  const alignment = tableCells(lines[1]).map(({text:value}) => {
-    const s = value.trim()
-    return s.endsWith(':') ? (s.startsWith(':') ? 'center' : 'right') : 'left'
-  })
-  const table = document.createElement('table')
-  root.append(table)
-  let offset = 0
-  for (const [index, line] of lines.entries()) {
-    if (index !== 1) {
-      const row = table.insertRow()
-      for (const [column, item] of tableCells(line).entries()) {
-        const cell = document.createElement(index ? 'td' : 'th')
-        const value = item.text.replace(/\\\|/g, '|')
-        cell.dataset.offset = String(offset + item.from)
-        cell.style.textAlign = alignment[column] || 'left'
-        if (/^\$[^$]+\$$/.test(value)) formula(cell, value.slice(1, -1), false)
-        else {
-          // A soft break in a table is not a source newline. Do not
-          // interpret any other markup from the cell as HTML.
-          for (const part of value.split(/<br\s*\/?>/i)) {
-            if (cell.hasChildNodes()) cell.append(document.createElement('br'))
-            cell.append(document.createTextNode(part))
-          }
-        }
-        row.append(cell)
-      }
-    }
-    offset += line.length + 1
-  }
-}
-
-type PreviewKind = 'Image' | 'Table' | 'InlineMath' | 'DisplayMath'
-
-export const imageTypes: Record<string, string> = {png:'image/png', jpg:'image/jpeg', webp:'image/webp', gif:'image/gif'}
-const imagePath = /^assets\/([a-f0-9]{64}\.(?:png|jpg|webp|gif))$/
-const imageReads = new Map<string, Promise<{data:string}>>()
-
-// Pasted links and embeds may reference an existing image outside this note.
-// Share only in-flight reads, never add fetched bytes to the draft's uploads.
-function loadImage(img:HTMLImageElement, name:string, failed:()=>void, data?:string) {
-  const prefix = 'data:' + imageTypes[name.slice(name.indexOf('.')+1)] + ';base64,'
-  img.onerror = failed
-  if (data !== undefined) {
-    img.src = prefix + data
-    return
-  }
-  const library = desktopLibrary.value
-  const key = library + '/' + name
-  let request = imageReads.get(key)
-  if (!request) {
-    request = desktopCall<{data:string}>(library,'image',{name}).finally(()=>imageReads.delete(key))
-    imageReads.set(key,request)
-  }
-  void request.then(({data})=>{
-    if (img.isConnected) img.src = prefix + data
-  },()=>{
-    if (img.isConnected) failed()
-  })
-}
-
-class Preview extends WidgetType {
-  constructor(readonly kind: PreviewKind, readonly raw: string, readonly image = '', readonly data?: string) { super() }
-
-  eq(other: Preview) {
-    return this.kind === other.kind && this.raw === other.raw && this.data === other.data
-  }
-
-  toDOM(view: EditorView) {
-    const root = document.createElement('span')
-    root.className = 'mc-preview mc-' + this.kind.toLowerCase()
-    root.title = '点击编辑源码'
-    let offset = 1
-    if (this.kind === 'Image') {
-      const img = document.createElement('img')
-      img.alt = this.raw.slice(2, this.raw.indexOf(']'))
-      img.onload = () => view.requestMeasure()
-      loadImage(img, this.image, () => {
-        root.textContent = this.raw
-        root.classList.add('mc-invalid')
-        view.requestMeasure()
-      }, this.data)
-      root.append(img)
-      offset = 2
-    } else if (this.kind === 'Table') {
-      renderTable(root, this.raw)
-    } else {
-      const display = this.kind === 'DisplayMath'
-      offset = display ? 2 : 1
-      const body = this.raw.slice(offset, -offset)
-      offset += body.length - body.trimStart().length
-      formula(root, body.trim(), display)
-    }
-    // Widgets may be reused after text was inserted above them. Resolve on click.
-    root.onmousedown = event => {
-      if (event.button !== 0 || view.compositionStarted) return
-      event.preventDefault()
-      const cell = (event.target as Element).closest<HTMLElement>('[data-offset]')
-      const head = view.posAtDOM(root) + (cell ? Number(cell.dataset.offset) : offset)
-      const anchor = event.shiftKey ? view.state.selection.main.anchor : head
-      view.dispatch({ selection: { anchor, head } })
-      view.focus()
-    }
-    return root
-  }
-}
-
-type LookupImage = (name: string) => string | undefined
-type Span = { from: number; to: number }
-
 const marks: Record<string, string> = {
   StrongEmphasis: 'mc-strong', Emphasis: 'mc-em', Strikethrough: 'mc-strike',
   InlineCode: 'mc-inline-code', Autolink: 'mc-link',
 }
 
-const pageURL = /^([a-z][a-z0-9_-]{0,63})\.md(?:#mc-([a-f0-9]{32}))?$/
-const pointURL = /^mc:([a-f0-9-]{36})\/([a-f0-9-]{36})$/
-
-class PointLabel extends WidgetType {
-  constructor(readonly id:string,readonly label:string,readonly muted:boolean) { super() }
-  eq(other:PointLabel) { return this.id===other.id && this.label===other.label && this.muted===other.muted }
-  toDOM() {
-    const text=document.createElement('span')
-    text.className='mc-link mc-point'+(this.muted?' mc-grey':'')
-    text.dataset.pointId=this.id
-    text.textContent=this.label
-    text.title='Ctrl / ⌘ + 点击打开知识点'
-    return text
-  }
-  ignoreEvent() { return false }
+const excerptParser = parser.configure([GFM,mathSyntax])
+type Definitions = ReadonlyMap<string,string>
+export type LinkActions = {
+  openLink:(url:string)=>void
+  preview:(url:string)=>Promise<string>
+  readImage:(url:string)=>Promise<string>
 }
 
-const excerptParser = parser.configure([GFM,mathSyntax])
-
-// Reuse the same Markdown grammar without creating nested editors. Only
-// backend-provided embed nodes may expand; unknown HTML stays literal text.
-function renderExcerpt(root:HTMLElement, text:string, open:OpenPage, points:PointNavigation) {
-  const block = document.createElement('div')
-  block.className = 'mc-embed-text'
-  root.append(block)
-  if (text.length > 120000) {
-    block.textContent = text
-    return
-  }
-  const tree = excerptParser.parse(text)
-  type Node = typeof tree.topNode
-  function render(parent:HTMLElement, node:Node) {
-    const { name, from, to } = node
-    const raw = () => text.slice(from,to)
-    if (['EmphasisMark','StrikethroughMark','HeaderMark','CodeMark'].includes(name)) return
-    if (name === 'Escape') return parent.append(raw().slice(1))
-    if (name === 'Link' || name === 'Image') {
-      const url = node.getChild('URL')
-      const [start,end] = node.getChildren('LinkMark')
-      if (!url || !start || !end) return parent.append(raw())
-      const path = text.slice(url.from,url.to)
-      const label = text.slice(start.to,end.from).replace(/\\(.)/g,'$1')
-      const page = pageURL.exec(path), target=pointURL.exec(path)?.[2]
-      if (name === 'Link' && (page || target)) {
-        const link = document.createElement('button')
-        link.type = 'button'
-        link.className = 'mc-link'
-        link.textContent = target ? points.resolve(target)?.name ?? label : label
-        link.onclick = ()=>target ? points.open(target) : open(page![1],page![2])
-        return parent.append(link)
-      }
-      const image = name === 'Image' && imagePath.exec(path)
-      if (image) {
-        const img = document.createElement('img')
-        img.alt = label
-        img.loading = 'lazy'
-        loadImage(img,image[1],()=>img.replaceWith('图片无法加载：'+label))
-        return parent.append(img)
-      }
-      return parent.append(raw())
-    }
-    const span = document.createElement('span')
-    if (name === 'InlineMath' || name === 'DisplayMath') {
-      const display = name==='DisplayMath'
-      const n = display ? 2 : 1
-      span.className = display ? 'mc-displaymath' : 'mc-inlinemath'
-      formula(span,raw().slice(n,-n).trim(),display)
-    } else if (name==='Table') {
-      span.className = 'mc-table'
-      renderTable(span,raw())
+// Only text and a small set of formatting nodes are rendered; arbitrary HTML
+// in a Markdown file is never inserted into the webview.
+function renderInline(parent:HTMLElement, source:string, node:SyntaxNode, definitions:Definitions) {
+  let offset=node.from
+  for (let part=node.firstChild; part; part=part.nextSibling) {
+    const {name,from,to}=part
+    parent.append(source.slice(offset,from))
+    const raw=source.slice(from,to)
+    offset=to
+    if (['EmphasisMark','StrikethroughMark','CodeMark','HeaderMark'].includes(name)) continue
+    if (name==='Escape') { parent.append(raw.slice(1)); continue }
+    if (name==='HTMLTag' && /^<br\s*\/?>$/i.test(raw)) { parent.append(document.createElement('br')); continue }
+    const span=document.createElement('span')
+    if (name==='InlineMath' || name==='DisplayMath') {
+      const display=name==='DisplayMath', n=display?2:1
+      span.className=display?'mc-displaymath':'mc-inlinemath'
+      formula(span,raw.slice(n,-n).trim(),display)
+    } else if (name==='Link') {
+      const url=linkURL(part,(a,b)=>source.slice(a,b),definitions)
+      const [left,right]=part.getChildren('LinkMark')
+      if (!url || !left || !right) { parent.append(raw); continue }
+      span.className='mc-link'
+      span.dataset.url=url
+      span.textContent=source.slice(left.to,right.from).replace(/\\(.)/g,'$1')
     } else if (name==='FencedCode' || name==='CodeBlock') {
-      span.className = 'mc-embed-code'
-      span.textContent = node.getChildren('CodeText').map(c=>text.slice(c.from,c.to)).join('\n')
-    } else if (node.firstChild) {
-      span.className = name.startsWith('ATXHeading') ? 'mc-embed-heading' : (marks[name] || '')
-      let at = from
-      for (let child:Node|null = node.firstChild; child; child=child.nextSibling) {
-        const gap = text.slice(at,child.from)
-        span.append(name==='Document' ? gap.replace(/\n(?:[ \t]*\n){2,}/g,'\n\n') : gap)
-        render(span,child)
-        at = child.to
-      }
-      span.append(text.slice(at,to))
-    } else return parent.append(raw())
+      span.className='mc-inline-code'
+      span.textContent=part.getChildren('CodeText').map(p=>source.slice(p.from,p.to)).join('\n')
+    } else if (name==='Table') {
+      span.className='mc-table'
+      renderTable(span,raw,definitions)
+    } else if (part.firstChild) {
+      span.className=marks[name] ?? (name.startsWith('ATXHeading')?'mc-strong':'')
+      renderInline(span,source,part,definitions)
+    } else {
+      parent.append(raw)
+      continue
+    }
     parent.append(span)
   }
-  render(block,tree.topNode)
+  parent.append(source.slice(offset,node.to))
 }
 
-function decorate(state: EditorState, span: Span, imageData: LookupImage, actions:EmbedActions) {
-  const { doc, selection } = state
-  const ranges: Range<Decoration>[] = []
-  const active = (from: number, to: number) => selection.ranges.some(r => r.from <= to && r.to >= from)
-  function hide(from: number, to: number) {
-    if (to > from) ranges.push(Decoration.replace({}).range(from, to))
+function renderTable(root:HTMLElement, source:string, definitions:Definitions) {
+  const lines=source.split('\n')
+  const alignment=tableCells(lines[1]).map(({text:value})=>{
+    const s=value.trim()
+    return s.endsWith(':') ? (s.startsWith(':') ? 'center' : 'right') : 'left'
+  })
+  const table=document.createElement('table')
+  root.append(table)
+  // Lezer omits empty cells. Match by source offset rather than column,
+  // so navigation and rendering still agree after empty or escaped values.
+  const content=new Map<number,SyntaxNode>()
+  excerptParser.parse(source).iterate({
+    enter({name,node,from}) {
+      if (name==='TableCell') { content.set(from,node); return false }
+    },
+  })
+  let offset=0
+  for (const [index,line] of lines.entries()) {
+    if (index!==1) {
+      const row=table.insertRow()
+      for (const [column,item] of tableCells(line).entries()) {
+        const cell=document.createElement(index?'td':'th')
+        const pos=offset+item.from
+        cell.dataset.offset=String(pos)
+        cell.style.textAlign=alignment[column] || 'left'
+        const node=content.get(pos)
+        if (node) renderInline(cell,source,node,definitions)
+        else cell.textContent=item.text.replace(/\\\|/g,'|')
+        row.append(cell)
+      }
+    }
+    offset+=line.length+1
   }
-  function line(pos: number, cls: string) {
-    ranges.push(Decoration.line({ class: cls }).range(pos))
+}
+
+type PreviewKind='Image'|'Table'|'InlineMath'|'DisplayMath'|'Point'
+type Span={from:number;to:number}
+type ImageReader=LinkActions['readImage']
+
+class Preview extends WidgetType {
+  constructor(readonly kind:PreviewKind,readonly raw:string,readonly read:ImageReader,
+              readonly value:string, readonly definitions?:Definitions) { super() }
+  eq(other:Preview) {
+    return this.kind===other.kind && this.raw===other.raw && this.value===other.value &&
+      this.read===other.read && this.definitions===other.definitions
   }
-  function mark(from: number, to: number, cls: string) {
-    if (to > from) ranges.push(Decoration.mark({ class: cls }).range(from, to))
+  toDOM(view:EditorView) {
+    const root=document.createElement('span')
+    root.className='mc-preview mc-'+this.kind.toLowerCase()
+    let offset=1
+    if (this.kind==='Image') {
+      const img=document.createElement('img')
+      img.alt=this.raw.slice(2,this.raw.indexOf(']'))
+      img.onload=()=>view.requestMeasure()
+      const failed=()=>{
+        root.textContent=this.raw
+        root.classList.add('mc-invalid')
+        if (root.isConnected) view.requestMeasure()
+      }
+      img.onerror=failed
+      root.append(img)
+      void this.read(this.value).then(data=>{
+        if (!img.isConnected) return
+        if (/^data:image\/(png|gif|jpeg|webp|bmp);base64,/i.test(data)) img.src=data
+        else failed()
+      },failed)
+      offset=2
+    } else if (this.kind==='Table') {
+      renderTable(root,this.raw,this.definitions!)
+    } else if (this.kind==='Point') {
+      root.classList.add('mc-boundary')
+      if (!this.value) root.classList.add('mc-end')
+      root.textContent=this.value?'◇  '+this.value:'└  结束'
+    } else {
+      const display=this.kind==='DisplayMath'
+      offset=display?2:1
+      const body=this.raw.slice(offset,-offset)
+      offset+=body.length-body.trimStart().length
+      formula(root,body.trim(),display)
+    }
+    // Resolve at click time: a widget can survive edits above it.
+    root.onmousedown=event=>{
+      if (event.button!==0 || view.compositionStarted || view.state.readOnly) return
+      if ((event.ctrlKey||event.metaKey) && (event.target as Element).closest('[data-url]')) return
+      event.preventDefault()
+      const cell=(event.target as Element).closest<HTMLElement>('[data-offset]')
+      const start=view.posAtDOM(root)
+      const head=start+(cell?Number(cell.dataset.offset):offset)
+      const anchor=event.shiftKey ? view.state.selection.main.anchor : head
+      view.dispatch({selection:{anchor,head}})
+      view.focus()
+    }
+    return root
+  }
+  ignoreEvent(event:Event) { return !(event.target as Element)?.closest?.('[data-url]') }
+}
+
+function linkAt(view:EditorView, pos:number) {
+  const {state}=view
+  for (let node:SyntaxNode|null=syntaxTree(state).resolve(pos,1);node;node=node.parent) {
+    if (node.name==='Link') return linkURL(node,(a,b)=>state.sliceDoc(a,b),state.field(structureState).definitions)
+  }
+}
+
+// Use the source range in raw mode and decorated anchors in live/read modes.
+// Preview text is fetched only on demand. The source document never contains it.
+export function linkNavigation(actions:LinkActions) {
+  return [
+    EditorView.domEventHandlers({
+      mousedown(event,view) {
+        if (event.button!==0 || view.compositionStarted || (!view.state.readOnly && !event.ctrlKey && !event.metaKey)) return false
+        const target=(event.target as Element).closest<HTMLElement>('[data-url]')
+        const pos=target?null:view.posAtCoords({x:event.clientX,y:event.clientY})
+        const url=target?.dataset.url || (pos==null?undefined:linkAt(view,pos))
+        if (!url) return false
+        event.preventDefault()
+        actions.openLink(url)
+        return true
+      },
+    }),
+    hoverTooltip(async(view,pos,side)=>{
+      const url=linkAt(view,side===-1?Math.max(0,pos-1):pos)
+      if (!url || /^[a-z][a-z0-9+.-]*:/i.test(url)) return null
+      const doc=view.state.doc
+      let text:string
+      try { text=await actions.preview(url) }
+      catch { return null }
+      if (!text || view.state.doc!==doc) return null
+      return {
+        pos,above:true,
+        create() {
+          const dom=document.createElement('div')
+          dom.className='mc-tooltip'
+          const title=document.createElement('div')
+          title.textContent=url
+          const body=document.createElement('div')
+          const excerpt=text.length>3000?text.slice(0,3000)+'…':text
+          renderInline(body,excerpt,excerptParser.parse(excerpt).topNode,new Map())
+          dom.append(title,body)
+          return {dom}
+        },
+      }
+    },{hoverTime:380,hideOnChange:true}),
+  ]
+}
+
+function decorate(state:EditorState, span:Span, read:ImageReader) {
+  const {doc,selection}=state
+  const definitions=state.field(structureState).definitions
+  const ranges:Range<Decoration>[]=[]
+  const active=(from:number,to:number)=>!state.readOnly && selection.ranges.some(r=>r.from<=to && r.to>=from)
+  function hide(from:number,to:number) {
+    if (to>from) ranges.push(Decoration.replace({}).range(from,to))
+  }
+  function line(pos:number,cls:string) {
+    ranges.push(Decoration.line({class:cls}).range(pos))
+  }
+  function mark(from:number,to:number,cls:string) {
+    if (to>from) ranges.push(Decoration.mark({class:cls}).range(from,to))
+  }
+  function preview(kind:PreviewKind,from:number,to:number,value='') {
+    const block=kind!=='Point' && doc.lineAt(from).from===from && doc.lineAt(to).to===to
+    const widget=new Preview(kind,doc.sliceString(from,to),read,value,kind==='Table'?definitions:undefined)
+    ranges.push(Decoration.replace({widget,block}).range(from,to))
   }
   syntaxTree(state).iterate({
     ...span,
     enter(ref) {
-      const { name, from, to } = ref
-      if (name === 'Table' || name === 'DisplayMath' || name === 'InlineMath' || name === 'Image') {
-        if (active(from, to)) return false
-        let image = ''
-        if (name === 'Image') {
-          const path = ref.node.getChild('URL')
-          if (!path) return false
-          const match = imagePath.exec(doc.sliceString(path.from, path.to))
-          if (!match) return false
-          image = match[1]
-        }
-        const block = doc.lineAt(from).from === from && doc.lineAt(to).to === to
-        const widget = new Preview(name, doc.sliceString(from, to), image, image ? imageData(image) : undefined)
-        ranges.push(Decoration.replace({ widget, block }).range(from, to))
+      const {name,from,to}=ref
+      const marker=pointMarker(doc,name,from)
+      if (marker) {
+        const {row}=marker
+        if (!active(row.from,row.to)) preview('Point',row.from,row.to,marker.name)
+        else mark(row.from,row.to,'mc-boundary-source')
+        return false
+      }
+      if (name==='Table' || name==='DisplayMath' || name==='InlineMath' || name==='Image') {
+        if (active(from,to)) return false
+        if (name==='Image') {
+          const url=linkURL(ref.node,(a,b)=>doc.sliceString(a,b),definitions)
+          if (url && !/^(?:[a-z][a-z0-9+.-]*:|[\\/])/i.test(url)) preview(name,from,to,url)
+        } else preview(name,from,to)
         return false
       }
       if (name.startsWith('ATXHeading')) {
-        line(doc.lineAt(from).from, 'mc-heading mc-h' + name.slice(-1))
-        if (!active(from, to)) {
+        line(doc.lineAt(from).from,'mc-heading mc-h'+name.slice(-1))
+        if (!active(from,to)) {
           for (const delimiter of ref.node.getChildren('HeaderMark')) {
-            const space = delimiter.from === from && doc.sliceString(delimiter.to, delimiter.to + 1) === ' '
-            hide(delimiter.from, delimiter.to + Number(space))
+            const space=delimiter.from===from && doc.sliceString(delimiter.to,delimiter.to+1)===' '
+            hide(delimiter.from,delimiter.to+Number(space))
           }
         }
-      } else if (name === 'Link') {
-        // Lezer also emits Link for unmatched reference labels such as [0, 1].
-        const url = ref.node.getChild('URL')
+      } else if (name==='Link') {
+        // A syntactic Link with no URL or definition can just be "[0,1]".
+        const url=linkURL(ref.node,(a,b)=>doc.sliceString(a,b),definitions)
         if (!url) return
-        const path=doc.sliceString(url.from,url.to)
-        const page=pageURL.exec(path)
-        const target=pointURL.exec(path)?.[2]
-        const point=target && actions.points.resolve(target)
-        const binding=point && point.binding?.state==='ok' ? point.binding : null
-        const row=doc.lineAt(from)
-        if ((page || binding) && to <= row.to && /^ {0,3}$/.test(doc.sliceString(row.from,from))
-            && /^[ \t]*$/.test(doc.sliceString(to,row.to))
-            && doc.sliceString(url.to,to)===' "mc:embed")'
-            && !selection.ranges.some(r=>r.from < row.to && r.to > row.from)) {
-          const widget = new Embed(row.text,page ? page[1] : binding!.note,
-            page ? page[2] || null : binding!.anchor,actions,point || undefined)
-          ranges.push(Decoration.replace({widget,block:true}).range(row.from,row.to))
-          return false
-        }
-        if (target) {
-          if (point && !active(from,to)) {
-            const widget=new PointLabel(point.id,point.name,!binding)
-            ranges.push(Decoration.replace({widget}).range(from,to))
-          } else {
-            const attributes={'data-point-id':target,title:point ? point.name+' · Ctrl / ⌘ + 点击打开' : '知识待核对'}
-            ranges.push(Decoration.mark({class:'mc-link mc-point',attributes}).range(from,to))
+        const cls=url.includes('#mycloud:')?'mc-link mc-point':'mc-link'
+        ranges.push(Decoration.mark({class:cls,attributes:{'data-url':url}}).range(from,to))
+        if (!active(from,to)) {
+          const [start,end]=ref.node.getChildren('LinkMark')
+          if (start && end && end.from>start.to) {
+            hide(start.from,start.to)
+            hide(end.from,to)
+            for (const escape of ref.node.getChildren('Escape')) hide(escape.from,escape.from+1)
           }
-          return false
-        }
-        const attributes = page ? { 'data-page-id':page[1], 'data-anchor':page[2] || '', title:'Ctrl / ⌘ + 点击打开页面' } : undefined
-        ranges.push(Decoration.mark({ class: 'mc-link', attributes }).range(from, to))
-        if (active(from, to)) return
-        const [start, end] = ref.node.getChildren('LinkMark')
-        if (start && end && end.from > start.to) {
-          hide(start.from, start.to)
-          hide(end.from, to)
-          for (const escape of ref.node.getChildren('Escape')) hide(escape.from, escape.from + 1)
         }
       } else if (marks[name]) {
         mark(from, to, marks[name])
@@ -467,50 +444,56 @@ function buffered(state: EditorState, { from, to }: Span) {
   }
 }
 
-export function refreshPointLinks(view:EditorView) {
-  view.dispatch({effects:windowChange.of(view.viewport)})
+
+// Only coalesce in-flight reads for this editor, never keep image bytes in a draft.
+function coalescingReader(read:ImageReader):ImageReader {
+  const pending=new Map<string,Promise<string>>()
+  return url=>{
+    let task=pending.get(url)
+    if (!task) {
+      task=read(url).finally(()=>pending.delete(url))
+      pending.set(url,task)
+    }
+    return task
+  }
 }
 
-export function liveMarkdown(imageData: LookupImage, openPage:OpenPage, repair:EmbedActions['repair'],
-                            warn:EmbedActions['warn'], confirm:EmbedActions['confirm'], points:PointNavigation): Extension {
-  const actions:EmbedActions = {open:openPage,points,repair,warn,confirm,render:renderExcerpt}
-  const navigation = EditorView.domEventHandlers({
-    beforeinput(event, view) {
-      // Native multiline insertText can reconstruct the whole contenteditable
-      // subtree, dropping breaks next to block previews. Apply the supplied
-      // text to the Markdown selection instead. Leave IME and paste to CM.
-      if (event.inputType!=='insertText' || !event.cancelable || event.isComposing || view.composing
-          || !event.data || !/[\r\n]/.test(event.data) || view.state.readOnly) return false
-      view.dispatch(view.state.replaceSelection(event.data), {scrollIntoView:true, userEvent:'input.type'})
-      return true
-    },
-    mousedown(event, view) {
-      if (event.button !== 0 || !(event.ctrlKey || event.metaKey) || view.compositionStarted) return false
-      const link = (event.target as Element).closest<HTMLElement>('.mc-link[data-page-id], .mc-link[data-point-id]')
-      if (!link) return false
-      event.preventDefault()
-      if (link.dataset.pointId) points.open(link.dataset.pointId)
-      else openPage(link.dataset.pageId!,link.dataset.anchor || undefined)
+const refresh=StateEffect.define<null>()
+export function refreshImages(view:EditorView) {
+  view.dispatch({effects:refresh.of(null)})
+}
+
+export function liveMarkdown(actions:LinkActions):Extension {
+  const navigation=EditorView.domEventHandlers({
+    beforeinput(event,view) {
+      // Native multiline insertText may rebuild a decorated block and drop
+      // a neighboring newline. Leave IME composition to CodeMirror.
+      if (event.inputType!=='insertText'||!event.cancelable||event.isComposing||view.composing||
+          !event.data||!/[\r\n]/.test(event.data)||view.state.readOnly) return false
+      view.dispatch(view.state.replaceSelection(event.data),{scrollIntoView:true,userEvent:'input.type'})
       return true
     },
   })
-  function build(state: EditorState, span: Span) {
-    return { span, ...decorate(state, span, imageData, actions) }
+  function build(state:EditorState,span:Span,read:ImageReader) {
+    return {span,read,...decorate(state,span,read)}
   }
-  const field = StateField.define<ReturnType<typeof build>>({
-    create: state => build(state, buffered(state, { from: 0, to: 0 })),
-    update(value, tr) {
-      const newWindow = tr.effects.find(e => e.is(windowChange))
-      if (newWindow) return build(tr.state, buffered(tr.state, newWindow.value))
-      if (!tr.docChanged && !tr.selection && syntaxTree(tr.state) === syntaxTree(tr.startState) &&
+  const field=StateField.define<ReturnType<typeof build>>({
+    create:state=>build(state,buffered(state,{from:state.selection.main.head,to:state.selection.main.head}),coalescingReader(actions.readImage)),
+    update(value,tr) {
+      const newWindow=tr.effects.find(e=>e.is(windowChange))
+      if (newWindow) return build(tr.state,buffered(tr.state,newWindow.value),value.read)
+      if (tr.effects.some(e=>e.is(refresh))) return build(tr.state,value.span,coalescingReader(actions.readImage))
+      if (!tr.docChanged && !tr.selection && syntaxTree(tr.state)===syntaxTree(tr.startState) &&
+          tr.state.readOnly===tr.startState.readOnly &&
+          tr.state.field(structureState)===tr.startState.field(structureState) &&
           tr.state.facet(paragraphSpacing)===tr.startState.facet(paragraphSpacing)) return value
-      const from = tr.changes.mapPos(value.span.from), to = tr.changes.mapPos(value.span.to, 1)
+      const from=tr.changes.mapPos(value.span.from),to=tr.changes.mapPos(value.span.to,1)
       // A full-document paste must not expand the cached window to the entire note.
-      if (tr.docChanged && tr.state.doc.lineAt(to).number - tr.state.doc.lineAt(from).number > 300) {
-        const head = tr.state.selection.main.head
-        return build(tr.state, buffered(tr.state, { from: head, to: head }))
+      if (tr.docChanged && tr.state.doc.lineAt(to).number-tr.state.doc.lineAt(from).number>300) {
+        const head=tr.state.selection.main.head
+        return build(tr.state,buffered(tr.state,{from:head,to:head}),value.read)
       }
-      return build(tr.state, { from, to })
+      return build(tr.state,{from,to},value.read)
     },
     provide: f => [
       EditorView.decorations.from(f, value => value.decorations),
@@ -534,7 +517,7 @@ export function liveMarkdown(imageData: LookupImage, openPage:OpenPage, repair:E
     destroy() { cancelAnimationFrame(this.frame) }
   })
   const cursor = EditorState.transactionFilter.of(tr=>{
-    if (!tr.selection || tr.reconfigured) return tr
+    if (!tr.selection || tr.reconfigured || tr.state.readOnly) return tr
     const selection = liveCursor(tr.state)
     return selection ? [tr,{selection,sequential:true}] : tr
   })

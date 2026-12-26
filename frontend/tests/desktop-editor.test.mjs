@@ -1,41 +1,6 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import test from 'node:test'
-import { workspace } from './desktop-browser.mjs'
-
-const image='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yD9sAAAAASUVORK5CYII='
-const filename=createHash('sha256').update(image,'base64').digest('hex')+'.png'
-const content=p=>p.locator('.cm-content:visible')
-const clean=p=>p.locator('.status').filter({hasText:'已保存到本机'}).waitFor()
-const draft=p=>p.locator('.status').filter({hasText:'草稿已保留'}).waitFor()
-
-// Only the read/save boundary is simulated. Drafts live in the page's real
-// IndexedDB, and a reload must receive exactly what Ctrl+S sent to the core.
-async function writing(t, first={}, second={}) {
-  const {p,click}=await workspace(t)
-  await p.setViewportSize({width:1360,height:960})
-  const notes={
-    a:{id:'a',revision:1,text:'',assets:[],...first},
-    b:{id:'b',revision:1,text:'',assets:[],...second},
-  }
-  await p.exposeFunction('noteIPC',(cmd,args)=>{
-    if(cmd==='read_note') return notes[args.id]
-    const {library,id,base,text,assets,requestId}=args.request
-    const revision=base+1
-    notes[id]={id,revision,text,assets}
-    return {library,id,revision,requestId}
-  })
-  async function open(){
-    await p.evaluate(()=>{
-      const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
-      ipc.invoke=(cmd,args)=>cmd==='read_note'||cmd==='save_note' ? window.noteIPC(cmd,args) : invoke(cmd,args)
-    })
-    await click('打开知识库')
-    await content(p).waitFor()
-  }
-  await open()
-  return {p,click,notes,reload:async()=>{await p.reload(); await open()}}
-}
+import { writing, clean, dirty, content, pixel } from './editor-browser.mjs'
 
 async function type(p,text){
   await content(p).press('Control+End')
@@ -48,7 +13,7 @@ async function saveCurrent(p){
 }
 
 test('desktop: editing a long note preserves the other tab’s position and untouched Markdown',async t=>{
-  const first={assets:[{name:filename,data:image}],text:'# 标题\n\n说明\n\n![图](assets/'+filename+')\n\n'+
+  const first={text:'# 标题\n\n说明\n\n![图](甲.assets/图片.png)\n\n'+
     '| 十进制整数 | 数值 |\n| --- | --- |\n| 甲 | 1 |\n\n$$\n\\Delta = 2\n$$\n'}
   const long='长文正文\n'.repeat(10000)+'末段'
   const {p,click,notes}=await writing(t,first,{text:long})
@@ -60,8 +25,7 @@ test('desktop: editing a long note preserves the other tab’s position and unto
   assert.match(await content(p).innerText(),/\\Delta = /)
   await p.locator('.mc-table').waitFor()
   const position=await p.locator('.stat').innerText()
-  await click('展开：甲')
-  await click('乙')
+  await p.getByRole('tab',{name:'乙'}).click()
   await p.getByRole('tab',{name:'乙',selected:true}).waitFor()
   assert.equal(await content(p).count(),1)
   const margin=p.locator('.mc-knowledge-margin:visible')
@@ -79,7 +43,7 @@ test('desktop: editing a long note preserves the other tab’s position and unto
   assert.equal(notes.b.text,long+'只有最后一行改变。')
   await p.getByRole('tab',{name:'甲'}).click()
   assert.equal(await p.locator('.stat').innerText(),position)
-  assert.deepEqual(notes.a,{id:'a',revision:1,...first})
+  assert.deepEqual(notes.a,first)
 })
 
 test('desktop: Chinese composition, undo, redo, manual save and reload',async t=>{
@@ -90,13 +54,13 @@ test('desktop: Chinese composition, undo, redo, manual save and reload',async t=
     await cdp.send('Input.imeSetComposition',{text,selectionStart:text.length,selectionEnd:text.length})
   }
   await cdp.send('Input.insertText',{text:'有效精度'})
-  await draft(p)
+  await dirty(p)
   assert.equal(notes.a.text,'')
   assert.equal(await content(p).innerText(),'有效精度')
   await p.keyboard.press('Control+z')
   await clean(p)
   await p.keyboard.press('Control+Shift+z')
-  await draft(p)
+  await dirty(p)
   await saveCurrent(p)
   await reload()
   await clean(p)
@@ -114,31 +78,28 @@ test('desktop: formatting starts after the marker and switching mode preserves i
   await p.keyboard.press('Control+/')
   await p.locator('.cm-editor.raw').waitFor()
   await p.keyboard.press('Control+/')
-  await p.locator('.cm-live').waitFor()
+  await p.locator('.cm-live:visible').waitFor()
   await saveCurrent(p)
   assert.equal(notes.a.text,'# 标题\n\n- 列表项')
 })
 
-test('desktop: pasted image survives a draft reload and is only published on save',async t=>{
-  const {p,click,notes,reload}=await writing(t)
+test('pasting an image writes it immediately, and its reference remains an unsaved edit',async t=>{
+  const {p,images,notes,reload}=await writing(t)
   await content(p).evaluate((el,base64)=>{
     const data=new DataTransfer()
     data.items.add(new File([Uint8Array.from(atob(base64), c=>c.charCodeAt(0))],'图.png',{type:'image/png'}))
     el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}))
-  },image)
-  await draft(p)
-  await p.locator('.mc-image img').waitFor()
-  assert.equal(notes.a.text,'')
-  await reload()
-  await click('恢复草稿')
-  // The original empty buffer had its caret on line one. Leave that line
-  // so live editing shows the image instead of its Markdown source.
-  await content(p).press('Control+End')
+  },pixel)
+  await dirty(p)
   await p.waitForFunction(()=>document.querySelector('.mc-image img')?.naturalWidth===1)
-  await click('保存')
+  assert.deepEqual(images,['图.png'])
+  assert.equal(notes.a.text,'')
+  await p.keyboard.press('Control+z')
   await clean(p)
-  assert.equal(notes.a.text,'![图](assets/'+filename+')\n\n')
-  assert.deepEqual(notes.a.assets,[{name:filename,data:image}])
+  assert.deepEqual(images,['图.png'])
+  await p.keyboard.press('Control+Shift+z')
+  await saveCurrent(p)
+  assert.equal(notes.a.text,'![图](甲.assets/图.png)\n\n')
   await reload()
   await p.waitForFunction(()=>document.querySelector('.mc-image img')?.naturalWidth===1)
 })
@@ -313,9 +274,9 @@ test('desktop live paragraphs: wrapped lines, horizontal movement and blank line
 })
 
 test('desktop live Enter starts a paragraph after a finished Markdown block',async t=>{
-  const {p,notes}=await writing(t,{assets:[{name:filename,data:image}]})
+  const {p,notes}=await writing(t)
   for (const block of [
-    '![图](assets/'+filename+')', '## 二级**标题**', '标题\n===', '---',
+    '![图](甲.assets/图片.png)', '## 二级**标题**', '标题\n===', '---',
     '~~~js\nlet x = 1\n~~~', '$$\na+b\n$$  ', '$$a+b$$',
   ]) {
     await content(p).press('Control+a')
@@ -552,4 +513,233 @@ test('desktop live Enter is undoable; source, code and list keep their own newli
     await saveCurrent(p)
     assert.equal(notes.a.text,unfinished+'\n')
   }
+})
+
+test('mixed CRLF, LF, bare CR and BOM survive edits, undo, saving an in-flight revision, and reload',async t=>{
+  const original='\uFEFF有💡\r\n中间行  \n尾行\r尾段\r\n'
+  const {p,click}=await writing(t,{text:original})
+  await click('源码')
+  await p.evaluate(()=>window.note.jump(2,1,3))
+  await p.keyboard.insertText('新行')
+  const interim=original.replace('中间行','新行')
+  assert.equal(await p.evaluate(()=>window.note.text()),interim)
+  await p.keyboard.press('Enter')
+  await p.keyboard.insertText('乙')
+  const after=interim.replace('新行','新行\n乙')
+  await p.evaluate(text=>window.note.markSaved(text),interim)
+  assert.deepEqual(await p.evaluate(()=>[window.note.text(),window.note.isDirty()]),[after,true])
+  await p.evaluate(()=>window.note.markSaved(window.note.text()))
+  await content(p).press('Control+a')
+  await p.keyboard.insertText('替换全文')
+  await p.keyboard.press('Control+z')
+  assert.deepEqual(await p.evaluate(()=>[window.note.text(),window.note.isDirty()]),[after,false])
+  await p.keyboard.press('Control+Home')
+  await p.keyboard.press('End')
+  await p.keyboard.insertText('。')
+  assert.equal(await p.evaluate(()=>window.note.text()),after.replace('有💡','有💡。'))
+  await p.evaluate(text=>window.note.reload(text),original)
+  assert.deepEqual(await p.evaluate(()=>[window.note.text(),window.note.isDirty()]),[original,false])
+  await content(p).press('Control+z')
+  assert.equal(await p.evaluate(()=>window.note.text()),original)
+})
+
+test('reading mode retains unsaved input, selection and history but prevents edits',async t=>{
+  const {p,click,notes}=await writing(t,{text:'这里有 $x$ 和 $y$。'})
+  await p.keyboard.insertText('开头')
+  await p.evaluate(()=>window.note.jump(1,2,4))
+  const selection=()=>p.evaluate(()=>{
+    const s=window.note.view.state.selection.main
+    return [s.anchor,s.head,window.note.text()]
+  })
+  const before=await selection()
+  await click('阅读')
+  assert.equal(await p.locator('.reading .mc-inlinemath').count(),2)
+  await p.keyboard.type('oops')
+  await p.keyboard.press('Control+z')
+  await p.evaluate(()=>{
+    const {view}=window.note
+    view.dispatch(view.state.replaceSelection('错误'))
+    window.note.run('bold')
+    window.note.insertLink('[不应写入](甲.md)')
+    window.note.collect('不应创建')
+  })
+  assert.deepEqual(await selection(),before)
+  await click('源码')
+  await click('即时编辑')
+  assert.deepEqual(await selection(),before)
+  await p.keyboard.press('Control+z')
+  assert.equal(await p.evaluate(()=>window.note.text()),notes.a.text)
+  await clean(p)
+})
+
+test('Ctrl+/ never comments text; pasting a URL over a selection replaces it verbatim',async t=>{
+  const {p}=await writing(t,{text:'理想 示例'})
+  await content(p).press('Control+/')
+  await p.locator('.cm-editor.raw:visible').waitFor()
+  await p.keyboard.press('Control+/')
+  assert.equal(await p.evaluate(()=>window.note.text()),'理想 示例')
+  await p.evaluate(()=>{
+    window.note.jump(1,1,2)
+    const data=new DataTransfer()
+    data.setData('text/plain','https://example.org/')
+    window.note.view.contentDOM.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}))
+  })
+  assert.equal(await p.evaluate(()=>window.note.text()),'https://example.org/ 示例')
+  await p.keyboard.press('Control+z')
+  await clean(p)
+})
+
+test('tables combine multiple formulas, escaped separators, emphasis, ordinary links and empty cells',async t=>{
+  const doc='序\n\n| 名称 | 公式 | 备注 |\n| --- | --- | --- |\n|  | **当** $x>0$ 时输出 $x^2$ | a\\|b [链接](跳转.md) |'
+  const {p}=await writing(t,{text:doc})
+  const cells=p.locator('.mc-table td')
+  assert.equal(await cells.count(),3)
+  assert.equal(await cells.nth(1).locator('.katex').count(),2)
+  assert.equal(await cells.nth(1).locator('.mc-strong').innerText(),'当')
+  assert.equal(await cells.nth(2).innerText(),'a|b 链接')
+  await cells.nth(2).getByText('链接').click({modifiers:['Control']})
+  assert.deepEqual(await p.evaluate(()=>window.urls),['跳转.md'])
+  await cells.nth(1).click()
+  assert.equal(await p.evaluate(()=>window.note.view.state.selection.main.head),doc.indexOf('**当'))
+  await p.keyboard.insertText('前缀')
+  assert.equal(await p.evaluate(()=>window.note.text()),doc.replace('**当','前缀**当'))
+})
+
+test('links use visible aliases, decoded destinations and hover previews; examples remain source',async t=>{
+  const text=['引言','','[别名](<目录/文章 名.md#mycloud:定义>) [转义](文&amp;章%20名.md) [说明][id]','',
+    '[id]: 示例.md','','~~~js','[代码](跳转.md)','~~~'].join('\n')
+  const {p,click}=await writing(t,{text})
+  const a=p.locator('.mc-link').filter({hasText:'别名'})
+  await a.hover()
+  await p.locator('.mc-tooltip .katex').waitFor()
+  await a.click({modifiers:['Control']})
+  await click('阅读')
+  await p.locator('.mc-link').filter({hasText:'转义'}).click()
+  await p.locator('.mc-link').filter({hasText:'说明'}).click()
+  assert.deepEqual(await p.evaluate(()=>window.urls),['目录/文章 名.md#mycloud:定义','文&章%20名.md','示例.md'])
+  assert.equal(await p.locator('.mc-code .mc-link').count(),0)
+  assert.equal(await p.evaluate(()=>window.note.text()),text)
+})
+
+test('confirmed cross-article paste can rebase text, without rewriting existing references or copying destinations blindly',async t=>{
+  const text='![图](甲.assets/图.png)'
+  const {p}=await writing(t,{text})
+  await p.evaluate(()=>{
+    window.note.jump(1,1,window.note.text().length)
+    const data=window.clip=new DataTransfer()
+    window.note.view.contentDOM.dispatchEvent(new ClipboardEvent('copy',{clipboardData:data,bubbles:true,cancelable:true}))
+  })
+  await p.getByRole('tab',{name:'乙'}).click()
+  await p.evaluate(()=>window.note.view.contentDOM.dispatchEvent(new ClipboardEvent('paste',{clipboardData:window.clip,bubbles:true,cancelable:true})))
+  await dirty(p)
+  assert.equal(await p.evaluate(()=>window.note.text()),'![图](乙.assets/图.png)')
+  await p.getByRole('tab',{name:'甲'}).click()
+  assert.equal(await p.evaluate(()=>window.note.text()),text)
+})
+
+async function copyRange(p,from,to,event='copy') {
+  await p.evaluate(([from,to,event])=>{
+    const {view}=window.note
+    view.dispatch({selection:{anchor:from,head:to}})
+    window.clip=new DataTransfer()
+    view.contentDOM.dispatchEvent(new ClipboardEvent(event,{clipboardData:window.clip,bubbles:true,cancelable:true}))
+  },[from,to,event])
+}
+async function pasteAt(p,from,to=from) {
+  await p.evaluate(([from,to])=>{
+    const {view}=window.note
+    view.dispatch({selection:{anchor:from,head:to}})
+    view.contentDOM.dispatchEvent(new ClipboardEvent('paste',{clipboardData:window.clip,bubbles:true,cancelable:true}))
+  },[from,to])
+}
+
+test('cross-article copy and cut of a link inside code or math examples are literal',async t=>{
+  const link='[说明](目录/说明.md)'
+  const {p}=await writing(t)
+  const examples=[
+    '~~~md\n'+link+'\n~~~',
+    '$$\n\n'+link+'\n\n$$',
+    '示例：`'+link+'`',
+    '示例：$x+'+link+'$',
+    '    '+link,
+    '$$\n'+link,
+  ]
+  await p.evaluate(()=>{window.pasteFrom=async()=>{throw new Error('不应调用路径处理')}})
+  for (const example of examples) {
+    await p.evaluate(text=>window.note.reload(text),example)
+    const start=example.indexOf(link)
+    await copyRange(p,start,start+link.length,example.startsWith('~~~')?'cut':'copy')
+    await p.getByRole('tab',{name:'乙'}).click()
+    await p.evaluate(()=>window.note.reload(''))
+    await pasteAt(p,0)
+    assert.equal(await p.evaluate(()=>window.note.text()),link,example)
+    assert.deepEqual(await p.evaluate(()=>window.warnings),[])
+    await p.getByRole('tab',{name:'甲'}).click()
+  }
+})
+
+test('cross-article paste into a code or math span skips rebasing, even at the end of an unfinished fence',async t=>{
+  const link='[说明](目录/说明.md)'
+  const {p}=await writing(t,{text:link})
+  await copyRange(p,0,link.length)
+  await p.getByRole('tab',{name:'乙'}).click()
+  await p.evaluate(()=>{window.pasteFrom=async()=>{throw new Error('不应调用路径处理')}})
+  for (const [before,after] of [
+    ['~~~python\n','\n~~~'],['$$\n','\n$$'],['`','`'],['$a+','$'],['~~~\n',''],['$$\n',''],
+  ]) {
+    await p.evaluate(text=>window.note.reload(text),before+after)
+    await pasteAt(p,before.length)
+    assert.equal(await p.evaluate(()=>window.note.text()),before+link+after,before)
+    assert.deepEqual(await p.evaluate(()=>window.warnings),[],before)
+  }
+})
+
+test('a missing image leaves an undoable paste of the original Markdown, with a path warning',async t=>{
+  const text='一段话。\n\n![缺图](缺失.png)\n\n参见[说明](原文.md)。'
+  const {p}=await writing(t,{text},{text:'前文 选区 后文'})
+  await copyRange(p,0,text.length)
+  await p.getByRole('tab',{name:'乙'}).click()
+  await p.evaluate(()=>{window.pasteFrom=async()=>{throw new Error('图片不存在')}})
+  await pasteAt(p,3,5)
+  await dirty(p)
+  assert.equal(await p.evaluate(()=>window.note.text()),'前文 '+text+' 后文')
+  assert.match(await p.evaluate(()=>window.warnings[0]),/原文粘贴.*路径.*图片不存在/)
+  await p.keyboard.press('Control+z')
+  assert.equal(await p.evaluate(()=>window.note.text()),'前文 选区 后文')
+})
+
+test('a delayed paste failure never inserts fallback text at a changed cursor or in an inactive tab',async t=>{
+  const text='![缺图](缺失.png)'
+  const {p}=await writing(t,{text},{text:'目标'})
+  await copyRange(p,0,text.length)
+  await p.getByRole('tab',{name:'乙'}).click()
+  await p.evaluate(()=>{window.pasteFrom=()=>new Promise((_,fail)=>{window.rejectPaste=()=>fail('图片不存在')})})
+  await pasteAt(p,0)
+  await p.evaluate(()=>{
+    window.note.jump(1,2)
+    window.rejectPaste()
+  })
+  assert.equal(await p.evaluate(()=>window.note.text()),'目标')
+  assert.match(await p.evaluate(()=>window.warnings[0]),/请重新插入/)
+  await pasteAt(p,1)
+  await p.getByRole('tab',{name:'甲'}).click()
+  await p.evaluate(()=>window.rejectPaste())
+  await p.getByRole('tab',{name:'乙'}).click()
+  assert.equal(await p.evaluate(()=>window.note.text()),'目标')
+  assert.equal(await p.evaluate(()=>window.warnings.length),2)
+})
+
+test('local BMP images render with the MIME type supplied by the file reader',async t=>{
+  const {p}=await writing(t,{text:'图示\n\n![位图](甲.assets/图.bmp)'})
+  await p.waitForFunction(()=>document.querySelector('.mc-image img')?.naturalWidth===1)
+  assert.match(await p.locator('.mc-image img').getAttribute('src'),/^data:image\/bmp;base64,/)
+})
+
+test('untrusted HTML and remote images do not execute or request external content',async t=>{
+  const {p}=await writing(t,{text:'文字\n\n![图片](https://example.invalid/pic.gif)\n\n<img src=x onerror="window.injected=true">\n\n![本地](<目录/自己的 图.png>)'})
+  await p.waitForFunction(()=>document.querySelector('.mc-image img')?.naturalWidth===1)
+  assert.deepEqual(await p.evaluate(()=>window.images),['目录/自己的 图.png'])
+  assert.equal(await p.evaluate(()=>window.injected),undefined)
+  await p.evaluate(()=>window.note.refreshImages())
+  await p.waitForFunction(()=>window.images.length===2)
 })

@@ -1,677 +1,344 @@
-//! Trash and extraction mutate SQLite alone. Only purging an exclusive
-//! image crosses the filesystem boundary and needs restartable publication.
-use crate::files::{Checked, TEXT_LIMIT, checked, digest, images, sync_dir, valid_image_name};
-use crate::workspace::Workspace;
-use crate::{points, references, store};
-use pulldown_cmark::{Event, LinkType, Tag};
-use rusqlite::{Connection, OptionalExtension, params};
+//! Only explicit file operations may update other saved articles. Free edits never
+//! call these routines. A partial multi-file operation reports each failed path.
+use crate::{
+    files::{self, Result, Save},
+    library::{Catalog, Note, Workspace},
+    markdown,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs};
+use std::{collections::HashMap, fs, path::Path};
 
-pub(crate) const SCHEMA: &str = "
-    CREATE TABLE tree_operations(
-        request TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL,
-        action TEXT NOT NULL CHECK(action IN ('create','rename','move','delete','restore','extract','purge')),
-        note TEXT NOT NULL, tree_version INTEGER NOT NULL UNIQUE, pending TEXT
-        CHECK(pending IS NULL OR action='purge')
-    );
-    CREATE UNIQUE INDEX one_tree_pending ON tree_operations((1)) WHERE pending IS NOT NULL;";
-
-pub fn query(ws: &mut Workspace, op: &str, args: &Value) -> Checked<Value> {
-    if op == "organize.trash" {
-        let mut stmt = ws.db.prepare(
-            "SELECT id,title,revision,deleted_at,parent FROM notes
-            WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC,id",
-        )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(json!({
-                    "id":row.get::<_,String>(0)?, "title":row.get::<_,String>(1)?,
-                    "revision":row.get::<_,i64>(2)?, "deletedAt":row.get::<_,String>(3)?,
-                    "parent":row.get::<_,Option<String>>(4)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(json!({"treeVersion":ws.tree_version()?,"notes":rows}));
+#[derive(Deserialize, Debug)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum Action {
+    Create {
+        path: String,
+        dir: bool,
+    },
+    Move {
+        path: String,
+        to: String,
+    },
+    Copy {
+        path: String,
+        to: String,
+    },
+    Recycle {
+        path: String,
+        assets: bool,
+        dir: bool,
+        generation: u64,
+    },
+    Repair {
+        from: String,
+        point: Option<String>,
+        to: String,
+        replacement: Option<String>,
+        image: bool,
+        generation: u64,
+    },
+}
+#[derive(Default, Serialize, Debug)]
+pub struct Outcome {
+    pub updated: Vec<String>,
+    pub warnings: Vec<String>,
+}
+fn require_absent(path: &Path) -> Result<()> {
+    if files::metadata(path)?.is_some() {
+        return Err("目标位置已有同名文件或目录，未覆盖".into());
     }
-    let id = args["id"].as_str().ok_or("请选择原页面")?;
-    match op {
-        "organize.deletion" => deletion(ws, id),
-        "organize.purge" => Ok(purge_info(ws, id)?.0),
-        "organize.targets" => references::query(ws, "targets", args),
-        "organize.extraction" => {
-            let start = serde_json::from_value(args["start"].clone())?;
-            Ok(extract(ws, id, start, "章节", "preview")?.info)
+    Ok(())
+}
+fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir(dst).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        let item = entry.map_err(|e| e.to_string())?;
+        let info = files::metadata(&item.path())?.ok_or("资源已变化")?;
+        let to = dst.join(item.file_name());
+        if info.is_dir() {
+            copy_tree(&item.path(), &to)?
+        } else if info.is_file() {
+            files::create(&to, &fs::read(item.path()).map_err(|e| e.to_string())?)?
         }
-        _ => Err("未知的页面整理操作".into()),
-    }
-}
-
-fn checksum(value: impl Serialize) -> Checked<String> {
-    Ok(digest(&serde_json::to_vec(&value)?))
-}
-
-fn preview(ws: &Workspace, id: &str) -> Checked<(Value, String)> {
-    let title: String = ws
-        .db
-        .query_row(
-            "SELECT title FROM notes WHERE id=? AND deleted_at IS NULL",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or("原页已移除")?;
-    let (revision, text) = store::document(ws, id)?;
-    references::verify_projection(&ws.db)?;
-    let backlinks = references::backlinks(&ws.db, id)?;
-    Ok((
-        json!({"id":id,"title":title,"revision":revision,"treeVersion":ws.tree_version()?,"backlinks":backlinks}),
-        text,
-    ))
-}
-
-// A local anchor can be repaired without changing the revision or the visible
-// backlink. Include the resolved coordinates in the confirmation as well.
-fn anchors(db: &Connection, id: &str) -> Checked<Vec<Value>> {
-    let mut stmt = db
-        .prepare("SELECT id,kind,state,start,end,revision FROM anchors WHERE note=? ORDER BY id")?;
-    let rows = stmt.query_map([id], |r| {
-        Ok(json!([
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<i64>>(3)?,
-            r.get::<_, Option<i64>>(4)?,
-            r.get::<_, i64>(5)?
-        ]))
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
-fn deletion(ws: &Workspace, id: &str) -> Checked<Value> {
-    let (mut info, _) = preview(ws, id)?;
-    let mut stmt = ws.db.prepare(
-        "SELECT id,title FROM notes WHERE parent=? AND deleted_at IS NULL ORDER BY position",
-    )?;
-    info["children"] = Value::Array(
-        stmt.query_map([id], |row| {
-            Ok(json!({
-                "id":row.get::<_,String>(0)?,"title":row.get::<_,String>(1)?
-            }))
-        })?
-        .collect::<Result<_, _>>()?,
-    );
-    info["token"] = Value::String(checksum((&info, anchors(&ws.db, id)?))?);
-    Ok(info)
-}
-
-pub(crate) fn check_deletion(
-    ws: &Workspace,
-    id: &str,
-    revision: i64,
-    token: &str,
-    parent: Option<&str>,
-) -> Checked<()> {
-    let info = deletion(ws, id)?;
-    if info["revision"] != revision || info["token"] != token {
-        return Err("页面或引用影响已变化，请重新核对后再删除".into());
-    }
-    let mut conflict = ws.db.prepare(
-        "SELECT 1 FROM notes c JOIN notes s ON c.title=s.title
-        WHERE c.parent=?1 AND s.parent IS ?2 AND s.id<>?1
-        AND c.deleted_at IS NULL AND s.deleted_at IS NULL",
-    )?;
-    if conflict.exists(params![id, parent])? {
-        return Err("子页安置位置已有同名页面，请先改名或选择其他位置".into());
     }
     Ok(())
 }
 
-pub(crate) fn delete(
-    db: &Connection,
-    id: &str,
-    parent: Option<&str>,
-    position: i64,
-) -> Checked<()> {
-    db.execute(
-        "UPDATE notes SET deleted_at=strftime('%Y-%m-%d %H:%M:%f','now','+8 hours') WHERE id=?",
-        [id],
-    )?;
-    // Active sibling positions are contiguous and one-based. Do not pull any
-    // previously removed descendants into the new destination.
-    db.execute(
-        "UPDATE notes SET parent=?,position=position-1+? WHERE parent=? AND deleted_at IS NULL",
-        params![parent, position, id],
-    )?;
-    Ok(())
-}
-
-fn check_assets(ws: &Workspace, text: &str) -> Checked<()> {
-    let mut size = text.len();
-    if size as u64 > TEXT_LIMIT {
-        return Err("正文超出大小限制".into());
-    }
-    for name in images(text)? {
-        if !store::registered(ws, &name)? {
-            return Err("原页引用了未登记的图片".into());
-        }
-        let data = store::read_image(&ws.root.join("assets").join(&name), &name)?;
-        store::count_image(&mut size, data.len())?;
-    }
-    Ok(())
-}
-
-pub(crate) fn check_restore(ws: &Workspace, id: &str) -> Checked<()> {
-    let (_, text) = store::document(ws, id)?;
-    check_assets(ws, &text)
-}
-
-pub(crate) fn restore(
-    db: &Connection,
-    id: &str,
-    title: &str,
-    parent: Option<&str>,
-    position: i64,
-) -> Checked<()> {
-    let revision = db.query_row(
-        "UPDATE notes SET title=?,parent=?,position=?,deleted_at=NULL,revision=revision+1
-        WHERE id=? AND deleted_at IS NOT NULL RETURNING revision",
-        params![title, parent, position, id],
-        |r| r.get(0),
-    )?;
-    references::restore(db, id, revision)
-}
-
-const PURGE_BLOCKED: &str = "仍有知识点依赖此页，请先在知识云图中调整原文定位后再彻底删除";
-
-fn other_note_images(ws: &Workspace, exclude: &str) -> Checked<BTreeSet<String>> {
-    let mut used = BTreeSet::new();
-    let mut stmt = ws
-        .db
-        .prepare("SELECT id FROM notes WHERE id<>? ORDER BY id")?;
-    for row in stmt.query_map([exclude], |r| r.get::<_, String>(0))? {
-        let other = row?;
-        let (_, text) = store::document(ws, &other)?;
-        used.extend(images(&text)?);
-    }
-    Ok(used)
-}
-
-fn purge_info(ws: &Workspace, id: &str) -> Checked<(Value, String, Vec<String>)> {
-    let (title, revision, file_digest, deleted_at): (String, i64, String, String) = ws
-        .db
-        .query_row(
-            "SELECT title,revision,digest,deleted_at FROM notes WHERE id=? AND deleted_at IS NOT NULL",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?
-        .ok_or("该页面不在回收站中")?;
-    let (doc_rev, text) = store::document(ws, id)?;
-    if doc_rev != revision {
-        return Err("页面修订不一致，请刷新后核对".into());
-    }
-    references::verify_projection(&ws.db)?;
-    let blocking_points = points::backlinks(&ws.db, id)?;
-    let backlinks = references::incoming_any(&ws.db, id)?;
-    let mut candidates = BTreeSet::new();
-    for name in images(&text)? {
-        if store::registered(ws, &name)? {
-            candidates.insert(name);
-        }
-    }
-    let mut orphan_assets = Vec::new();
-    if !candidates.is_empty() {
-        let used_elsewhere = other_note_images(ws, id)?;
-        let assets_dir = ws.root.join("assets");
-        for name in candidates {
-            if !used_elsewhere.contains(&name) {
-                store::read_image(&assets_dir.join(&name), &name)?;
-                orphan_assets.push(name);
-            }
-        }
-    }
-    let blocked = if blocking_points.is_empty() {
-        Value::Null
-    } else {
-        json!(PURGE_BLOCKED)
-    };
-    let mut info = json!({
-        "id": id,
-        "title": title,
-        "revision": revision,
-        "deletedAt": deleted_at,
-        "treeVersion": ws.tree_version()?,
-        "blocked": blocked,
-        "blockingPoints": blocking_points,
-        "backlinks": backlinks,
-        "orphanAssets": orphan_assets.len(),
-    });
-    info["token"] = Value::String(checksum((
-        &info,
-        &file_digest,
-        &orphan_assets,
-        anchors(&ws.db, id)?,
-    ))?);
-    Ok((info, file_digest, orphan_assets))
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PurgePlan {
-    digest: String,
-    pub assets: Vec<String>,
-    seal: String,
-}
-
-impl PurgePlan {
-    fn seal(&self, hash: &str, id: &str, revision: i64) -> Checked<String> {
-        checksum((hash, id, revision, &self.digest, &self.assets))
-    }
-}
-
-pub(crate) fn purge_prepare(
-    ws: &Workspace,
-    id: &str,
-    revision: i64,
-    token: &str,
-    hash: &str,
-) -> Checked<PurgePlan> {
-    let (info, file_digest, assets) = purge_info(ws, id)?;
-    if info["revision"] != revision || info["token"] != token {
-        return Err("页面或关联状态已变化，请重新核对后再彻底删除".into());
-    }
-    if let Some(reason) = info["blocked"].as_str() {
-        return Err(reason.into());
-    }
-    let mut plan = PurgePlan {
-        digest: file_digest,
-        assets,
-        seal: String::new(),
-    };
-    plan.seal = plan.seal(hash, id, revision)?;
-    Ok(plan)
-}
-
-pub(crate) fn remove_images(
-    ws: &Workspace,
-    id: &str,
-    revision: i64,
-    hash: &str,
-    plan: &PurgePlan,
-) -> Checked<()> {
-    if plan.seal != plan.seal(hash, id, revision)? {
-        return Err("未完成的彻底删除记录校验失败，已保留现场".into());
-    }
-    let matches_row = ws
-        .db
-        .prepare(
-            "SELECT 1 FROM notes WHERE id=? AND revision=? AND digest=? AND deleted_at IS NOT NULL",
-        )?
-        .exists(params![id, revision, plan.digest])?;
-    if !matches_row {
-        return Err("未完成的彻底删除与页面不符，已保留现场".into());
-    }
-    let (_, text) = store::document(ws, id)?;
-    if plan.assets.is_empty() {
-        return Err("彻底删除待办范围无效，已保留现场".into());
-    }
-    if !points::backlinks(&ws.db, id)?.is_empty() {
-        return Err("仍有知识点依赖此页，已停止彻底删除并保留现场".into());
-    }
-    if ws
-        .db
-        .prepare("SELECT 1 FROM notes WHERE parent=? AND deleted_at IS NULL")?
-        .exists([id])?
+fn rename(src: &Path, to: &Path) -> Result<()> {
+    require_absent(to)?;
+    #[cfg(windows)]
     {
-        return Err("页面仍存在活动子页，已停止彻底删除".into());
-    }
-    // An accepted purge can resume much later. Check every remaining dependency
-    // before deleting anything, then recheck each file at the point of removal.
-    let assets_dir = ws.root.join("assets");
-    let used_elsewhere = other_note_images(ws, id)?;
-    let own = images(&text)?;
-    let mut remaining = Vec::new();
-    for name in &plan.assets {
-        if !valid_image_name(name)
-            || !own.contains(name)
-            || !store::registered(ws, name)?
-            || used_elsewhere.contains(name)
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        // Unlike fs::rename, MoveFileW does not replace a concurrently created destination.
+        let old = wide(src);
+        let new = wide(to);
+        if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(old.as_ptr(), new.as_ptr()) }
+            == 0
         {
-            return Err("待清理附件状态不符，已停止彻底删除并保留现场".into());
+            return Err(std::io::Error::last_os_error().to_string());
         }
-        let path = assets_dir.join(name);
-        if checked(&path, false)? {
-            store::read_image(&path, name)?;
-            remaining.push((path, name));
-        }
+        Ok(())
     }
-    ws.check()?;
-    for (path, name) in remaining {
-        store::read_image(&path, name)?;
-        fs::remove_file(path)?;
+    #[cfg(not(windows))]
+    fs::rename(src, to).map_err(|e| e.to_string())
+}
+fn recycle(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        trash::delete(path).map_err(|e| format!("无法移入系统回收站：{e}"))
     }
-    sync_dir(&assets_dir)
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("当前平台未启用系统回收站".into())
+    }
 }
 
-pub(crate) fn purge(tx: &Connection, id: &str, revision: i64, assets: &[String]) -> Checked<()> {
-    tx.execute(
-        "UPDATE notes SET parent=NULL WHERE parent=? AND deleted_at IS NOT NULL",
-        [id],
-    )?;
-    tx.execute("DELETE FROM point_references WHERE note=?", [id])?;
-    tx.execute("DELETE FROM note_links WHERE source=?", [id])?;
-    tx.execute("DELETE FROM anchors WHERE note=?", [id])?;
-    tx.execute("DELETE FROM note_operations WHERE note=?", [id])?;
-    tx.execute("DELETE FROM visits WHERE kind='page' AND subject=?", [id])?;
-    if tx.execute(
-        "DELETE FROM notes WHERE id=? AND deleted_at IS NOT NULL AND revision=?",
-        params![id, revision],
-    )? != 1
-    {
-        return Err("未能核对彻底删除的页面".into());
+fn mapped(value: &str, from: &str, to: &str) -> Option<String> {
+    if value.eq_ignore_ascii_case(from) {
+        return Some(to.to_owned());
     }
-    tx.execute(
-        "UPDATE library SET note_count=note_count-1 WHERE singleton=1",
-        [],
-    )?;
-    for name in assets {
-        if tx.execute("DELETE FROM assets WHERE name=?", [name])? != 1 {
-            return Err("未能核对彻底删除的图片".into());
+    let head = value.get(..from.len())?;
+    if head.eq_ignore_ascii_case(from) && value[from.len()..].starts_with('/') {
+        Some(format!("{to}{}", &value[from.len()..]))
+    } else {
+        None
+    }
+}
+fn rewrite(root: &Path, path: &str, n: &Note, change: markdown::Rewrite, result: &mut Outcome) {
+    for warning in change.warnings {
+        result.warnings.push(format!("{path}：{warning}"))
+    }
+    if change.text == files::body(&n.text) {
+        return;
+    }
+    let new = if n.text.starts_with('\u{feff}') {
+        format!("\u{feff}{}", change.text)
+    } else {
+        change.text
+    };
+    match files::article(root, path).and_then(|p| files::save(&p, &n.version, &new)) {
+        Ok(Save::Saved { .. }) => result.updated.push(path.into()),
+        Ok(Save::Conflict { .. }) => result
+            .warnings
+            .push(format!("{path}：文件已变化，未覆盖，请核对引用")),
+        Err(e) => result.warnings.push(format!("{path}：{e}")),
+    }
+}
+fn relocate(
+    root: &Path,
+    c: &Catalog,
+    from: &str,
+    to: &str,
+    copy: bool,
+    out: &mut Outcome,
+) -> Result<()> {
+    let source = files::entry(root, from)?;
+    let dir = files::metadata(&source)?.ok_or("源文件已不存在")?.is_dir();
+    if !c.entries.iter().any(|e| e.path == from) {
+        return Err("来源不在当前目录树中".into());
+    }
+    if dir && copy {
+        return Err("请选择要复制的文章".into());
+    }
+    let dest = if dir {
+        files::entry(root, to)?
+    } else {
+        files::article(root, to)?
+    };
+    require_absent(&dest)?;
+    if dir && mapped(to, from, from).is_some() {
+        return Err("不能移动到自身或子目录中".into());
+    }
+    let mut paired = None;
+    if !dir {
+        let a = files::assets(from);
+        let b = files::assets(to);
+        let src = files::asset(root, &a)?;
+        let dst = files::asset(root, &b)?;
+        require_absent(&dst)?;
+        if let Some(info) = files::metadata(&src)? {
+            if !info.is_dir() {
+                return Err("配套资源路径并非目录，请先核对".into());
+            }
+            paired = Some((src, dst, a, b));
         }
+    }
+    if copy {
+        let note = c.note(from).ok_or("源文章无法读取")?;
+        files::create(&dest, note.text.as_bytes())?;
+    } else {
+        rename(&source, &dest)?
+    }
+    if let Some((src, dst, ..)) = &paired {
+        let result = if copy {
+            copy_tree(src, dst)
+        } else {
+            rename(src, dst)
+        };
+        if let Err(e) = result {
+            if !copy && rename(&dest, &source).is_ok() {
+                return Err(format!("移动资源目录失败，已撤回文章移动：{e}"));
+            }
+            out.warnings.push(format!(
+                "{to} 已创建，但配套图片未能全部处理：{e}。请检查原位置和目标位置。"
+            ));
+            return Ok(());
+        }
+    }
+    let mapping = |target: &str| {
+        let actual = c.actual(target);
+        mapped(actual, from, to)
+            .or_else(|| {
+                paired
+                    .as_ref()
+                    .and_then(|(_, _, a, b)| mapped(target, a, b))
+            })
+            .unwrap_or_else(|| target.to_owned())
+    };
+    for (path, n) in &c.notes {
+        if copy && path != from {
+            continue;
+        }
+        let new = mapping(path);
+        if new == *path && !n.data.links.iter().any(|l| mapping(&l.target) != l.target) {
+            continue;
+        }
+        let change = markdown::relocate(path, &new, files::body(&n.text), mapping);
+        rewrite(root, &new, n, change, out);
     }
     Ok(())
 }
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Extraction {
-    pub id: String,
-    pub title: String,
-    start: usize,
-    revision: i64,
-    token: String,
-}
-
-pub(crate) struct Prepared {
-    info: Value,
-    original: String,
-    pub child: String,
-    updated: String,
-    mapping: Value,
-}
-
-// Keep the source line ending after the chapter on the original page.
-// Neither UTF-8 text nor mixed CRLF/LF separators are normalized on disk.
-fn span(text: &str, start: usize, end: usize) -> Checked<(usize, usize)> {
-    let (mut line, mut first) = (0, 0);
-    let bytes = text.as_bytes();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let eol = if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
-            2
-        } else if matches!(bytes[pos], b'\r' | b'\n') {
-            1
+pub fn perform(ws: &Workspace, action: Action) -> Result<Outcome> {
+    let _gate = ws.mutations.write().unwrap();
+    let root = &ws.root;
+    let mut out = Outcome::default();
+    if let Action::Create { path, dir } = action {
+        if dir {
+            fs::create_dir(files::entry(root, &path)?).map_err(|e| format!("目录未创建：{e}"))?
         } else {
-            pos += 1;
-            continue;
-        };
-        line += 1;
-        if line == end {
-            return Ok((first, pos));
+            files::create(&files::article(root, &path)?, b"")?
         }
-        pos += eol;
-        if line == start {
-            first = pos;
-        }
+        ws.change(&path);
+        return Ok(out);
     }
-    if line + 1 != end || start >= end {
-        return Err("章节边界已变化".into());
-    }
-    Ok((first, pos))
-}
-
-type Uses<T> = Vec<(usize, T)>;
-
-fn reference_links(text: &str) -> Uses<Tag<'_>> {
-    references::markdown(text)
-        .filter_map(|(event, range)| match event {
-            Event::Start(link @ (Tag::Link { link_type, .. } | Tag::Image { link_type, .. }))
-                if matches!(
-                    link_type,
-                    LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut
-                ) =>
-            {
-                Some((range.start, link))
+    let c = ws.scan(None)?;
+    out.warnings
+        .extend(c.errors.iter().map(|e| format!("未核对：{e}")));
+    match action {
+        Action::Create { .. } => unreachable!(),
+        Action::Move { path, to } => relocate(root, &c, &path, &to, false, &mut out)?,
+        Action::Copy { path, to } => relocate(root, &c, &path, &to, true, &mut out)?,
+        Action::Recycle {
+            path,
+            assets,
+            dir,
+            generation,
+        } => {
+            if generation != c.generation {
+                return Err("目录内容已变化，请刷新后重新确认回收范围".into());
             }
-            _ => None,
-        })
-        .collect()
-}
-
-// Compare each resolved use at its new byte position. A later definition
-// can take over after a split even if the number of links stays the same.
-fn split_uses<T>(
-    uses: Uses<T>,
-    cut: std::ops::Range<usize>,
-    suffix_start: usize,
-) -> (Uses<T>, Uses<T>) {
-    let mut moved = Vec::new();
-    let mut retained = Vec::new();
-    for (at, target) in uses {
-        if cut.contains(&at) {
-            moved.push((at - cut.start, target));
-        } else if at >= cut.end {
-            retained.push((suffix_start + (at - cut.end), target));
-        } else {
-            retained.push((at, target));
-        }
-    }
-    (moved, retained)
-}
-
-fn extract(
-    ws: &Workspace,
-    id: &str,
-    start: usize,
-    title: &str,
-    child_id: &str,
-) -> Checked<Prepared> {
-    let (mut info, original) = preview(ws, id)?;
-    let section = references::choices(&original)
-        .into_iter()
-        .find(|c| c["kind"] == "section" && c["start"] == start)
-        .ok_or("未找到完整的标题章节")?;
-    let end: usize = serde_json::from_value(section["end"].clone())?;
-    let (first, last) = span(&original, start, end)?;
-    let mut label = String::new();
-    for ch in title.trim().chars() {
-        if "\\[]`*_~<>&$|".contains(ch) {
-            label.push('\\');
-        }
-        label.push(ch);
-    }
-    let updated = format!(
-        "{}[{}]({}.md){}",
-        &original[..first],
-        label,
-        child_id,
-        &original[last..]
-    );
-    let child = original[first..last].to_owned();
-    info["label"] = section["label"].clone();
-    info["start"] = json!(start);
-    info["end"] = json!(end);
-    info["blocked"] = Value::Null;
-
-    let mapping = references::extraction(&ws.db, id, &original, &updated, start, end)?;
-    let targets = check_links(ws, id, &original, &updated, &child, child_id, start..end)?;
-    let suffix_start = updated.len() - (original.len() - last);
-    let (moved, retained) = split_uses(reference_links(&original), first..last, suffix_start);
-    if moved != reference_links(&child) || retained != reference_links(&updated) {
-        return Err(
-            "提取会改变引用式链接，请把链接和定义放在同一篇文章内，或先改用内联链接".into(),
-        );
-    }
-    let (moved, retained) =
-        split_uses(references::image_uses(&original), first..last, suffix_start);
-    if moved.iter().any(|(_, name)| name.is_none()) || moved != references::image_uses(&child) {
-        return Err("章节含无法独立读取的图片，请检查图片路径和引用定义".into());
-    }
-    if retained != references::image_uses(&updated) {
-        return Err("章节边界会改变图片引用，请先检查原文".into());
-    }
-    check_assets(ws, &updated)?;
-    check_assets(ws, &child)?;
-    let original = digest(original.as_bytes());
-    info["token"] = Value::String(checksum((&info, &original, &mapping, targets))?);
-    Ok(Prepared {
-        info,
-        original,
-        child,
-        updated,
-        mapping,
-    })
-}
-
-// A new heading can be nested in an HTML comment or follow a reference
-// definition. Do not infer the output link set from line numbers alone.
-fn check_links(
-    ws: &Workspace,
-    id: &str,
-    original: &str,
-    updated: &str,
-    child: &str,
-    child_id: &str,
-    lines: std::ops::Range<usize>,
-) -> Checked<Vec<Value>> {
-    let mut citations = references::citations(original);
-    for citation in &mut citations {
-        if lines.contains(&citation.line) {
-            return Err("章节含知识引用，提取会改变引用起点所属页面，请先调整引用。".into());
-        }
-        if citation.line >= lines.end {
-            citation.line -= lines.len() - 1;
-        }
-    }
-    if !references::citations(child).is_empty() || references::citations(updated) != citations {
-        return Err("章节边界会改变知识引用，请先检查原文。".into());
-    }
-    let mut moved = Vec::new();
-    let mut retained = Vec::new();
-    let mut targets = Vec::new();
-    for mut link in references::links(original) {
-        let line: usize = serde_json::from_value(link["line"].clone())?;
-        if lines.contains(&line) {
-            let target = link["note"].as_str().ok_or("无法核实链接目标")?;
-            let anchor = link["anchor"].as_str();
-            if anchor.is_none()
-                && link["embed"] == false
-                && !references::page_id(target)
-                && !ws
-                    .db
-                    .prepare("SELECT 1 FROM notes WHERE id=?")?
-                    .exists([target])?
-            {
-                // A relative file link moves verbatim, without a page dependency.
-                link["line"] = json!(line - lines.start);
-                moved.push(link);
-                continue;
+            let item = c
+                .entries
+                .iter()
+                .find(|e| e.path == path)
+                .ok_or("目标已移动或删除")?;
+            let target = files::entry(root, &path)?;
+            if files::metadata(&target)?.is_none_or(|m| m.is_dir() != item.dir || item.dir != dir) {
+                return Err("目标类型发生变化，请刷新".into());
             }
-            let basis = references::active(&ws.db, target)?;
-            let location = if let Some(key) = anchor {
-                let range = ws.db.query_row(
-                    "SELECT start,end FROM anchors WHERE note=? AND id=? AND revision=? AND state='ok'",
-                    params![target,key,basis],
-                    |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)),
-                ).optional()?.ok_or("章节包含失效锚点，请先修复")?;
-                Some(range)
+            let pair = if !item.dir && assets {
+                let p = files::asset(root, &files::assets(&path))?;
+                if files::metadata(&p)?.is_some_and(|m| m.is_dir()) {
+                    Some(p)
+                } else {
+                    None
+                }
             } else {
                 None
             };
-            if link["embed"] == true {
-                let preview =
-                    references::query(ws, "preview", &json!({"id":target,"anchor":anchor}))?;
-                if !complete(&preview, id) {
-                    return Err("章节嵌入不完整或依赖原页，请先核对".into());
+            recycle(&target)?;
+            if let Some(pair) = pair
+                && let Err(e) = recycle(&pair)
+            {
+                out.warnings
+                    .push(format!("文章已移入回收站，资源目录未移动：{e}"))
+            }
+        }
+        Action::Repair {
+            from,
+            point,
+            to,
+            replacement,
+            image,
+            generation,
+        } => {
+            if generation != c.generation {
+                return Err("索引已发生变化，请重新检查需要修复的引用".into());
+            }
+            if image {
+                files::image_bytes(root, &to)?;
+            } else {
+                let target = c.note(&to).ok_or("替换目标文章不存在")?;
+                if let Some(name) = &replacement
+                    && !target.data.points.iter().any(|p| p.name == *name)
+                {
+                    return Err("替换目标知识点不存在".into());
                 }
-                targets.push(json!(checksum(preview)?));
             }
-            targets.push(json!([basis, location]));
-            link["line"] = json!(line - lines.start);
-            moved.push(link);
-        } else {
-            if line >= lines.end {
-                link["line"] = json!(line - (lines.len() - 1));
+            if c.note(&from).is_some_and(|n| {
+                point
+                    .as_ref()
+                    .is_none_or(|name| n.data.points.iter().any(|p| p.name == *name))
+            }) || (image && files::asset(root, &from).is_ok_and(|p| p.exists()))
+            {
+                return Err("原目标已经恢复，不再需要修复".into());
             }
-            retained.push(link);
+            for (path, n) in &c.notes {
+                if !n
+                    .data
+                    .links
+                    .iter()
+                    .any(|l| l.target == from && l.point == point && l.image == image)
+                {
+                    continue;
+                }
+                let result = markdown::repair(
+                    path,
+                    files::body(&n.text),
+                    &from,
+                    point.as_deref(),
+                    &to,
+                    replacement.as_deref(),
+                    image,
+                );
+                rewrite(root, path, n, result, &mut out);
+            }
         }
     }
-    let mut revised = references::links(updated);
-    let probe = format!("{child}\n[boundary](boundary.md)");
-    let mut moved_probe = references::links(&probe);
-    let introduced = |entry: &Value, target: &str, line: usize| {
-        entry["note"] == target
-            && entry["line"] == line
-            && entry["anchor"].is_null()
-            && entry["embed"] == false
-    };
-    let correct = if let Some(index) = revised
-        .iter()
-        .position(|entry| introduced(entry, child_id, lines.start))
-    {
-        revised.remove(index);
-        retained == revised
-    } else {
-        false
-    };
-    if !correct
-        || moved != references::links(child)
-        || !moved_probe
-            .pop()
-            .is_some_and(|entry| introduced(&entry, "boundary", lines.len()))
-        || moved_probe != moved
-    {
-        return Err("章节边界会改变链接或嵌入的含义，请先检查原文".into());
-    }
-    Ok(targets)
+    Ok(out)
 }
 
-fn complete(preview: &Value, id: &str) -> bool {
-    preview["id"] != id
-        && preview["state"] == "ok"
-        && preview["parts"].as_array().is_some_and(|parts| {
-            parts
-                .iter()
-                .all(|v| v.get("embed").is_none_or(|inner| complete(inner, id)))
-        })
-}
-
-impl Extraction {
-    pub(crate) fn prepare(&self, ws: &Workspace, child_id: &str) -> Checked<Prepared> {
-        let prepared = extract(ws, &self.id, self.start, &self.title, child_id)?;
-        if prepared.info["revision"] != self.revision || prepared.info["token"] != self.token {
-            return Err("原页或引用影响已变化，请重新核对".into());
-        }
-        Ok(prepared)
+pub fn paste(ws: &Workspace, source: &str, target: &str, text: &str) -> Result<String> {
+    let root = &ws.root;
+    files::article(root, source)?;
+    files::article(root, target)?;
+    if source == target {
+        return Ok(text.into());
     }
-
-    pub(crate) fn confirm(
-        &self,
-        db: &Connection,
-        child_id: &str,
-        outputs: Prepared,
-    ) -> Checked<()> {
-        if db.execute(
-            "UPDATE notes SET content=?,digest=?,revision=revision+1 WHERE id=? AND revision=? AND digest=?",
-            params![outputs.updated,digest(outputs.updated.as_bytes()),self.id,self.revision,outputs.original],
-        )? != 1
-        {
-            return Err("未能核对提取前的页面".into());
+    let mut assets = HashMap::new();
+    for link in markdown::parse(source, text).links {
+        if link.image && !assets.contains_key(&link.target) {
+            let bytes = files::image_bytes(root, &link.target)?;
+            assets.insert(link.target, files::insert_image(root, target, &bytes)?);
         }
-        references::apply(db, &self.id, self.revision + 1, &outputs.mapping)?;
-        references::reindex(db, &self.id, &outputs.updated)?;
-        references::reindex(db, child_id, &outputs.child)
     }
+    let changed = markdown::relocate(source, target, text, |name| {
+        assets.get(name).cloned().unwrap_or_else(|| name.into())
+    });
+    if !changed.warnings.is_empty() {
+        return Err(changed.warnings.join("；"));
+    }
+    Ok(changed.text)
 }

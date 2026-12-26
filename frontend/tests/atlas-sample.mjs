@@ -19,41 +19,25 @@ const groups = [
   ] },
 ]
 
-// Feed the production map through mocked IPC, not a separate demo view.
-export function atlasSample() {
-  const pages = new Map()
-  function add(id,title,parent) {
-    if (!pages.has(id)) pages.set(id,{id,title,parent,revision:1,position:pages.size})
-  }
-  for (const group of groups) {
-    const [region, branch] = group.topics.split('|')[0].split(' / ')
-    add(region,region,null)
-    add(group.id,branch,region)
-    for (const [key,name] of group.sections) {
-      const id=group.id+'/'+key
-      add(id,name,group.id)
-    }
-  }
-  const count=5000
+// Synthetic Markdown projection; all references target real path/name pairs.
+export function atlasSample(count=5000) {
   const points=Array.from({length:count},(_,i)=>{
     const batch=Math.floor(i/12)
     const group=groups[batch%groups.length]
+    const [region,branch]=group.topics.split('|')[0].split(' / ')
     const section=(Math.floor(batch/groups.length)+Math.floor(i%12/2))%group.sections.length
-    const [key,name]=group.sections[section]
-    const note=group.id+'/'+key
-    const lit=i%17!==0
-    const next=String((i+1)%count)
-    const references=[]
-    if (lit) {
-      references.push({target:next,line:0,embed:false})
-      if (i%3===0) references.push({target:String((i+40)%count),line:1,embed:false})
-      if (i%7===0) references.push({target:next,line:2,embed:true})
-    }
-    return {
-      id:String(i),name:name+' · '+(i+1),description:lit?'':'如何理解「'+name+'」？',
-      visits:null,references,
-      binding:lit?{note,anchor:null,kind:'page',start:0,end:1,revision:1,state:'ok',title:'示例 · '+name}:null,
-    }
+    const [,name]=group.sections[section]
+    const line=i*5+1
+    return {path:region+'/'+branch+'/'+name+'.md',name:name+' · '+(i+1),line,endLine:line+4,references:[],version:'v1'}
   })
-  return {points,pages:[...pages.values()]}
+  points.forEach((source,i)=>{
+    function cite(index,line){
+      const {path,name}=points[index%count]
+      source.references.push({path,name,line:source.line+line})
+    }
+    cite(i+1,1)
+    if (i%3===0) cite(i+40,2)
+    if (i%7===0) cite(i+1,3)
+  })
+  return points
 }

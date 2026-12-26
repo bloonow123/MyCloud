@@ -22,7 +22,7 @@
 .cm-live .mc-em { font-style: italic; }
 .cm-live .mc-strike { text-decoration: line-through; }
 .cm-live .mc-link { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
-.cm-live .mc-link[data-page-id]:hover { background: var(--pale); border-radius: 3px; }
+.cm-live .mc-link[data-url]:hover { background: var(--pale); border-radius: 3px; }
 .cm-live .mc-number { color: var(--accent); }
 .cm-live .mc-bullet { display: inline-block; font-size: 0; width: 15px; text-align: center; }
 .cm-live .mc-bullet::before { content: '•'; color: var(--accent); font-size: 17px; }
@@ -86,62 +86,48 @@
 .cm-live .mc-table th { background: #f5f7fb; font-weight: 600; }
 .cm-live .mc-table td { border-top: 1px solid var(--line); }
 
-.mc-embed {
-  padding: 5px 0;
-  color: var(--muted);
-  font-size: 14px;
-  white-space: normal;
-  cursor: auto;
+.cm-live .mc-link.mc-point { color:var(--mc-citation); text-decoration-style:dotted; text-underline-offset:3px }
+.cm-live .mc-boundary {
+  color:#176452;
+  background:#e1f1ea;
+  padding:2px 9px;
+  border-radius:6px;
+  font-size:.78em;
+  vertical-align:middle;
 }
-.mc-embed-node {
-  background: white;
-  border: 1px solid #dce5f5;
-  border-left: 3px solid #86a9f3;
-  border-radius: 8px;
-  overflow: hidden;
+.cm-live .mc-boundary.mc-end { color:#59736b; background:#edf3ef }
+.cm-live .mc-boundary-source { font-family:var(--code-font); font-size:var(--code-size); background:#e9f4ef }
+.cm-live.reading .mc-preview { cursor:auto }
+.cm-live.reading .mc-link[data-url] { cursor:pointer }
+.cm-live.reading .cm-content { user-select:text }
+.cm-live.reading .cm-search :is([name=replace],[name=replaceAll],br) { display:none }
+.cm-editor .cm-tooltip.cm-tooltip-hover:has(.mc-tooltip) {
+  max-width:min(520px,80vw);
+  overflow:hidden;
+  border:1px solid var(--line);
+  border-radius:10px;
+  background:var(--mc-paper,#fff);
+  box-shadow:0 10px 30px #15332d20;
 }
-.mc-embed-node summary {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
-  background: #f4f7fd;
-  padding: 5px 10px;
-  color: var(--muted);
-  font-size: 12px;
-  cursor: pointer;
-  user-select: none;
+.mc-tooltip { color:var(--ink); font:15px/1.75 var(--text-font); user-select:text; padding:12px 16px }
+.mc-tooltip > :first-child {
+  text-overflow:ellipsis;
+  overflow:hidden;
+  white-space:nowrap;
+  color:var(--accent);
+  font-weight:600;
+  font-size:13px;
+  padding-bottom:6px;
+  border-bottom:1px solid var(--line);
 }
-.mc-embed-node summary::before {
-  content: '';
-  border: solid currentColor;
-  border-width: 0 1.5px 1.5px 0;
-  width: 6px;
-  height: 6px;
-  margin: 0 6px 0 3px;
-  transform: rotate(-45deg);
+.mc-tooltip > :last-child {
+  margin-top:6px;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  max-height:36vh;
+  overflow:auto;
 }
-.mc-embed-node[open] > summary::before { transform: rotate(45deg); margin-bottom: 3px }
-.mc-embed-node summary > span { margin-right: auto }
-.mc-embed button { color: var(--accent); padding: 0 6px; height: 26px }
-.mc-embed button.mc-embed-source {
-  display: block;
-  overflow: hidden;
-  max-width: min(100%, 280px);
-  text-overflow: ellipsis;
-  font-size: 14px;
-  font-weight: 550;
-}
-.mc-embed-body { padding: 11px 16px; font-size: calc(var(--text-size) - 1px); line-height: var(--text-height); color: var(--ink) }
-.mc-link.mc-point { color:var(--mc-citation); text-decoration:underline; text-decoration-style:dotted; text-underline-offset:3px }
-.mc-link.mc-grey { color:var(--muted) }
-.mc-embed-body .mc-link { display: inline; height: auto; padding: 0; white-space: normal }
-.mc-embed-text { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
-.mc-embed-text img { display: block; max-width: 100%; height: auto; margin: auto }
-.mc-embed-heading { font-size: 1.15em; font-weight: 650 }
-.mc-embed-code { display: block; padding: 10px 16px; font: var(--code-size)/var(--block-height) var(--code-font); background: #f6f8fc }
-.mc-embed-issue { color: #8c5010; font-size: 13px }
-@media(max-width:680px) {
-  .mc-embed-body { padding: 7px }
-  .mc-embed-node summary { padding-inline: 6px }
-}
+.mc-tooltip .mc-inline-code { white-space:pre-wrap; font-family:var(--code-font) }
+.mc-tooltip .mc-strong { font-weight:700 }
+.mc-tooltip .mc-em { font-style:italic }
+.mc-tooltip .mc-link { color:var(--accent) }

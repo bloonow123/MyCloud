@@ -1,19 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, triggerRef, watch } from 'vue'
 import { ListTree, Maximize, Minus, Plus } from '@lucide/vue'
-import { layoutPoints, type Area, type Layout, type Position } from './mapLayout'
+import { layoutPoints, updateMap, type Area, type Layout, type Position } from './mapLayout'
 import { clouds, paintCloud, shorelines, type Cloud } from './mapClouds'
 import { connections, type Connection, type Layer } from './citations'
 import { isLit, type KnowledgePoint } from './points'
-import type { PageTreeState } from './tree'
 
 const props = defineProps<{
   points:readonly KnowledgePoint[]
   selected?:string
   selectedArea?:string
-  matches:ReadonlySet<string>|null
-  tree:Pick<PageTreeState,'notes'|'path'>
-  localCount:number
+  directories:readonly string[]
 }>()
 const emit = defineEmits<{
   select:[id:string]
@@ -29,9 +26,11 @@ const colors=new Map<string,string>()
 const coasts=computed(()=>shorelines(layout.value))
 const regions=computed(()=>clouds(coasts.value.regions,colors))
 const groups=computed(()=>clouds(coasts.value.groups,colors))
-const regionEdges=computed(()=>connections(layout.value,'region'))
-const groupEdges=computed(()=>connections(layout.value,'group'))
-const pointEdges=computed(()=>connections(layout.value,'point'))
+// The link projection can change independently of the spatial layout.
+const graph=shallowRef(layout.value)
+const regionEdges=computed(()=>connections(graph.value,'region'))
+const groupEdges=computed(()=>connections(graph.value,'group'))
+const pointEdges=computed(()=>connections(graph.value,'point'))
 // Index by endpoint once per layout, not once per wheel or pointer event.
 // Sort the small visible subset by original draw order to preserve hit priority.
 const incident=computed(()=>{
@@ -70,18 +69,7 @@ function visibleEdges(centers:Map<string,Position>) {
 function edges(level:Layer) {
   return level==='region' ? regionEdges.value : level==='group' ? groupEdges.value : pointEdges.value
 }
-function summaries(areas:Area[]) {
-  return areas.map(area=>{
-    let matches=0
-    for (const id of area.members) {
-      if (props.matches?.has(id)) matches++
-    }
-    return {area,matches}
-  })
-}
 const hasContent=computed(()=>layout.value.dots.size>0 || layout.value.regions.length>0)
-const regionLabels=computed(()=>summaries(layout.value.regions))
-const groupLabels=computed(()=>summaries(layout.value.groups))
 
 // depth is continuous even when two layers share the same fit scale. Only
 // the dominant layer supplies hits, citation lists and excerpt requests.
@@ -301,7 +289,6 @@ function draw(now:number) {
   ctx.resetTransform()
   el.dataset.level=layer.value
   el.dataset.count=String(layout.value.dots.size)
-  el.dataset.matches=String(props.localCount)
   if (motion) el.dataset.transitioning='true'
   else delete el.dataset.transitioning
 }
@@ -359,7 +346,7 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
   const directRadius=Math.max(3.5,Math.min(7.5,z*7))
   // Measure each visible name once so clipping and painting use the same
   // truncated text, font and vertical offset above the count.
-  const captions=(level==='region' ? regionLabels.value : level==='group' ? groupLabels.value : []).map(({area,matches})=>{
+  const captions=(grouped ? areas : []).map(area=>{
     const {x,y}=project(area)
     const w=Math.min(180,Math.max(24,(area.right-area.left)*z-8))
     const h=(area.bottom-area.top)*z
@@ -378,7 +365,7 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
       const above=large?15:11
       centers.set(area.id,{x,y:line,shape:{halfWidth,above,below:count?32:above}})
     }
-    return {area,matches,x,y,w,compact,large,count,line,face,title,onScreen}
+    return {area,x,y,w,compact,large,count,line,face,title,onScreen}
   })
   if (grouped) {
     for (const [id,dot] of dots) {
@@ -474,14 +461,13 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
     ctx.fillText(String(edge.items.length),x,y,28)
   }
   if (grouped) {
-    for (const {area,matches,x,y,w,compact,large,count,line,face,title,onScreen} of captions) {
+    for (const {area,x,y,w,compact,large,count,line,face,title,onScreen} of captions) {
       if (!onScreen) continue
       const active=area.id===focus
-      ctx.globalAlpha=opacity*(props.matches && !matches && !active ? .55 : 1)
       const empty=!area.members.length
-      const areaTip=area.name+(empty?' · 空岛，点击查看页面':' · 点击展开')
+      const areaTip=area.name+(empty?' · 空岛，点击查看目录':' · 点击展开')
       if (compact) {
-        circle(x,y,active?6:4,matches?'#ce8b13':active?'#126650':empty?'#8ba49b':'#608674')
+        circle(x,y,active?6:4,active?'#126650':empty?'#8ba49b':'#608674')
         painted.push({x,y,w:10,h:10,title:areaTip,area,id:area.id})
         continue
       }
@@ -492,14 +478,14 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
       ctx.fillStyle=active?'#075e51':empty?'#4a6861':'#1a3935'
       ctx.fillText(title,x,line)
       if (count) {
-        const summary=matches?matches+' 命中':empty?'0 个知识点':area.members.length+' 个知识点'
+        const summary=empty?'0 个知识点':area.members.length+' 个知识点'
         ctx.font='12px '+font
         ctx.strokeText(summary,x,y+14,w)
-        ctx.fillStyle=matches?'#904e02':empty?'#5e7b74':'#34554d'
+        ctx.fillStyle=empty?'#5e7b74':'#34554d'
         ctx.fillText(summary,x,y+14,w)
       }
-      if (matches || active) {
-        ctx.fillStyle=matches?'#cb8815':'#177668'
+      if (active) {
+        ctx.fillStyle='#177668'
         ctx.fillRect(x-Math.min(18,w*.3),line-(large?20:14),Math.min(36,w*.6),2)
       }
       painted.push({x,y,w:w/2,h:count?26:14,title:areaTip,area,id:area.id})
@@ -507,11 +493,10 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
     if (directCenters.size) {
       for (const [id,pos] of directCenters) {
         const {point}=dots.get(id)!
-        const {x,y}=pos, match=props.matches?.has(id), active=id===focus || id===props.selected
-        ctx.globalAlpha=opacity*(active || match ? 1 : props.matches || (focus && !nearby.has(id)) ? .72 : .94)
+        const {x,y}=pos, active=id===focus || id===props.selected
+        ctx.globalAlpha=opacity*(active ? 1 : focus && !nearby.has(id) ? .72 : .94)
         const color=isLit(point)?'#1f5da3':'#576166'
         const radius=directRadius+(active?1.5:0)
-        if (match) circle(x,y,radius+8,'#f4d277')
         if (active) {circle(x,y,radius+5,'#699a95');circle(x,y,radius+3.5,'#f6f9f6')}
         circle(x,y,radius+1.3,'white');circle(x,y,radius,color)
         if (!isLit(point)) circle(x,y,radius*.68,'#fffefa')
@@ -532,11 +517,10 @@ function paintLayer(ctx:CanvasRenderingContext2D,level:Layer,opacity:number) {
     if (labelScale!==z) {labelScale=z;pointLabels.clear()}
     const drawPoint=(id:string,pos:Position)=>{
       const {point}=dots.get(id)!
-      const {x,y}=pos, match=props.matches?.has(id), active=id===focus || id===props.selected
-      ctx.globalAlpha=opacity*(active || match ? 1 : props.matches || (focus && !nearby.has(id)) ? .74 : 1)
+      const {x,y}=pos, active=id===focus || id===props.selected
+      ctx.globalAlpha=opacity*(active ? 1 : focus && !nearby.has(id) ? .74 : 1)
       const color=isLit(point)?'#1f5da3':'#576166'
       const radius=Math.max(3,Math.min(9,z*8))+(active?2:0)
-      if (match) circle(x,y,radius+9,'#f4d277')
       if (active) {circle(x,y,radius+6,'#699a95');circle(x,y,radius+4,'#f6f9f6')}
       circle(x,y,radius+1.5,'white');circle(x,y,radius,color)
       if (!isLit(point)) circle(x,y,radius*.7,'#fffefa')
@@ -586,7 +570,7 @@ function hit(event:PointerEvent) {
     if (ctx.isPointInPath(outline,px-(area.left+area.right)/2,py-(area.top+area.bottom)/2)) {
       return hits.find(h=>h.area===area) ?? {
         x:event.offsetX,y:event.offsetY,w:0,h:0,
-        title:area.name+(!area.members.length?' · 空岛，点击选中或新建知识点':' · 点击展开'),area,id:area.id,
+        title:area.name+(!area.members.length?' · 空岛，点击查看目录':' · 点击展开'),area,id:area.id,
       }
     }
   }
@@ -655,18 +639,27 @@ function clearHover() {
 }
 function cancel() {drag=undefined;clearHover()}
 
-watch([()=>props.points,props.tree.notes],()=>{
+watch([()=>props.points,()=>props.directories],([points,dirs])=>{
+  const change=updateMap(layout.value,points,dirs)
+  if (change==='content') return
+  if (change==='edges') {
+    triggerRef(graph)
+    hover()
+    drawSoon()
+    return
+  }
   pointLabels.clear()
   const hadFocus=!!selected()
   tracedArea=undefined
-  layout.value=layoutPoints(props.points,props.tree,layout.value)
+  layout.value=layoutPoints(points,dirs,layout.value)
+  graph.value=layout.value
   hover()
   if (!hasContent.value) { moved=false;motion=undefined }
   if (!moved) fit()
   if (!hadFocus && props.selected && width && height) reveal(props.selected)
   drawSoon()
 },{immediate:true})
-watch([()=>props.matches,()=>props.selectedArea],drawSoon)
+watch(()=>props.selectedArea,drawSoon)
 watch(()=>props.selected,id=>{
   tracedArea=undefined
   if (id && width && height) reveal(id)

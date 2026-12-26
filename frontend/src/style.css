@@ -37,9 +37,6 @@ aside {
 .brand { display:flex; align-items:center; gap:10px; height:69px; font-weight:650;
   letter-spacing:-.55px; font-size:20px; padding:0 10px; margin-bottom:13px; flex-shrink:0 }
 .brand img { width:30px; height:30px }
-.side-label { display:flex; gap:8px; align-items:center; justify-content:flex-start; padding:0 10px;
-  height:34px; color:var(--muted); font-size:13px; font-weight:500; flex-shrink:0 }
-.side-label svg { width:16px }
 .outline { min-height:0; overflow:auto; margin:5px 0 16px 17px; padding:1px 0 }
 .outline button { display:block; width:100%; border-radius:0; text-align:left; font-size:13px; color:#687388;
   height:31px; overflow:hidden; text-overflow:ellipsis; border-left:1px solid #dbe1e9 }
@@ -66,10 +63,6 @@ header>.icon svg { width:19px; height:19px }
 header>.icon { flex:none }
 .new-page { margin-left:-10px }
 .editors .lookup-match { background:#ffe298; box-shadow:0 0 0 2px #ffe298; border-radius:2px }
-.child-pages { border-top:1px solid var(--line); padding:3px 16px; font-size:13px; color:var(--muted); max-height:23vh; overflow:auto }
-.child-pages button { height:31px }
-.child-pages div button { color:var(--accent) }
-.child-pages svg { width:15px }
 
 .actions { gap:14px; margin-left:auto }
 .modes { background:#f1f3f7; border-radius:8px; padding:3px; gap:1px }
@@ -138,11 +131,10 @@ footer .status svg { width:15px; height:15px; color:#46866f }
 .link-list small { flex:none; color:var(--muted); font-size:12px }
 i { width:6px; height:6px; background:#dc952a; border-radius:50%; display:inline-block }
 .stat { margin-left:auto }
-.empty, .restore { position:absolute; inset:0; display:grid; place-content:center; background:#ffffffea }
+.empty { position:absolute; inset:0; display:grid; place-content:center; background:#ffffffea }
 .empty button { color:var(--accent) }
 dialog { border:0; background:none; padding:0; width:min(440px,92vw); border-radius:15px; color:var(--ink) }
-dialog::backdrop, .restore { background:#1b2a4340 }
-.restore { padding:20px }
+dialog::backdrop { background:#1b2a4340 }
 .card { position:relative; background:#fff; border-radius:14px; padding:26px 28px; max-width:min(510px,90vw);
   box-shadow:0 12px 50px #293b681c; overflow:auto }
 .card h2 { font-size:19px; margin-bottom:16px }

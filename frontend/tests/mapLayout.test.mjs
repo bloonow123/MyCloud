@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { connections } from '../src/citations.ts'
-import { layoutPoints } from '../src/mapLayout.ts'
+import { layoutPoints, updateMap } from '../src/mapLayout.ts'
+import { mapPoints, isLit } from '../src/points.ts'
 
-// Test paths use their segments as unique page IDs, not as persisted IDs.
-const tree = {path:note=>note==='deleted' ? [] : note.split('/').map(id=>({id,title:id}))}
-const point = (id,note,fields={})=>({id,name:id,binding:note?{note,state:'ok'}:null,references:[],...fields})
+// Spatial tests use short, unique labels as ephemeral keys. Address and
+// edge resolution are exercised independently with real Markdown paths.
+const point = (id,dir,fields={})=>({id,name:id,path:dir?dir+'/article.md':'article.md',line:1,endLine:3,references:[],...fields})
 const position = (layout,id)=>{
   const {x,y}=layout.dots.get(id)
   return [x,y]
@@ -67,49 +68,64 @@ function verify(layout, count) {
   }
 }
 
-test('map layout: one binding determines membership, unbound and unresolved points stay outside',()=>{
-  verify(layoutPoints([],tree),0)
-  const points=[
-    point('automatic','science/math/algebra'),point('assigned','arts/design'),
-    point('root','science'),point('unknown',null),point('lost',null,{binding:{note:'science',state:'unresolved'}}),
-  ]
-  const graph=layoutPoints(points,tree)
-  verify(graph,points.length)
-  assert.equal(graph.dots.get('automatic').group,'math')
-  assert.equal(graph.dots.get('automatic').region,'science')
-  assert.equal(graph.dots.get('assigned').group,'design')
-  assert.equal(graph.dots.get('root').region,'science')
-  assert.equal(graph.dots.get('root').group,null)
-  assert.deepEqual(graph.groups.map(g=>g.id).sort(),['design','math'])
-  assert.equal(graph.dots.get('unknown').region,graph.dots.get('lost').region)
-  assert.equal(graph.dots.get('unknown').group,null)
+test('map layout: directory levels alone determine islands; root notes and TODOs stay visible outside',()=>{
+  const entries=mapPoints([
+    point('automatic','science/math/algebra'),point('assigned','arts/math'),
+    point('direct','science'),point('root',''),
+  ],['待学习'])
+  const graph=layoutPoints(entries,[])
+  verify(graph,entries.length)
+  const [a,b,c,d,e]=entries.map(p=>graph.dots.get(p.id))
+  assert.equal(a.group,'science/math')
+  assert.equal(a.region,'science')
+  assert.equal(b.group,'arts/math')
+  assert.equal(c.region,'science')
+  assert.equal(c.group,null)
+  assert.equal(d.region,null)
+  assert.equal(e.region,null)
+  assert.equal(isLit(d.point),true)
+  assert.equal(isLit(e.point),false)
   assert.equal(graph.regions.length,2)
-  assert.equal(graph.dots.get('unknown').region,null)
-  const single=layoutPoints([points[0]],tree)
-  assert.deepEqual(position(single,'automatic'),[single.regions[0].x,single.regions[0].y])
+  const single=layoutPoints(entries.slice(0,1),[])
+  assert.deepEqual(position(single,entries[0].id),[single.regions[0].x,single.regions[0].y])
 })
 
-test('map layout: a grey point keeps its identity across references and lighting, without a ghost island',()=>{
-  const grey=Array.from({length:80},(_,i)=>point('g'+i,null))
-  const page=point('p','science/math',{references:[{target:'g0',line:2,embed:false}]})
-  const blank=layoutPoints(grey,tree)
-  assert.equal(blank.regions.length,0)
-  verify(blank,80)
-  const a=layoutPoints([page,...grey],tree,blank)
-  verify(a,81)
-  assert.equal(a.regions.length,1)
-  const b=layoutPoints([page,...grey.slice(1),point('g0','arts/design')],tree,a)
-  verify(b,81)
-  assert.equal(connections(a,'region')[0].to,'g0')
-  assert.equal(connections(b,'region')[0].to,'arts')
-  assert.equal(connections(b,'point')[0].to,'g0')
-  assert.deepEqual(position(a,'p'),position(b,'p'))
+test('map: same names across files, duplicate TODOs and repeated/self links never merge identities',()=>{
+  const one='数学/数值计算/甲.md', two='计算机/数值计算/乙.md'
+  const edge=(path,line)=>({path,name:'误差',line})
+  const a={path:one,name:'误差',line:1,endLine:7,references:[edge(two,2),edge(two,4),edge(one,5)]}
+  const b={path:two,name:'误差',line:1,endLine:7,references:[edge(one,3)]}
+  const points=mapPoints([a,b],['误差','误差'])
+  const graph=layoutPoints(points,[])
+  verify(graph,4)
+  for (const level of ['point','group','region']) {
+    const edges=connections(graph,level)
+    assert.equal(edges.length,2)
+    assert.deepEqual(edges[0].items.map(x=>x.link.line),[2,4])
+    assert.equal(edges[0].items[0].from,points[0].id)
+    assert.equal(edges[0].items[0].link.target,points[1].id)
+  }
+})
+
+test('map: content and citation changes retain the same geometry, only membership requires a layout',()=>{
+  const dirs=['数学','数学/计算']
+  const nodes=[point('甲','数学/计算'),point('乙','数学/计算')]
+  const graph=layoutPoints(nodes,dirs)
+  const previous=graph.dots.get('甲')
+  assert.equal(updateMap(graph,[{...nodes[0],line:11},nodes[1]],dirs),'content')
+  assert.equal(previous.point.line,11)
+  const cited={...nodes[0],references:[{target:'乙',line:6}]}
+  assert.equal(updateMap(graph,[cited,nodes[1]],dirs),'edges')
+  assert.equal(connections(graph,'point')[0].items[0].link.line,6)
+  assert.equal(previous,graph.dots.get('甲'))
+  assert.equal(updateMap(graph,nodes.slice(1),dirs),'layout')
+  assert.equal(updateMap(graph,nodes,[...dirs,'新领域']),'layout')
 })
 
 test('map layout: reserve old positions and choose a local slot next to an explicit neighbour',()=>{
   const peers=['a','b','c','d','e','f','g'].map(id=>point(id,'science'))
-  const first=layoutPoints(peers,tree)
-  const next=layoutPoints([...peers,point('h','science',{references:[{target:'e'}]})],tree,first)
+  const first=layoutPoints(peers,[])
+  const next=layoutPoints([...peers,point('h','science',{references:[{target:'e'}]})],[],first)
   verify(next,8)
   const [ex,ey]=position(next,'e')
   const [hx,hy]=position(next,'h')
@@ -122,7 +138,7 @@ test('map layout: equally populated domains and subdomains form spaced islands, 
     const group=Math.floor(i/4)
     return point(String(i),'root'+Math.floor(group/12)+'/branch'+group)
   })
-  const graph=layoutPoints(points,tree)
+  const graph=layoutPoints(points,[])
   verify(graph,points.length)
   function nearestGaps(areas) {
     assert.equal(areas.length,12)
@@ -137,14 +153,14 @@ test('map layout: equally populated domains and subdomains form spaced islands, 
   assert.ok(Math.min(...domains)>=.15)
   assert.ok(Math.min(...siblings)>0)
   assert.ok(Math.max(...siblings)<Math.min(...domains),'nearby siblings should read as a family')
-  assert.deepEqual(layoutPoints(points,tree,graph),graph)
+  assert.deepEqual(layoutPoints(points,[],graph),graph)
 })
 
 test('map layout: irregular clusters preserve clearance and repeat without a cached layout',()=>{
   const points=Array.from({length:96},(_,i)=>point('id'+i,'science/math',{
     references:i ? [{target:'id'+(i-1)}] : [],
   }))
-  const first=layoutPoints(points,tree)
+  const first=layoutPoints(points,[])
   verify(first,points.length)
   const dots=[...first.dots.values()]
   // A rectangular or uniformly staggered lattice would repeat most rows and columns.
@@ -153,7 +169,7 @@ test('map layout: irregular clusters preserve clearance and repeat without a cac
   for (const [i,a] of dots.entries()) {
     for (const b of dots.slice(0,i)) assert.ok(Math.hypot(a.x-b.x,a.y-b.y)>100)
   }
-  assert.deepEqual(layoutPoints(points,tree),first)
+  assert.deepEqual(layoutPoints(points,[]),first)
 })
 
 for (const size of [500,5000]) {
@@ -161,27 +177,27 @@ for (const size of [500,5000]) {
     const points=Array.from({length:size+10},(_,i)=>point(String(i),'root'+(i%6)+'/group'+(i%54),{
       references:[{target:String(i-54)},{target:String(i-1)}],
     }))
-    const first=layoutPoints(points.slice(0,size),tree)
-    const updated=layoutPoints(points.toReversed().map(p=>({...p,description:'updated',references:[]})),tree,first)
+    const first=layoutPoints(points.slice(0,size),[])
+    const updated=layoutPoints(points.toReversed().map(p=>({...p,line:99,references:[]})),[],first)
     verify(updated,size+10)
     assert.equal(updated.regions.length,6)
     assert.equal(updated.groups.length,54)
     for (const [id,old] of first.dots) {
       assert.deepEqual(position(updated,id),[old.x,old.y])
-      assert.equal(updated.dots.get(id).point.description,'updated')
-      assert.equal(old.point.description,undefined)
+      assert.equal(updated.dots.get(id).point.line,99)
+      assert.equal(old.point.line,1)
     }
   })
 }
 
 test('map layout: expansion and regrouping cannot overlap or move an unaffected region',()=>{
   const original=[point('a','math/vector'),point('b','science/lab'),point('c','math/number')]
-  const first=layoutPoints(original,tree)
+  const first=layoutPoints(original,[])
   const extra=Array.from({length:750},(_,i)=>point('item'+i,'math/vector'))
-  const expanded=layoutPoints([...original,...extra],tree,first)
+  const expanded=layoutPoints([...original,...extra],[],first)
   verify(expanded,753)
   assert.deepEqual(position(first,'b'),position(expanded,'b'))
-  const revised=layoutPoints([...original.slice(1),point('a','arts/vector'),point('item4','arts/vector')],tree,expanded)
+  const revised=layoutPoints([...original.slice(1),point('a','arts/vector'),point('item4','arts/vector')],[],expanded)
   verify(revised,4)
   assert.deepEqual(position(first,'b'),position(revised,'b'))
 })
@@ -191,44 +207,24 @@ test('map layout: repeated growth reuses vacated space instead of stretching the
   let layout
   for (let i=0;i<500;i++) {
     points.push(point(String(i),'root'+(i%6)+'/group'+(i%54)))
-    layout=layoutPoints(points,tree,layout)
+    layout=layoutPoints(points,[],layout)
   }
   verify(layout,points.length)
   const footprint=graph=>Math.max(...graph.regions.map(r=>r.right))*Math.max(...graph.regions.map(r=>r.bottom))
   // A loose fragmentation bound, not a browser timing or exact-coordinate test.
-  assert.ok(footprint(layout)<4*footprint(layoutPoints(points,tree)))
+  assert.ok(footprint(layout)<4*footprint(layoutPoints(points,[])))
 })
 
-test('map layout: all empty level-1 and level-2 pages appear as zero-member islands',()=>{
-  const pages=[
-    {id:'physics',title:'物理',parent:null,position:1,revision:1},
-    {id:'optics',title:'光学',parent:'physics',position:1,revision:1},
-    {id:'lenses',title:'透镜',parent:'optics',position:1,revision:1},
-    {id:'history',title:'历史',parent:null,position:2,revision:1},
-    {id:'notes',title:'杂记',parent:null,position:3,revision:1},
-  ]
-  const byId=new Map(pages.map(p=>[p.id,p]))
-  const pageTree={
-    notes:{value:pages},
-    path(id) {
-      const chain=[]
-      let cur=byId.get(id)
-      while (cur) { chain.unshift(cur); cur=cur.parent ? byId.get(cur.parent) : undefined }
-      return chain
-    },
-  }
-  const empty=layoutPoints([],pageTree)
+test('map layout: empty domains and directions are islands, deeper directories are not',()=>{
+  const dirs=['物理','物理/光学','物理/光学/透镜','历史','杂记']
+  const empty=layoutPoints([],dirs)
   verify(empty,0)
-  assert.deepEqual(empty.regions.map(r=>r.id).sort(),['history','notes','physics'])
-  assert.deepEqual(empty.groups.map(g=>g.id),['optics'])
-  assert.equal(empty.regions.every(r=>r.members.length===0),true)
-  assert.equal(empty.groups[0].members.length,0)
-
-  const populated=layoutPoints([point('p1','physics'),point('p2','optics')],pageTree,empty)
+  assert.deepEqual(empty.regions.map(r=>r.id),['物理','历史','杂记'])
+  assert.deepEqual(empty.groups.map(g=>g.id),['物理/光学'])
+  assert.equal(empty.regions.every(r=>!r.members.length),true)
+  const populated=layoutPoints([point('p1','物理'),point('p2','物理/光学')],dirs,empty)
   verify(populated,2)
-  assert.equal(populated.dots.get('p1').region,'physics')
+  assert.equal(populated.dots.get('p1').region,'物理')
   assert.equal(populated.dots.get('p1').group,null)
-  assert.equal(populated.dots.get('p2').region,'physics')
-  assert.equal(populated.dots.get('p2').group,'optics')
-  assert.deepEqual(populated.groups.map(g=>g.id),['optics'])
+  assert.equal(populated.dots.get('p2').group,'物理/光学')
 })

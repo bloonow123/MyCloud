@@ -1,7 +1,7 @@
 // Standalone rendering benchmark, not an assertion about WebView2 or the Rust core.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { workspace } from './desktop-browser.mjs'
+import { workspace } from './map-browser.mjs'
 
 function stats(samples) {
   assert.ok(samples.length)
@@ -11,13 +11,8 @@ function stats(samples) {
 }
 
 test('5,000-point desktop sample: zoom and pan',async t=>{
-  const {p,click}=await workspace(t,{atlas:true})
-  await p.setViewportSize({width:1210,height:806})
+  const {p,click,canvas}=await workspace(t)
   await p.emulateMedia({reducedMotion:'no-preference'})
-  await click('打开知识库')
-  await click('知识云图')
-  const canvas=p.locator('canvas[data-count="5000"]')
-  await canvas.waitFor()
   const wheel=await canvas.evaluate(async el=>{
     const box=el.getBoundingClientRect()
     const clientX=box.x+box.width/2, clientY=box.y+box.height/2

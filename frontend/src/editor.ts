@@ -1,52 +1,47 @@
-import { Compartment, EditorState, Prec } from '@codemirror/state'
+import { Compartment, EditorState, Prec, type Extension, type Text } from '@codemirror/state'
 import { EditorView, keymap, lineNumbers, placeholder } from '@codemirror/view'
-import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory, redo, undo } from '@codemirror/commands'
-import { HighlightStyle, syntaxHighlighting, syntaxTree } from '@codemirror/language'
-import { markdown } from '@codemirror/lang-markdown'
+import { defaultKeymap, history, historyKeymap, indentWithTab, insertNewline, isolateHistory, redo, undo } from '@codemirror/commands'
+import { ensureSyntaxTree, HighlightStyle, syntaxHighlighting, syntaxTree } from '@codemirror/language'
+import { markdown, markdownKeymap } from '@codemirror/lang-markdown'
 import { GFM } from '@lezer/markdown'
+import type { SyntaxNode } from '@lezer/common'
 import { tags } from '@lezer/highlight'
-import { openSearchPanel, search, searchKeymap } from '@codemirror/search'
-import { imageTypes, liveCursor, liveMarkdown, mathSyntax, paragraphSpacing } from './live'
-import { knowledgeMargin, pagePointState } from './knowledgeMargin'
-import { searchHighlight } from './searchNavigation'
-import type { DocumentState } from './desktop/document'
-import type { Asset } from './session'
-import type { PointNavigation } from './embeds'
+import { closeSearchPanel, openSearchPanel, search, searchKeymap } from '@codemirror/search'
+import { cppLanguage } from '@codemirror/lang-cpp'
+import { pythonLanguage } from '@codemirror/lang-python'
+import { rustLanguage } from '@codemirror/lang-rust'
+import { javascriptLanguage, typescriptLanguage } from '@codemirror/lang-javascript'
+import { liveCursor, liveMarkdown, mathSyntax, paragraphSpacing, linkNavigation, refreshImages, type LinkActions } from './live'
+import { knowledgeMargin } from './knowledgeMargin'
+import { collectPoint, structureState, outlineUpdates, type Heading, type LocalPoint } from './editorStructure'
+import { editorText } from './editorText'
 
+export type { Heading, LocalPoint }
+export type Mode = 'live' | 'raw' | 'read'
 export type Tool = 'undo'|'redo'|'find'|'h1'|'h2'|'bold'|'italic'|'code'|'quote'|'list'|'math'|'link'|'table'|'block'
-export type Heading = { text: string, level: number, line: number }
-
-function link(title:string,url:string,embed:boolean) {
-  const label = title.replace(/[\\[\]`*_~<>&$|]/g, '\\$&')
-  return `[${label}](${url}${embed ? ' "mc:embed"' : ''})`
+export type EditorOptions = LinkActions & {
+  text:string
+  path:()=>string
+  library:string
+  gap?:number
+  mode?:Mode
+  changed:(view:EditorView,textChanged:boolean)=>void
+  structure:(headings:Heading[],points:LocalPoint[])=>void
+  warn:(message:string)=>void
+  modeChanged?:(mode:Mode)=>void
+  writeImage:(file:File)=>Promise<string>
+  pasteFrom?:(sourcePath:string,markdown:string)=>Promise<string>
+  pickReference?:()=>void
 }
+export type NoteEditor = ReturnType<typeof createEditor>
 
-export function pageLink(id: string, title: string, anchor?: string, embed = false) {
-  return link(title,id+'.md'+(anchor ? '#mc-'+anchor : ''),embed)
-}
-
-export function pointLink(from:string,to:string,title:string,embed:boolean) {
-  return link(title,'mc:'+from+'/'+to,embed)
-}
-
-export function outline(text: string) {
-  const headings: Heading[] = []
-  let fence = ''
-  for (const [index, line] of text.split('\n').entries()) {
-    if (fence) {
-      if (line.trim().startsWith(fence) && !line.trim().slice(fence.length).replace(/[`~]/g, '')) fence = ''
-      continue
-    }
-    const mark = /^ {0,3}(`{3,}|~{3,}|\$\$\s*$)/.exec(line)
-    if (mark) {
-      fence = mark[1].trim()
-      continue
-    }
-    const title = /^ {0,3}(#{1,6})\s+(.+?)\s*$/.exec(line)
-    if (title) headings.push({ line: index + 1, level: title[1].length, text: title[2].replace(/\s+#+$/, '') })
-  }
-  return headings
-}
+const languages=new Map([
+  ['cpp',cppLanguage],['c++',cppLanguage],['c',cppLanguage],
+  ['python',pythonLanguage],['py',pythonLanguage],
+  ['rust',rustLanguage],['rs',rustLanguage],
+  ['javascript',javascriptLanguage],['js',javascriptLanguage],
+  ['typescript',typescriptLanguage],['ts',typescriptLanguage],
+])
 
 const highlights = syntaxHighlighting(HighlightStyle.define([
   { tag: tags.heading, color: '#245dc2', fontWeight: '600' },
@@ -55,7 +50,11 @@ const highlights = syntaxHighlighting(HighlightStyle.define([
   { tag: tags.link, color: '#2c60c6' },
   { tag: tags.monospace, color: '#765199' },
   { tag: tags.meta, color: '#77849a' },
-  { tag: tags.comment, color: '#7c8796' },
+  { tag: tags.comment, color: '#7c8796', fontStyle: 'italic' },
+  { tag: [tags.keyword,tags.bool,tags.null], color:'#774286' },
+  { tag: [tags.number,tags.string,tags.regexp], color:'#a44d32' },
+  { tag: [tags.typeName,tags.className], color:'#206d70' },
+  { tag: [tags.function(tags.variableName),tags.function(tags.propertyName)], color:'#32598a' },
 ]))
 const translated = EditorState.phrases.of({
   Find: '查找', Replace: '替换', next: '下一个', previous: '上一个', all: '全部',
@@ -63,10 +62,9 @@ const translated = EditorState.phrases.of({
   replace: '替换', 'replace all': '全部替换', close: '关闭', 'Go to line': '跳到行',
 })
 
-type EditorDocument = Pick<DocumentState, 'text' | 'assets' | 'edit'>
-
 function format(view: EditorView, action: Tool) {
   const state = view.state
+  if (state.readOnly && action!=='find') return false
   const {from, to} = state.selection.main
   const chosen = state.sliceDoc(from, to)
   if (action === 'undo') return undo(view)
@@ -118,103 +116,226 @@ function format(view: EditorView, action: Tool) {
   return true
 }
 
-export function createEditor(parent: HTMLElement, s: EditorDocument, paragraphGap:number,
-    changed: (view: EditorView, textChanged: boolean) => void, warn: (msg: string) => void,
-    openPage: (id:string, anchor?:string) => void, repair: (id:string, anchor:string) => void,
-    pickReference: () => void, confirm:(message:string)=>Promise<boolean>, points:PointNavigation) {
-  const mode = new Compartment()
-  const spacing = new Compartment()
-  let inserted: Asset | undefined
-  const live = [knowledgeMargin,liveMarkdown(name => inserted?.name === name ? inserted.data : s.assets.find(a => a.name === name)?.data,
-    openPage, repair, warn, confirm, points)]
-  const display = (raw: boolean) => raw ? [lineNumbers(), EditorView.editorAttributes.of({class:'raw'})] : live
-  let destroyed = false
+// Clipboard provenance is meaningful only inside this running instance. Put an
+// opaque handle on the clipboard, not an absolute path or persistent identity.
+const originType='application/x-mycloud-source'
+let copied:{token:string;library:string;path:string}|undefined
 
-  async function insertImage(file: File) {
-    const extension = Object.keys(imageTypes).find(key => imageTypes[key] === file.type)
-    if (!extension || file.size === 0 || file.size > 8 * 1024 * 1024) {
-      warn('请选择不超过 8 MB 的 PNG、JPEG、WebP 或 GIF 图片。')
-      return
+// A fragment cut from a code or math example is not a standalone Markdown
+// document. Only send it to the path rewriter when both boundaries are safe.
+// Entire fenced examples keep their delimiters for the Markdown parser.
+function canRebase(state:EditorState) {
+  const {main,ranges}=state.selection
+  if (ranges.length!==1) return false
+  // Two adjacent delimiters become an inline span only after pasting.
+  if (main.from && main.to<state.doc.length) {
+    const left=state.sliceDoc(main.from-1,main.from)
+    if ((left==='`' || left==='$') && left===state.sliceDoc(main.to,main.to+1)) return false
+  }
+  const tree=ensureSyntaxTree(state,state.doc.lineAt(main.to).to,8)
+  if (!tree) return false
+  for (const side of [1,-1] as const) {
+    const pos=side===1?main.from:main.to
+    // Stay in the Markdown tree, not the nested language of a code block.
+    for (let node:SyntaxNode|null=tree.resolve(pos,side);node;node=node.parent) {
+      if (node.name==='CodeBlock' || node.name==='UnclosedMath') return false
+      if (node.name==='FencedCode' && (node.lastChild?.name!=='CodeMark' || node.lastChild.from===node.from)) return false
+      if (node.from<pos && pos<node.to &&
+          /^(FencedCode|InlineCode|InlineMath|DisplayMath|CommentBlock|Comment|HTMLBlock)$/.test(node.name)) return false
     }
-    const before = view.state
-    const bytes = new Uint8Array(await file.arrayBuffer())
-    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
-    const name = Array.from(digest, x => x.toString(16).padStart(2,'0')).join('') + '.' + extension
-    let binary = ''
-    for (let i = 0; i < bytes.length; i += 32768) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + 32768))
+  }
+  return true
+}
+
+export function createEditor(parent:HTMLElement, opts:EditorOptions) {
+  const display=new Compartment(), spacing=new Compartment()
+  const live=[knowledgeMargin,liveMarkdown(opts)]
+  let current=opts.mode ?? 'live'
+  let gap=opts.gap ?? 12
+  let source=editorText(opts.text)
+  let destroyed=false
+
+  function presentation(mode:Mode):Extension {
+    if (mode==='raw') return [
+      lineNumbers(),EditorView.editorAttributes.of({class:'raw'}),
+      // The default indent command also strips spaces adjacent to the cursor.
+      keymap.of([{key:'Enter',run:insertNewline,shift:insertNewline}]),
+    ]
+    if (mode==='live') return [live,keymap.of(markdownKeymap)]
+    return [
+      live,EditorState.readOnly.of(true),EditorView.editable.of(false),
+      EditorView.contentAttributes.of({tabindex:'0','aria-readonly':'true'}),
+      EditorView.editorAttributes.of({class:'reading'}),
+      // Reject edits as a whole: filtering only changes still moves the selection.
+      EditorState.transactionFilter.of(tr=>tr.docChanged ? [] : tr),
+    ]
+  }
+
+  function setMode(mode:Mode) {
+    if (mode===current) return
+    if (current==='read' || mode==='read') closeSearchPanel(view)
+    const selection=mode==='live' ? liveCursor(view.state) : undefined
+    current=mode
+    view.dispatch({effects:[display.reconfigure(presentation(mode)),view.scrollSnapshot()],selection})
+    opts.modeChanged?.(mode)
+    view.focus()
+  }
+
+  function report(e:unknown) {
+    if (!destroyed) opts.warn(e instanceof Error ? e.message : String(e))
+  }
+  function samePosition(before:EditorState,path:string) {
+    if (destroyed) return false
+    if (view.dom.hidden || view.compositionStarted || view.state.readOnly || view.state.doc!==before.doc ||
+        !view.state.selection.eq(before.selection) || opts.path()!==path) {
+      opts.warn('处理期间正文、位置或模式已改变，请重新插入。')
+      return false
     }
-    if (destroyed || view.state.doc !== before.doc || !view.state.selection.eq(before.selection)) {
-      warn('图片处理期间光标已移动，请重新插入。')
-      return
-    }
-    const {from, to} = view.state.selection.main
-    const alt = file.name.replace(/\.[^.]+$/, '').replace(/[\[\]\r\n\\]/g,'') || '图片'
-    const text = (from === before.doc.lineAt(from).from ? '' : '\n\n') + '![' + alt + '](assets/' + name + ')\n\n'
-    inserted = {name, data: btoa(binary)}
+    return true
+  }
+  async function insertImage(file:File) {
+    if (view.state.readOnly || view.compositionStarted) return
+    const before=view.state, path=opts.path()
     try {
-      view.dispatch({changes:{from,to,insert:text}, selection:{anchor:from + text.length}, scrollIntoView:true, userEvent:'input.paste'})
-    } finally {
-      inserted = undefined
-    }
+      const url=await opts.writeImage(file)
+      if (!samePosition(before,path)) return
+      const {from,to}=before.selection.main
+      const alt=file.name.replace(/\.[^.]+$/,'').replace(/[\[\]\\\r\n]/g,'')||'图片'
+      const dest=/[\s()]/.test(url)?'<'+url+'>':url
+      const text=(from===before.doc.lineAt(from).from?'':'\n\n')+'!['+alt+']('+dest+')\n\n'
+      view.dispatch({changes:{from,to,insert:text},selection:{anchor:from+text.length},
+        scrollIntoView:true,userEvent:'input.paste',annotations:isolateHistory.of('full')})
+      view.focus()
+    } catch (e) { report(e) }
   }
 
-  const view: EditorView = new EditorView({
-    parent, doc:s.text,
-    extensions:[
-      translated, history(), markdown({extensions:[GFM,mathSyntax]}), highlights,
-      pagePointState, spacing.of(paragraphSpacing.of(paragraphGap)), mode.of(live),
-      search({top:true}), searchHighlight, EditorView.lineWrapping, placeholder('在这里开始书写…'),
-      EditorView.contentAttributes.of({'aria-label':'笔记正文', spellcheck:'false'}),
-      Prec.highest(EditorView.domEventHandlers({
-        keydown(event, view) {
-          // Some layouts report a lowercase z even with Shift. Do not let
-          // the editor interpret redo as another undo when both are possible.
-          if (!event.isComposing && !event.altKey && (event.ctrlKey || event.metaKey)
-              && event.shiftKey && event.key.toLowerCase()==='z') {
-            redo(view)
-            return true
-          }
-          return false
-        },
-      })),
-      EditorView.domEventHandlers({
-        paste(event) {
-          const image = Array.from(event.clipboardData?.files ?? []).find(f => f.type.startsWith('image/'))
-          if (!image) return false
-          event.preventDefault()
-          void insertImage(image).catch(()=>warn('读取剪贴板图片失败。'))
-          return true
-        },
-      }),
-      keymap.of([
-        {key:'Mod-b',run:v=>format(v,'bold')}, {key:'Mod-i',run:v=>format(v,'italic')},
-        ...searchKeymap, ...historyKeymap, ...defaultKeymap, indentWithTab,
-      ]),
-      EditorView.updateListener.of(update => {
-        if (update.docChanged) {
-          const {doc, selection} = update.state
-          s.edit(doc,update.changes,inserted)
-          const at = selection.main.head
-          if (at >= 2 && selection.main.empty && doc.sliceString(at-2,at)==='[['
-              && update.transactions.some(tr=>tr.isUserEvent('input.type')) && !update.view.composing) {
-            const node = syntaxTree(update.state).resolveInner(at-1,-1)
-            if (!node.name.includes('Code') && !node.name.includes('Math')) {
-              queueMicrotask(() => {
-                if (!destroyed && view.hasFocus && view.state.doc===doc && view.state.selection.eq(selection)) pickReference()
-              })
-            }
-          }
-        }
-        if (update.docChanged || update.selectionSet || update.viewportChanged) changed(update.view,update.docChanged)
-      }),
-    ],
-  })
-  if (view.state.doc.lines > 1 && /^(?:# |!\[)/.test(view.state.doc.line(1).text)) {
-    view.dispatch({selection:{anchor:view.state.doc.line(2).from}})
+  function copy(event:ClipboardEvent,v:EditorView) {
+    const {state}=v, {main,ranges}=state.selection
+    const data=event.clipboardData
+    if (main.empty || ranges.length!==1 || !data || v.compositionStarted) return false
+    if (!crypto.randomUUID) return false
+    const text=state.sliceDoc(main.from,main.to)
+    data.clearData()
+    data.setData('text/plain',text)
+    copied=undefined
+    if (text.includes(']') && canRebase(state)) {
+      const token=crypto.randomUUID()
+      data.setData(originType,token)
+      copied={token,library:opts.library,path:opts.path()}
+    }
+    if (event.type==='cut' && !state.readOnly) {
+      v.dispatch({changes:{from:main.from,to:main.to},scrollIntoView:true,userEvent:'delete.cut'})
+    }
+    return true
   }
+  function paste(event:ClipboardEvent,v:EditorView) {
+    const data=event.clipboardData
+    if (!data || v.state.readOnly || v.compositionStarted) return false
+    const image=Array.from(data.files).find(f=>f.type.startsWith('image/'))
+    if (image) {
+      void insertImage(image)
+      return true
+    }
+    const path=opts.path()
+    const origin=copied
+    if (!opts.pasteFrom || !origin || origin.library!==opts.library || origin.path===path ||
+        data.getData(originType)!==origin.token) return false
+    const text=data.getData('text/plain')
+    if (!text.includes(']') || !canRebase(v.state)) return false
+    const before=v.state
+    function insert(markdown:string,warning?:string) {
+      if (!samePosition(before,path)) return
+      v.dispatch(before.replaceSelection(markdown),{scrollIntoView:true,userEvent:'input.paste',annotations:isolateHistory.of('full')})
+      if (warning) opts.warn(warning)
+    }
+    void opts.pasteFrom(origin.path,text).then(
+      markdown=>insert(markdown),
+      error=>insert(text,'已按原文粘贴，未自动调整路径，请核对链接和图片。'+(error instanceof Error?error.message:String(error))),
+    ).catch(report)
+    return true
+  }
+
+  const keys=Prec.highest(EditorView.domEventHandlers({
+    paste,copy,cut:copy,
+    keydown(event,v) {
+      if (event.isComposing || v.compositionStarted || event.altKey || !(event.ctrlKey||event.metaKey)) return false
+      if (!event.shiftKey && event.key==='/') {
+        setMode(current==='raw'?'live':'raw')
+        return true
+      }
+      // Some layouts report lowercase z even with Shift.
+      if (event.shiftKey && event.key.toLowerCase()==='z') {
+        if (!v.state.readOnly) redo(v)
+        return true
+      }
+      return false
+    },
+  }))
+
+  const language=markdown({
+    extensions:[GFM,mathSyntax],
+    addKeymap:false,pasteURLAsLink:false,completeHTMLTags:false,
+    codeLanguages:info=>languages.get(info.trim().split(/\s+/,1)[0].toLowerCase()) ?? null,
+  })
+  const digits=EditorView.editorAttributes.of(v=>({
+    style:'--margin-digits:'+Math.max(3,String(v.state.doc.lines).length),
+  }))
+  const updates=EditorView.updateListener.of(update=>{
+    if (update.docChanged && opts.pickReference) {
+      const {doc,selection}=update.state
+      const at=selection.main.head
+      if (at>=2 && selection.main.empty && doc.sliceString(at-2,at)==='[[' &&
+          update.transactions.some(tr=>tr.isUserEvent('input.type')) && !update.view.composing) {
+        const node=syntaxTree(update.state).resolve(at-1,-1)
+        if (!/Code|Math/.test(node.name)) {
+          queueMicrotask(()=>{
+            if (!destroyed && view.hasFocus && view.state.doc===doc && view.state.selection.eq(selection)) opts.pickReference?.()
+          })
+        }
+      }
+    }
+    if (update.docChanged || update.selectionSet || update.viewportChanged) opts.changed(update.view,update.docChanged)
+  })
+
+  function buildState(doc:Text, selection?:{anchor:number;head?:number}) {
+    return EditorState.create({doc,selection,extensions:[
+      translated,digits,history(),source.extensions,language,highlights,structureState,outlineUpdates(opts.structure),
+      spacing.of(paragraphSpacing.of(gap)),display.of(presentation(current)),linkNavigation(opts),
+      search({top:true}),EditorView.lineWrapping,placeholder('在这里开始书写…'),
+      EditorView.contentAttributes.of({'aria-label':'笔记正文',spellcheck:'false'}),keys,
+      keymap.of([
+        {key:'Mod-b',run:v=>format(v,'bold')},{key:'Mod-i',run:v=>format(v,'italic')},
+        ...searchKeymap,...historyKeymap,...defaultKeymap.filter(k=>k.key!=='Mod-/'),indentWithTab,
+      ]),
+      updates,
+    ]})
+  }
+
+  const initial=source.doc
+  const start=initial.lines>1 && /^(?:# |!\[)/.test(initial.line(1).text) ? initial.line(2).from : 0
+  const view=new EditorView({parent,state:buildState(initial,{anchor:start})})
   return {
-    view, insertImage,
+    view,insertImage,setMode,
+    text:()=>source.serialize(view.state),
+    isDirty:()=>source.dirty(view.state),
+    markSaved:(text:string)=>source.markSaved(text),
+    refreshImages:()=>refreshImages(view),
+    collect:(name:string)=>collectPoint(view,name,opts.warn),
+    reload(text:string) {
+      const {doc,selection}=view.state
+      const top=view.scrollDOM.scrollTop, left=view.scrollDOM.scrollLeft
+      const focused=view.hasFocus
+      source=editorText(text)
+      const remap=(pos:number)=>{
+        const old=doc.lineAt(pos)
+        const line=source.doc.line(Math.min(old.number,source.doc.lines))
+        return Math.min(line.from+pos-old.from,line.to)
+      }
+      view.setState(buildState(source.doc,{anchor:remap(selection.main.anchor),head:remap(selection.main.head)}))
+      view.scrollDOM.scrollTo(left,top)
+      if (focused) view.focus()
+      opts.changed(view,false)
+    },
     focus() {
       const restoring = !view.hasFocus
       view.focus()
@@ -230,53 +351,38 @@ export function createEditor(parent: HTMLElement, s: EditorDocument, paragraphGa
       const {node, offset} = view.domAtPos(main.head)
       sel.collapse(node, offset)
     },
-    canCite() {
-      const at=view.state.selection.main.head
-      const tree=syntaxTree(view.state)
-      if (at>tree.length) return false
-      for (let node=tree.resolveInner(at,-1);node.parent;node=node.parent) {
-        if (node.name==='FencedCode' || node.name==='CodeBlock' || node.name==='UnclosedMath') return false
-        // Inside a link, comment, or inline literal, Markdown can swallow the
-        // new marker. At the right edge it is safe to append a separate link.
-        if (at<node.to && /Code|Math|Image|Link|URL|HTML|Comment|Autolink/.test(node.name)) return false
-      }
-      return true
-    },
-    measure(gap:number) {
-      if (gap!==paragraphGap) {
-        paragraphGap=gap
+    measure(value:number) {
+      if (gap!==value) {
+        gap=value
         view.dispatch({effects:spacing.reconfigure(paragraphSpacing.of(gap))})
       }
       view.requestMeasure()
     },
-    insertLink(markdown:string, embed=false, trigger=false) {
-      const { head } = view.state.selection.main
-      // A preceding "!" or backslash could turn the link into an image or literal text.
-      const from = trigger ? head - 2 : head
-      const previous = from ? view.state.sliceDoc(from - 1, from) : ''
-      const insert = embed
-        ? (view.state.doc.lineAt(from).from === from ? '' : '\n\n') + markdown + '\n\n'
-        : (/[!\\]/.test(previous) ? ' ' : '') + markdown
+    insertLink(markdown:string) {
+      if (view.state.readOnly || view.compositionStarted) return
+      const {from,to}=view.state.selection.main
+      const trigger=from===to && from>=2 && view.state.sliceDoc(from-2,from)==='[['
+      const at=trigger?from-2:from
+      const before=at?view.state.sliceDoc(at-1,at):''
+      const insert=/[!\\]/.test(before)?' '+markdown:markdown
       view.dispatch({
-        changes: { from, to: head, insert }, selection: { anchor: from + insert.length },
-        userEvent: 'input.pageLink', annotations: isolateHistory.of('full'), scrollIntoView: true,
+        changes:{from:at,to,insert},selection:{anchor:at+insert.length},
+        annotations:isolateHistory.of('full'),userEvent:'input.link',scrollIntoView:true,
       })
       view.focus()
     },
-    run(action: Tool) {
+    run(action:Tool) {
       view.focus()
-      format(view, action)
+      format(view,action)
     },
-    setSource(raw:boolean) {
-      const scroll = view.scrollSnapshot()
-      view.dispatch({effects:[mode.reconfigure(display(raw)),scroll], selection:raw ? undefined : liveCursor(view.state)})
-      view.focus()
-    },
-    jump(line:number) {
-      const pos=view.state.doc.line(Math.min(line,view.state.doc.lines)).from
-      view.dispatch({selection:{anchor:pos},effects:EditorView.scrollIntoView(pos,{y:'start',yMargin:32})})
+    jump(line:number,column=1,length=0) {
+      const doc=view.state.doc
+      const row=doc.line(Math.max(1,Math.min(line,doc.lines)))
+      const anchor=Math.max(row.from,Math.min(row.from+column-1,row.to))
+      const head=Math.min(doc.length,anchor+Math.max(0,length))
+      view.dispatch({selection:{anchor,head},effects:EditorView.scrollIntoView(anchor,{y:'start',yMargin:32})})
       view.focus()
     },
-    destroy(){ destroyed=true; view.destroy() },
+    destroy() { destroyed=true; view.destroy() },
   }
 }

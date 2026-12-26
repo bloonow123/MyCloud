@@ -1,22 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { workspace } from './desktop-browser.mjs'
+import { workspace } from './map-browser.mjs'
 
 const button=(p,name)=>p.getByRole('button',{name,exact:true})
 const mapSettled=(p,level)=>p.locator(`canvas[data-level="${level}"]:not([data-transitioning])`).waitFor()
 
-async function openMap(t,animated=false) {
-  const {p,click}=await workspace(t,{atlas:true})
-  await p.setViewportSize({width:1210,height:806})
-  if (animated) {
-    await p.emulateMedia({reducedMotion:'no-preference'})
-    await p.clock.install()
-  }
-  await click('打开知识库')
-  await click('知识云图')
-  const canvas=p.locator('canvas[data-count="5000"]')
-  await canvas.waitFor()
-  return {p,click,canvas}
+function openMap(t,animated=false) {
+  return workspace(t,{animated})
+}
+function point(path,name,references=[]){
+  return {path,name,line:1,endLine:6,references,version:'v1'}
 }
 
 test('map: a new layer, a reversed wheel and a drag interrupt zoom without replaying the old target',async t=>{
@@ -129,21 +122,9 @@ test('map: hovering a second point preserves offscreen and density-filtered cita
 })
 
 test('map: hovering a direct point at the direction layer keeps the unrelated citation visible',async t=>{
-  const {p,click}=await workspace(t)
-  await p.setViewportSize({width:1480,height:910})
-  await p.evaluate(()=>{
-    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
-    const points=['A','B','C','D'].map(id=>({
-      id,name:id,description:'',visits:null,binding:{note:'a',kind:'page',anchor:null,state:'ok',start:0,end:1,revision:1,title:'甲'},
-      references:id==='A' || id==='C' ? [{target:id==='A'?'B':'D',line:0,embed:false}] : [],
-    }))
-    ipc.invoke=async(cmd,args)=>cmd==='knowledge' && args.op==='points.list'
-      ? {library:'test',version:1,points,redirects:{},detached:[]} : invoke(cmd,args)
-  })
-  await click('打开知识库')
-  await click('知识云图')
-  const canvas=p.locator('canvas[data-count="4"]')
-  await canvas.waitFor()
+  const path='数学/甲.md'
+  const points=['A','B','C','D'].map((name,i)=>point(path,name,i%2===0?[{path,name:i?'D':'B',line:2}]:[]))
+  const {p,click,canvas}=await workspace(t,{points,width:1480,height:910})
   await click('领域')
   await mapSettled(p,'region')
   await recordCurves(canvas)
@@ -168,31 +149,11 @@ test('map: reduced motion draws the requested layer on the next frame',async t=>
   }
 })
 
-async function smallMap(t,reverse=false) {
-  const {p,click}=await workspace(t)
-  await p.setViewportSize({width:1920,height:1080})
-  await p.evaluate(reverse=>{
-    const ipc=window.__TAURI_INTERNALS__, invoke=ipc.invoke
-    const points=['黎曼猜想','数学分析·致谢'].map((name,i)=>({
-      id:'k'+i,name,description:'',visits:null,
-      binding:{note:i?'b':'a',kind:'page',anchor:null,revision:1,start:0,end:3,state:'ok'},
-      references:i===(reverse?0:1)?[{target:'k'+(1-i),line:2,embed:false}]:[],
-    }))
-    ipc.invoke=async(cmd,args)=>{
-      const result=await invoke(cmd,args)
-      if(cmd==='select_library') {
-        result.pages[0].title='数学'
-        result.pages[1].title='数学分析'
-      }
-      if(cmd==='knowledge' && args.op==='points.list') result.points=points
-      return result
-    }
-  },reverse)
-  await click('打开知识库')
-  await click('知识云图')
-  const canvas=p.locator('canvas[data-count="2"]')
-  await canvas.waitFor()
-  return {p,click,canvas}
+function smallMap(t,reverse=false) {
+  const points=[point('数学/猜想.md','黎曼猜想'),point('数学/数学分析/谢辞.md','数学分析·致谢')]
+  const {path,name}=points[reverse?1:0]
+  points[reverse?0:1].references.push({path,name,line:3})
+  return workspace(t,{points,width:1920,height:1080})
 }
 
 test('map: a small library returns to its region when zooming out to the overview',async t=>{
@@ -274,3 +235,137 @@ for (const reverse of [false,true]) {
     assert.deepEqual(await trace.locator('.relation button').allTextContents(),reverse?names.reverse():names)
   })
 }
+
+test('map: address-specific excerpt, repeated citation lines and versioned navigation',async t=>{
+  const a=point('数学/甲.md','误差')
+  const b=point('计算机/乙.md','误差')
+  a.references=[2,4].map(line=>({path:b.path,name:b.name,line}))
+  const {p,click}=await workspace(t,{points:[a,b]})
+  await p.getByRole('button',{name:'查看知识点：误差'}).first().click()
+  await mapSettled(p,'point')
+  await p.getByText('摘录：误差',{exact:true}).waitFor()
+  await click('打开原文')
+  assert.deepEqual(await p.evaluate(()=>window.locationRead),{path:a.path,line:1,version:'v1'})
+  await click('领域')
+  await mapSettled(p,'region')
+  await click('引用清单')
+  const trace=p.getByRole('dialog',{name:'引用清单'})
+  assert.equal(await trace.locator('article').count(),2)
+  await click('打开出处：数学/甲.md · 第 4 行')
+  assert.deepEqual(await p.evaluate(()=>window.locationRead),{path:a.path,line:4,version:'v1'})
+  await click('全文搜索')
+  assert.equal(await p.evaluate(()=>window.searchRequest),true)
+  await click('快速打开')
+  assert.equal(await p.evaluate(()=>window.searchRequest),false)
+})
+
+test('map: content-only edits and link changes preserve viewport, latest citation opens its own line',async t=>{
+  const {p,click,canvas}=await smallMap(t)
+  await click('查看知识点：数学分析·致谢')
+  await mapSettled(p,'point')
+  await recordCurves(canvas)
+  await click('放大云图')
+  const drawnLabels=()=>canvas.evaluate(el=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(el.labels)))))
+  const before=await drawnLabels()
+  assert.ok(before['数学分析·致谢'])
+  const zoom=await p.locator('.zoom span').innerText()
+  await p.evaluate(()=>{
+    const [a,b]=window.mapState.points
+    window.mapState.points=[a,{...b,endLine:9}]
+  })
+  await p.getByText('数学/数学分析/谢辞.md · 第 1–9 行').waitFor()
+  assert.deepEqual(await drawnLabels(),before)
+  await p.evaluate(()=>{
+    const [a,b]=window.mapState.points
+    window.mapState.points=[a,{...b,references:[{...b.references[0],line:5}]}]
+  })
+  await click('引用清单')
+  await click('打开出处：数学/数学分析/谢辞.md · 第 5 行')
+  assert.deepEqual(await p.evaluate(()=>window.locationRead),{path:'数学/数学分析/谢辞.md',line:5,version:'v1'})
+  await p.evaluate(()=>{
+    const [a,b]=window.mapState.points
+    window.mapState.points=[a,{...b,references:[]}]
+  })
+  await button(p,'引用清单').waitFor({state:'detached'})
+  await click('返回文章')
+  await p.evaluate(()=>{ window.mapState.visible=true })
+  await mapSettled(p,'point')
+  assert.equal(await p.locator('.zoom span').innerText(),zoom)
+})
+
+test('map: a standalone grey TODO is created, renamed and removed without creating a document',async t=>{
+  const {p,click}=await workspace(t,{points:[]})
+  const field=p.getByRole('textbox',{name:'待办名称'})
+  await click('新建灰点')
+  await field.fill('矩阵分解')
+  await click('保存灰点')
+  await p.locator('canvas[data-count="1"]').waitFor()
+  assert.equal(await p.locator('.details h2').innerText(),'矩阵分解')
+  assert.equal(await button(p,'打开原文').count(),0)
+  await click('编辑灰点')
+  await field.fill('矩阵范数')
+  await click('保存灰点')
+  await p.getByRole('heading',{name:'矩阵范数'}).waitFor()
+  assert.deepEqual(await p.evaluate(()=>window.todoDisk.items),['矩阵范数'])
+  await click('完成待办')
+  await click('确认移除')
+  await p.locator('canvas[data-count="0"]').waitFor()
+  assert.deepEqual(await p.evaluate(()=>window.todoDisk.items),[])
+  assert.equal(await p.evaluate(()=>window.commits),3)
+})
+
+test('map: a concurrent TODO edit never overwrites the other writer or discards typed input',async t=>{
+  const {p,click}=await workspace(t,{points:[],todos:['待整理']})
+  await click('查看灰点：待整理')
+  await click('编辑灰点')
+  const field=p.getByRole('textbox',{name:'待办名称'})
+  await field.fill('自己的输入')
+  await p.evaluate(()=>{window.todoDisk.version='v2';window.todoDisk.items=['外部改动']})
+  await click('保存灰点')
+  await p.getByText(/待办文件已变化/).waitFor()
+  assert.equal(await field.inputValue(),'自己的输入')
+  await click('取消')
+  await click('查看灰点：外部改动')
+  assert.equal(await p.evaluate(()=>window.commits),0)
+})
+
+test('map: root notes are lit, stale preview responses are ignored, grey points remain separate',async t=>{
+  const {p,click}=await workspace(t,{points:[point('根.md','入门'),point('另.md','第二点')],todos:['入门']})
+  await p.evaluate(()=>{
+    const ipc=window.__TAURI_INTERNALS__, previous=ipc.invoke
+    ipc.invoke=async (cmd,args)=>{
+      const result=await previous(cmd,args)
+      if (cmd==='locate' && args.path==='根.md') await new Promise(resolve=>{window.resumeRead=resolve})
+      return result
+    }
+  })
+  await click('查看知识点：入门')
+  await p.waitForFunction(()=>!!window.resumeRead)
+  await click('查看知识点：第二点')
+  await p.getByText('摘录：第二点').waitFor()
+  await p.evaluate(()=>window.resumeRead())
+  await click('打开原文')
+  assert.deepEqual(await p.evaluate(()=>window.locationRead),{path:'另.md',line:1,version:'v1'})
+  assert.equal(await p.locator('.snippet p').innerText(),'摘录：第二点')
+  await click('查看灰点：入门')
+  assert.equal(await button(p,'打开原文').count(),0)
+})
+
+test('map: a newer tree cannot lend an old point its current file version',async t=>{
+  const {p,click}=await workspace(t,{points:[point('甲.md','精度')]})
+  await click('查看知识点：精度')
+  await p.getByText('摘录：精度').waitFor()
+  await p.evaluate(()=>{
+    const {library}=window.mapState
+    window.mapState.library={...library,generation:2,entries:[{path:'甲.md',dir:false,version:'v2'}]}
+  })
+  await click('打开原文')
+  assert.equal(await p.evaluate(()=>window.locationRead),undefined)
+  assert.match(await p.evaluate(()=>window.warning),/无法核对/)
+  await p.evaluate(()=>{
+    const [point]=window.mapState.points
+    window.mapState.points=[{...point,line:3,version:'v2'}]
+  })
+  await click('打开原文')
+  assert.deepEqual(await p.evaluate(()=>window.locationRead),{path:'甲.md',line:3,version:'v2'})
+})
