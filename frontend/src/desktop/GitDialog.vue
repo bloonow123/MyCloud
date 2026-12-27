@@ -59,8 +59,13 @@ async function load() {
   try {
     const state=await call<State>({action:'status'})
     if (repo.value?.token!==state.token) selected.value.clear()
+    else {
+      const prior=new Map(repo.value.changes.map(f=>[f.path,f.code]))
+      selected.value=new Set(state.changes
+        .filter(f=>f.selectable && selected.value.has(f.path) && prior.get(f.path)===f.code)
+        .map(f=>f.path))
+    }
     repo.value=state
-    selected.value=new Set(currentFiles.value.filter(path=>selected.value.has(path)))
   } catch(e) {
     repo.value=undefined
     error.value=[error.value,'刷新失败：'+errorMessage(e)].filter(Boolean).join(' ')
@@ -115,7 +120,10 @@ async function run(op:Command,accepted=false) {
   busy.value='正在'+labels[op]+'…'
   error.value=notice.value=''
   const token=repo.value.token
-  const request=commit ? {action:'commit',token,paths:[...selected.value],message:subject.value,push:upload}
+  const request=commit ? {
+    action:'commit',token,message:subject.value,push:upload,
+    files:repo.value.changes.filter(f=>selected.value.has(f.path)).map(({path,code})=>({path,code})),
+  }
     : op==='init' ? {action:op}
     : op==='connect' ? {action:op,token,url:url.value.trim()}
     : {action:op,token}

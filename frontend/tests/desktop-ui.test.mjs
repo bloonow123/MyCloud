@@ -54,8 +54,12 @@ async function desk(t,notes={},width=1160){
         if(cmd.startsWith('plugin:'))return
         if(cmd==='current_library')return active?snapshot():null
         if(cmd==='select_library'){if(window.cancelPicker)return null;active=true;return snapshot()}
-        if(cmd==='list_library')return snapshot()
+        if(cmd==='list_library'){
+          if(a.rescan)window.scans=(window.scans??0)+1
+          return snapshot()
+        }
         if(cmd==='list_points'||cmd==='list_fonts')return []
+        if(cmd==='diagnostics')return window.problems
         if(cmd==='read_todos')return {items:[],version:null}
         if(cmd==='organize_files'){
           const r=a.request
@@ -63,7 +67,10 @@ async function desk(t,notes={},width=1160){
           if(r.action==='move'){disk[r.to]=disk[r.path];change(r.path,null)}
           return {warnings:[],updated:[]}
         }
-        if(cmd==='read_article')return {text:disk[a.path],version:'v'+disk[a.path]}
+        if(cmd==='read_article'){
+          if(window.pauseRead)await new Promise(done=>window.finishRead=done)
+          return {text:disk[a.path],version:'v'+disk[a.path]}
+        }
         if(cmd==='save_article'){
           const {path,version,text}=a
           if(!(path in disk))return {status:'conflict',disk:null}
@@ -150,6 +157,54 @@ test('the response to a save only acknowledges text at Ctrl+S',async t=>{
   assert.equal(await content(p).innerText(),'甲乙')
   assert.equal(await p.evaluate(()=>window.disk['甲.md']),'甲')
 })
+test('reload keys never unload the editor, even in a modal; F5 only rescans disk',async t=>{
+  const p=await desk(t,{'甲.md':''})
+  await open(p,'甲')
+  await content(p).waitFor()
+  await type(p,'未存')
+  const prevented=(key,ctrlKey=false,shiftKey=false)=>p.evaluate(init=>{
+    const event=new KeyboardEvent('keydown',{...init,bubbles:true,cancelable:true})
+    return !document.activeElement.dispatchEvent(event)
+  },{key,ctrlKey,shiftKey})
+  assert.ok(await prevented('F5'))
+  await p.waitForFunction(()=>window.scans===1)
+  assert.ok(await prevented('r',true))
+  assert.ok(await prevented('R',true,true))
+  assert.ok(await prevented('F5',true))
+  await p.keyboard.press('Control+w')
+  await p.getByText('关闭文章？').waitFor()
+  assert.ok(await prevented('F5'))
+  assert.ok(await prevented('r',true))
+  await p.getByRole('button',{name:'取消'}).click()
+  assert.equal(await p.evaluate(()=>window.scans),1)
+  assert.equal(await content(p).innerText(),'未存')
+  await status(p,'未保存')
+  assert.equal(await p.evaluate(()=>window.disk['甲.md']),'')
+})
+test('save and close keeps input made during the watcher readback',async t=>{
+  const p=await desk(t,{'甲.md':'','乙.md':'旧'})
+  await open(p,'甲')
+  await content(p).waitFor()
+  await type(p,'第一笔')
+  await p.evaluate(()=>{window.delay=true;window.pauseRead=true})
+  await p.keyboard.press('Control+w')
+  await p.getByRole('button',{name:'保存并关闭'}).click()
+  await p.waitForFunction(()=>!!window.release)
+  await p.evaluate(()=>window.change('乙.md','新'))
+  await p.locator('.sync:enabled').waitFor()
+  await p.evaluate(()=>window.release())
+  await p.waitForFunction(()=>!!window.finishRead)
+  await content(p).press('Control+End')
+  await type(p,'第二笔')
+  await p.evaluate(()=>{window.delay=false;window.pauseRead=false;window.finishRead()})
+  await status(p,'未保存')
+  assert.equal(await content(p).innerText(),'第一笔第二笔')
+  assert.equal(await p.evaluate(()=>window.disk['甲.md']),'第一笔')
+  await p.keyboard.press('Control+w')
+  await p.getByRole('button',{name:'保存并关闭'}).click()
+  await p.locator('.empty').waitFor()
+  assert.equal(await p.evaluate(()=>window.disk['甲.md']),'第一笔第二笔')
+})
 test('external update and a second external change during conflict require comparing the latest version',async t=>{
   const p=await desk(t,{'外改.md':'甲'})
   await open(p,'外改')
@@ -182,6 +237,23 @@ test('global literal search uses a floating grouped view and refuses stale coord
   await p.locator('dialog .match').click()
   await p.locator('.toast').filter({hasText:'版本已变化'}).waitFor()
   assert.equal(await content(p).innerText(),'不应覆盖运算内容')
+})
+test('diagnostics allow locating but not repairing an unverified target',async t=>{
+  const p=await desk(t,{'甲.md':'[引用](被占用.md)'})
+  await p.evaluate(()=>{
+    const source={path:'甲.md',line:1,image:false,version:'v'+window.disk['甲.md']}
+    window.problems=[
+      {...source,target:'被占用.md',message:'暂时无法核对',repairable:false},
+      {...source,target:'缺失.md',message:'文章不存在',repairable:true},
+    ]
+  })
+  await p.getByText('检查链接',{exact:true}).click()
+  const locked=p.locator('.occurrence').filter({hasText:'被占用.md'})
+  await locked.waitFor()
+  assert.equal(await locked.getByText('修复…').count(),0)
+  assert.equal(await p.locator('dialog').getByText('修复…').count(),1)
+  await locked.locator('.where').click()
+  await content(p).waitFor()
 })
 test('never shadow an externally removed tab with a new article at its address',async t=>{
   const p=await desk(t,{'甲.md':'内容'})

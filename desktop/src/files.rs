@@ -95,9 +95,9 @@ pub fn root(path: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-// Missing leaf is allowed for exclusive creation. Never follow a junction,
-// including one which replaced a directory since the last scan.
-fn child(root: &Path, rel: &str, allow_assets: bool) -> Result<PathBuf> {
+// A missing leaf is allowed for exclusive creation. A missing parent (None)
+// proves a link is broken; access errors and junctions do not.
+fn child(root: &Path, rel: &str, allow_assets: bool) -> Result<Option<PathBuf>> {
     if !metadata(root)?.is_some_and(|m| m.is_dir()) {
         return Err("知识库目录已不可用".into());
     }
@@ -110,14 +110,27 @@ fn child(root: &Path, rel: &str, allow_assets: bool) -> Result<PathBuf> {
         }
         p.push(part);
         let m = metadata(&p)?;
-        if parts.peek().is_some() && !m.is_some_and(|m| m.is_dir()) {
-            return Err(format!("父目录不存在：{part}"));
+        if parts.peek().is_some() {
+            let Some(info) = m else { return Ok(None) };
+            if !info.is_dir() {
+                return Err(format!("父路径不是目录：{part}"));
+            }
         }
     }
-    Ok(p)
+    Ok(Some(p))
+}
+pub(crate) fn link_file_exists(root: &Path, rel: &str, image: bool) -> Result<bool> {
+    let Some(path) = child(root, rel, image)? else {
+        return Ok(false);
+    };
+    match metadata(&path)? {
+        None => Ok(false),
+        Some(info) if info.is_file() => Ok(true),
+        Some(_) => Err("目标不是普通文件".into()),
+    }
 }
 pub fn entry(root: &Path, rel: &str) -> Result<PathBuf> {
-    child(root, rel, false)
+    child(root, rel, false)?.ok_or_else(|| format!("父目录不存在：{rel}"))
 }
 pub fn article(root: &Path, rel: &str) -> Result<PathBuf> {
     if !is_article(rel) || rel.rsplit('/').next().unwrap().len() <= 3 {
@@ -126,7 +139,7 @@ pub fn article(root: &Path, rel: &str) -> Result<PathBuf> {
     entry(root, rel)
 }
 pub fn asset(root: &Path, rel: &str) -> Result<PathBuf> {
-    child(root, rel, true)
+    child(root, rel, true)?.ok_or_else(|| format!("父目录不存在：{rel}"))
 }
 
 fn retry<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {

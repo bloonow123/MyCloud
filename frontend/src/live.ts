@@ -8,6 +8,10 @@ import { linkURL, pointMarker, structureState } from './editorStructure'
 import type { SyntaxNode } from '@lezer/common'
 import './live.css'
 
+// A fence can interrupt a lazy list/quote continuation. Match the original
+// line, not the previous paragraph's container or its stripped list marker.
+const mathFence=/^ {0,3}\$\$\s*$/
+
 // Let Markdown consume escapes, inline code and fences before recognizing math.
 export const mathSyntax: MarkdownConfig = {
   defineNodes: ['InlineMath', 'DisplayMath', {name:'UnclosedMath',block:true}],
@@ -15,12 +19,12 @@ export const mathSyntax: MarkdownConfig = {
   // protect those lines even when the closing delimiter is still missing.
   parseBlock: [{
     name: 'MathFence',
-    endLeaf: (cx,line) => cx.parentType().name==='Document' && line.text.trim()==='$$',
+    endLeaf: (_cx,line) => mathFence.test(line.text),
     parse(cx,line) {
-      if (cx.parentType().name!=='Document' || line.text.trim()!=='$$') return false
+      if (!mathFence.test(line.text)) return false
       const from = cx.lineStart + line.pos
       while (cx.nextLine()) {
-        if (line.text.trim()!=='$$') continue
+        if (!mathFence.test(line.text)) continue
         const to = cx.lineStart + line.pos + 2
         cx.nextLine()
         cx.addElement(cx.elt('DisplayMath',from,to))

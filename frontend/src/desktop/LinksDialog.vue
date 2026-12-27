@@ -59,7 +59,7 @@ async function repair(){
           <span>{{i.path}} : {{i.line}} <ExternalLink/></span>
           <small>{{i.message||i.origin||'文章链接'}}　{{i.alias}} {{i.target}}{{i.point?' · '+i.point:''}}</small>
         </button>
-        <button v-if="!path&&!selected&&i.target" @click="choose(i)">修复…</button>
+        <button v-if="!path&&!selected&&i.repairable" @click="choose(i)">修复…</button>
       </div>
     </div>
     <p v-if="!items.length&&!error">{{path?'尚无文章引用此处。':'未在已索引文章中发现问题。'}}</p>

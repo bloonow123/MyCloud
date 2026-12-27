@@ -2,7 +2,7 @@
 //! call these routines. A partial multi-file operation reports each failed path.
 use crate::{
     files::{self, Result, Save},
-    library::{Catalog, Note, Workspace},
+    library::{Catalog, Note, TargetStatus, Workspace},
     markdown,
 };
 use serde::{Deserialize, Serialize};
@@ -287,13 +287,12 @@ pub fn perform(ws: &Workspace, action: Action) -> Result<Outcome> {
                     return Err("替换目标知识点不存在".into());
                 }
             }
-            if c.note(&from).is_some_and(|n| {
-                point
-                    .as_ref()
-                    .is_none_or(|name| n.data.points.iter().any(|p| p.name == *name))
-            }) || (image && files::asset(root, &from).is_ok_and(|p| p.exists()))
-            {
-                return Err("原目标已经恢复，不再需要修复".into());
+            match c.target_status(root, &from, point.as_deref(), image) {
+                TargetStatus::Available => return Err("原目标已经恢复，不再需要修复".into()),
+                TargetStatus::Unverified => {
+                    return Err("暂时无法核对原目标，未改写引用，请刷新后重试".into());
+                }
+                TargetStatus::Missing(_) => {}
             }
             for (path, n) in &c.notes {
                 if !n

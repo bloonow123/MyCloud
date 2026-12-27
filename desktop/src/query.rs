@@ -1,6 +1,6 @@
 use crate::{
     files::{self, Result},
-    library::{Catalog, Note},
+    library::{Catalog, Note, TargetStatus},
     markdown,
 };
 use rayon::prelude::*;
@@ -59,12 +59,11 @@ pub fn hits(c: &Catalog, path: &str, version: &str, q: &str, offset: usize) -> R
     if note.version != version || q.is_empty() {
         return Err("内容已变化，请刷新搜索结果".into());
     }
-    let text = files::body(&note.text);
+    let text = markdown::normalize_cr(files::body(&note.text));
     let mut hits = Vec::new();
     let mut number = 0;
     // Keep byte cursors for slicing, but give CodeMirror one-based UTF-16 columns.
-    for (row, line) in text.split('\n').enumerate() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    for (row, line) in text.lines().enumerate() {
         let mut last = 0;
         let mut column = 1;
         for (at, _) in line.match_indices(q) {
@@ -179,7 +178,7 @@ pub fn locate(c: &Catalog, path: &str, fragment: Option<&str>) -> Result<Locatio
         }
         None => (1, 1, usize::MAX),
     };
-    let excerpt = files::body(&doc.text)
+    let excerpt = markdown::normalize_cr(files::body(&doc.text))
         .lines()
         .skip(start - 1)
         .take(end.saturating_sub(start - 1))
@@ -208,8 +207,9 @@ pub struct Occurrence {
     alias: String,
     origin: Option<String>,
     message: String,
+    repairable: bool,
 }
-fn occurrence(path: &str, n: &Note, link: &markdown::Link, message: &str) -> Occurrence {
+fn occurrence(path: &str, n: &Note, link: &markdown::Link, status: TargetStatus) -> Occurrence {
     Occurrence {
         path: path.into(),
         line: link.line,
@@ -219,7 +219,13 @@ fn occurrence(path: &str, n: &Note, link: &markdown::Link, message: &str) -> Occ
         image: link.image,
         alias: link.alias.clone(),
         origin: link.origin.clone(),
-        message: message.into(),
+        repairable: matches!(status, TargetStatus::Missing(_)),
+        message: match status {
+            TargetStatus::Available => "",
+            TargetStatus::Missing(reason) => reason,
+            TargetStatus::Unverified => "暂时无法核对目标，请刷新后重试",
+        }
+        .into(),
     }
 }
 pub fn backlinks(c: &Catalog, path: &str) -> Result<Vec<Occurrence>> {
@@ -229,7 +235,7 @@ pub fn backlinks(c: &Catalog, path: &str) -> Result<Vec<Occurrence>> {
         let doc = &c.notes[source];
         let link = &doc.data.links[*i];
         if !link.image {
-            list.push(occurrence(source, doc, link, ""))
+            list.push(occurrence(source, doc, link, TargetStatus::Available))
         }
     }
     list.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
@@ -253,30 +259,17 @@ pub fn problems(c: &Catalog, root: &Path) -> Result<Vec<Occurrence>> {
                 alias: String::new(),
                 origin: None,
                 message: issue.message.clone(),
+                repairable: false,
             })
         }
         for link in &note.data.links {
-            let message = if link.image {
-                if files::asset(root, &link.target).is_ok_and(|p| p.is_file()) {
-                    continue;
-                }
-                "图片不可用"
-            } else if !files::is_article(&link.target) {
+            if !link.image && !files::is_article(&link.target) {
                 continue;
-            } else if let Some(target) = c.note(&link.target) {
-                if link
-                    .point
-                    .as_ref()
-                    .is_some_and(|p| !target.data.points.iter().any(|t| &t.name == p))
-                {
-                    "知识点不存在或有歧义"
-                } else {
-                    continue;
-                }
-            } else {
-                "文章不可用"
-            };
-            list.push(occurrence(&entry.path, note, link, message));
+            }
+            let status = c.target_status(root, &link.target, link.point.as_deref(), link.image);
+            if !matches!(status, TargetStatus::Available) {
+                list.push(occurrence(&entry.path, note, link, status));
+            }
         }
     }
     Ok(list)

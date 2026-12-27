@@ -14,7 +14,7 @@ export type Edge = {path:string; name:string; line:number}
 export type Todos = {version:string|null; items:string[]}
 export type Occurrence = {
   path:string; version:string; line:number; alias:string; origin:string|null
-  target:string; point:string|null; image:boolean; message:string
+  target:string; point:string|null; image:boolean; message:string; repairable:boolean
 }
 export type Operation =
   | {action:'create'; path:string; dir:boolean}

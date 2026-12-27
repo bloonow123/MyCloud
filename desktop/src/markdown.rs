@@ -104,7 +104,7 @@ impl<'a> Lines<'a> {
     }
 }
 
-fn normalize_cr(text: &str) -> Cow<'_, str> {
+pub(crate) fn normalize_cr(text: &str) -> Cow<'_, str> {
     // LF and CRLF work directly with pulldown. Translate only standalone CR,
     // whose replacement has the same byte length as the original.
     let mut source = Cow::Borrowed(text);
@@ -134,11 +134,12 @@ fn protect_math<'a>(source: &'a str, lines: &Lines, issues: &mut Vec<Issue>) -> 
 
     // The built-in math option stops at paragraph breaks. A standalone $$
     // fence spans blank lines, and a missing closing fence protects to EOF.
-    // Exclude literal examples before deciding which fences can open.
+    // Exclude literal examples, not whole list items or quotes: a standalone
+    // opener can be parsed as a lazy continuation of the preceding paragraph.
     let mut protected = Parser::new_ext(source, OPTIONS)
         .into_offset_iter()
         .filter_map(|(event, span)| match event {
-            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::BlockQuote(_) | Tag::Item)
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock)
             | Event::Code(_)
             | Event::InlineHtml(_) => Some(span),
             _ => None,

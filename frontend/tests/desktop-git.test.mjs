@@ -50,7 +50,7 @@ async function workspace(t,{initialized=true,dirty=0,changed=true}={}){
     window.dirty=dirty
     window.rescans=0
     window.requests=[]
-    const state={
+    const state=window.gitStatus={
       initialized,branch:'main',head:'1234',remote:initialized?'origin':'',target:'main',
       url:initialized?'https://example.invalid/notes.git':'',ahead:1,behind:0,blocked:false,remoteIssue:null,token:'one',
       changes:changed?[
@@ -67,7 +67,7 @@ async function workspace(t,{initialized=true,dirty=0,changed=true}={}){
       if(request.action==='init') state.initialized=true
       if(request.action==='connect'){state.remote='origin';state.url=request.url}
       if(request.action==='commit'){
-        state.changes=state.changes.filter(c=>!request.paths.includes(c.path))
+        state.changes=state.changes.filter(c=>!request.files.some(f=>f.path===c.path))
         return request.push ? {message:'本地提交已成功，推送未确认。',warning:true} : {message:'已提交所选文件。',warning:false}
       }
       if(request.action==='pull'&&window.rescans) throw '分支已分叉'
@@ -107,9 +107,19 @@ test('Git: show literal diff, protect partial staging and require the saved-only
   await button('提交').click()
   await button('仅提交已保存内容').click()
   await p.getByText('已提交所选文件。').waitFor()
-  assert.deepEqual((await requests()).at(-1),{action:'commit',token:'one',paths:['数学/甲.md'],message:'只改一篇',push:false})
+  assert.deepEqual((await requests()).at(-1),{action:'commit',token:'one',files:[{path:'数学/甲.md',code:'.M'}],message:'只改一篇',push:false})
   assert.equal(await p.getByLabel('提交说明').inputValue(),'')
   assert.equal(await button('快进拉取').isDisabled(),true)
+})
+
+test('Git: a refresh never carries a selection from a modification to a deletion',async t=>{
+  const {p,button}=await workspace(t)
+  await p.getByRole('checkbox',{name:'选择全部可提交文件'}).check()
+  await p.evaluate(()=>window.gitStatus.changes[0].code='.D')
+  await button('刷新 Git 状态').click()
+  await p.getByText('删除',{exact:true}).waitFor()
+  assert.equal(await p.getByLabel('提交 数学/甲.md').isChecked(),false)
+  assert.equal(await p.getByLabel('提交 不选.md').isChecked(),true)
 })
 
 test('Git: save all then review; commit succeeds even if remote push is refused',async t=>{
@@ -124,7 +134,7 @@ test('Git: save all then review; commit succeeds even if remote push is refused'
   await p.getByRole('alert').filter({hasText:'本地提交已成功'}).waitFor()
   const sent=await requests()
   assert.equal(sent.length,1)
-  assert.deepEqual(sent[0].paths,['数学/甲.md','不选.md'])
+  assert.deepEqual(sent[0].files,[{path:'数学/甲.md',code:'.M'},{path:'不选.md',code:'??'}])
   assert.equal(sent[0].push,true)
   assert.equal(await button('提交并推送').isDisabled(),true)
   await button('推送').click()

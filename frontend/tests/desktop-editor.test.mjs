@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { writing, clean, dirty, content, pixel } from './editor-browser.mjs'
 
@@ -271,6 +272,16 @@ test('desktop live paragraphs: wrapped lines, horizontal movement and blank line
   await p.keyboard.press('Enter')
   await saveCurrent(p)
   assert.equal(notes.a.text,initial.replace('a\n\n+b','a\n\n\n+b'))
+})
+
+test('standalone math after a list protects the example but not the following point',async t=>{
+  const text=readFileSync(new URL('../../desktop/tests/fixtures/list-math.md',import.meta.url),'utf8')
+  const {p,click}=await writing(t,{text})
+  await click('阅读')
+  await p.locator('.reading .mc-displaymath').waitFor()
+  await p.waitForFunction(()=>window.structure.a?.points[0]?.name==='本篇')
+  assert.deepEqual(await p.locator('.reading [data-url]').allTextContents(),['正文'])
+  assert.equal(await p.evaluate(()=>window.note.text()),text)
 })
 
 test('desktop live Enter starts a paragraph after a finished Markdown block',async t=>{

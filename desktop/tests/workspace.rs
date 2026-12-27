@@ -56,6 +56,57 @@ fn saved_queries_are_literal_but_graph_only_uses_semantic_links() {
     assert_eq!(fs::read_to_string(dir.path().join(ARTICLE)).unwrap(), TEXT);
 }
 #[test]
+fn standalone_math_after_list_protects_only_the_example_on_rename() {
+    let (_dir, ws, _) = fixture();
+    let source = include_str!("fixtures/list-math.md");
+    fs::write(ws.root.join(ARTICLE), source).unwrap();
+    let c = ws.scan(None).unwrap();
+    let data = &c.notes[ARTICLE].data;
+    assert!(data.issues.is_empty(), "{:?}", data.issues);
+    assert_eq!(data.points[0].name, "本篇");
+    assert_eq!(data.links.len(), 1);
+    assert_eq!(data.links[0].origin.as_deref(), Some("本篇"));
+    let outcome = organize::perform(
+        &ws,
+        Action::Move {
+            path: TARGET.into(),
+            to: "数学/改名.md".into(),
+        },
+    )
+    .unwrap();
+    assert!(outcome.warnings.is_empty());
+    assert_eq!(
+        fs::read_to_string(ws.root.join(ARTICLE)).unwrap(),
+        source.replace("[正文](概念.md", "[正文](改名.md")
+    );
+}
+
+#[test]
+fn search_and_excerpts_share_editor_lines_without_converting_the_file() {
+    let (_dir, ws, _) = fixture();
+    for [a, b, c] in [["\n"; 3], ["\r\n"; 3], ["\r"; 3], ["\r", "\r\n", "\n"]] {
+        let raw = format!("\u{feff}甲{a}# 乙{b}💡乙{c}");
+        let file = ws.root.join(ARTICLE);
+        fs::write(&file, &raw).unwrap();
+        let catalog = ws.scan(None).unwrap();
+        let hits =
+            query::hits(&catalog, ARTICLE, &catalog.notes[ARTICLE].version, "乙", 0).unwrap();
+        assert_eq!(
+            serde_json::to_value(hits).unwrap(),
+            serde_json::json!([
+                {"line":2,"column":3,"before":"# ","after":""},
+                {"line":3,"column":3,"before":"💡","after":""}
+            ])
+        );
+        let section =
+            serde_json::to_value(query::locate(&catalog, ARTICLE, Some("乙")).unwrap()).unwrap();
+        assert_eq!(section["line"], 2);
+        assert_eq!(section["excerpt"], "# 乙\n💡乙");
+        assert_eq!(fs::read(file).unwrap(), raw.as_bytes());
+    }
+}
+
+#[test]
 fn incremental_and_full_reads_agree_after_source_and_target_changes() {
     let (_dir, ws, _) = fixture();
     let old = ws.scan(None).unwrap();
@@ -93,6 +144,70 @@ fn incremental_and_full_reads_agree_after_source_and_target_changes() {
             .is_empty()
     );
 }
+#[cfg(windows)]
+#[test]
+fn an_exclusively_locked_article_is_not_a_repairable_missing_target() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_dir, ws, _) = fixture();
+    fs::write(ws.root.join("替代.md"), DEFINITION).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(ws.root.join(TARGET))
+        .unwrap();
+    let c = ws.scan(None).unwrap();
+    let problems = serde_json::to_value(query::problems(&c, &ws.root).unwrap()).unwrap();
+    assert_eq!(problems[0]["target"], TARGET);
+    assert_eq!(problems[0]["repairable"], false);
+    let request = |generation| Action::Repair {
+        generation,
+        from: TARGET.into(),
+        point: Some("定义".into()),
+        to: "替代.md".into(),
+        replacement: Some("定义".into()),
+        image: false,
+    };
+    assert!(
+        organize::perform(&ws, request(c.generation))
+            .unwrap_err()
+            .contains("核对")
+    );
+    assert_eq!(fs::read_to_string(ws.root.join(ARTICLE)).unwrap(), TEXT);
+    drop(lock);
+    let restored = ws.scan(None).unwrap();
+    assert!(query::problems(&restored, &ws.root).unwrap().is_empty());
+    assert!(organize::perform(&ws, request(restored.generation)).is_err());
+    fs::remove_file(ws.root.join(TARGET)).unwrap();
+    let missing = ws.scan(None).unwrap();
+    let problems = serde_json::to_value(query::problems(&missing, &ws.root).unwrap()).unwrap();
+    assert_eq!(problems[0]["repairable"], true);
+    assert_eq!(
+        organize::perform(&ws, request(missing.generation))
+            .unwrap()
+            .updated,
+        [ARTICLE]
+    );
+}
+
+#[test]
+fn image_diagnostics_distinguish_missing_files_from_unsupported_previews() {
+    let (_dir, ws, _) = fixture();
+    let svg = "数学/概念.assets/示意.svg";
+    fs::write(ws.root.join(svg), "<svg/>").unwrap();
+    fs::write(
+        ws.root.join(ARTICLE),
+        "![图](概念.assets/示意.svg)\n\n![另图](旧目录/缺图.png)",
+    )
+    .unwrap();
+    let c = ws.scan(None).unwrap();
+    assert!(files::image_bytes(&ws.root, svg).is_err());
+    let issues = query::problems(&c, &ws.root).unwrap();
+    assert_eq!(issues.len(), 1);
+    let issue = serde_json::to_value(&issues[0]).unwrap();
+    assert_eq!(issue["target"], "数学/旧目录/缺图.png");
+    assert_eq!(issue["repairable"], true);
+}
+
 #[test]
 fn directory_move_article_copy_and_image_paste_preserve_targets() {
     let (_dir, ws, _) = fixture();

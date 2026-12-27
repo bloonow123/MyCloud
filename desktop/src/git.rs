@@ -11,7 +11,7 @@ use process::command;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -40,7 +40,7 @@ pub enum GitRequest {
     },
     Commit {
         token: String,
-        paths: Vec<String>,
+        files: Vec<SelectedChange>,
         message: String,
         push: bool,
     },
@@ -65,6 +65,13 @@ pub struct Change {
     path: String,
     code: String,
     selectable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectedChange {
+    path: String,
+    code: String,
 }
 
 #[derive(Default, Serialize, Debug)]
@@ -184,6 +191,19 @@ pub fn clone_repository(parent: &Path, url: &str, name: &str) -> Result<PathBuf>
         // Only remove our empty reservation. Never recursively delete on failure.
         let _ = fs::remove_dir(&dir);
         return Err(format!("克隆未完成。{err}"));
+    }
+    // Git can return success with remote branches but no checked-out HEAD.
+    // Only a genuinely empty clone should be opened as an empty library.
+    if git(&dir, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).is_err()
+        && !git(
+            &dir,
+            &["for-each-ref", "--count=1", "--format=%(objectname)"],
+        )
+        .is_ok_and(|refs| refs.is_empty())
+    {
+        return Err(format!(
+            "已保留克隆目录「{name}」，但未能确认已检出分支。请用外部 Git 工具核对远端默认分支并检出所需版本，再选择「打开知识库」。"
+        ));
     }
     Ok(dir)
 }
@@ -375,23 +395,34 @@ fn status(root: &Path) -> Result<GitState> {
     Ok(state)
 }
 
-fn selected_commit(root: &Path, state: &GitState, paths: &[String], message: &str) -> Result<()> {
+fn selected_commit(
+    root: &Path,
+    state: &GitState,
+    files: &[SelectedChange],
+    message: &str,
+) -> Result<()> {
     if message.trim().is_empty() || message.contains('\0') {
         return Err("请填写提交说明。".into());
     }
-    if paths.is_empty() {
+    if files.is_empty() {
         return Err("请先选择要提交的文件。".into());
     }
-    let selected: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    let selected: HashMap<_, _> = files.iter().map(|f| (&f.path, &f.code)).collect();
     let mut all = Vec::new();
     let mut new = Vec::new();
     let mut count = 0;
     for change in &state.changes {
-        if !selected.contains(change.path.as_str()) {
+        let Some(&expected) = selected.get(&change.path) else {
             continue;
-        }
+        };
         if !change.selectable {
             return Err("所选文件有部分暂存、冲突或嵌套仓库，请在外部 Git 工具中处理。".into());
+        }
+        if expected != &change.code {
+            return Err(format!(
+                "「{}」的变更类型已改变，请重新核对并勾选。",
+                change.path
+            ));
         }
         all.extend_from_slice(change.path.as_bytes());
         all.push(0);
@@ -401,7 +432,7 @@ fn selected_commit(root: &Path, state: &GitState, paths: &[String], message: &st
         }
         count += 1;
     }
-    if count != paths.len() {
+    if count != files.len() {
         return Err("所选文件状态已变化，请刷新并重新选择。".into());
     }
     // --only reads selected worktree files, retaining unrelated staged edits.
@@ -602,7 +633,7 @@ pub fn execute(root: &Path, request: GitRequest) -> Result<GitResult> {
             done("已推送当前分支。")
         }
         Commit {
-            paths,
+            files,
             message,
             push: send,
             ..
@@ -610,7 +641,7 @@ pub fn execute(root: &Path, request: GitRequest) -> Result<GitResult> {
             if send {
                 require_remote(&state)?
             }
-            selected_commit(root, &state, &paths, &message)?;
+            selected_commit(root, &state, &files, &message)?;
             if !send {
                 return done("已在本机提交所选文件。");
             }

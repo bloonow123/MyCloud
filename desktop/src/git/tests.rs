@@ -29,11 +29,23 @@ fn connect(dir: &Path, remote: &Path) {
     .unwrap();
 }
 fn commit(dir: &Path, paths: &[&str], push: bool) -> Result<GitResult> {
+    let state = read(dir);
     execute(
         dir,
         GitRequest::Commit {
-            token: read(dir).token,
-            paths: paths.iter().map(|s| s.to_string()).collect(),
+            token: state.token,
+            files: paths
+                .iter()
+                .map(|&path| SelectedChange {
+                    path: path.into(),
+                    code: state
+                        .changes
+                        .iter()
+                        .find(|f| f.path == path)
+                        .map(|f| f.code.clone())
+                        .unwrap_or_default(),
+                })
+                .collect(),
             message: "本地笔记\n第二行".into(),
             push,
         },
@@ -106,7 +118,10 @@ fn uses_only_explicit_root_and_checked_literal_paths() {
             &root,
             GitRequest::Commit {
                 token: state.token,
-                paths: vec!["1.md".into()],
+                files: vec![SelectedChange {
+                    path: "1.md".into(),
+                    code: "??".into()
+                }],
                 message: "old".into(),
                 push: false
             }
@@ -136,6 +151,70 @@ fn uses_only_explicit_root_and_checked_literal_paths() {
     let staged = object(&root, ":另外.txt");
     assert!(commit(&root, &["另外.txt"], false).is_err());
     assert_eq!(object(&root, ":另外.txt"), staged);
+}
+
+#[test]
+fn a_reviewed_modification_cannot_be_committed_as_a_deletion() {
+    let tmp = TempDir::new().unwrap();
+    let remote = tmp.path().join("backup.git");
+    fs::create_dir(&remote).unwrap();
+    git(
+        &remote,
+        &["init", "--bare", "--initial-branch=main", "--quiet"],
+    )
+    .unwrap();
+    let root = tmp.path().join("local");
+    new_repo(&root);
+    connect(&root, &remote);
+    let note = root.join("note.md");
+    fs::write(&note, "v1").unwrap();
+    assert!(!has_warning(commit(&root, &["note.md"], true).unwrap()));
+    fs::write(&note, "v2").unwrap();
+    let reviewed = read(&root);
+    assert_eq!(reviewed.changes[0].code, ".M");
+    let request = || {
+        serde_json::from_value(serde_json::json!({
+            "action":"commit","token":reviewed.token,"message":"修改文章","push":true,
+            "files":[{"path":"note.md","code":".M"}]
+        }))
+        .unwrap()
+    };
+    fs::remove_file(&note).unwrap();
+    assert!(matches!(execute(&root, request()),Err(e) if e.contains("变更类型")));
+    assert_eq!(read(&root).head, reviewed.head);
+    assert_eq!(object(&remote, "HEAD:note.md"), "v1");
+    // Newer saved text of the same kind is intentional. Unselected files
+    // neither invalidate the selection nor enter the commit.
+    fs::write(&note, "v3").unwrap();
+    fs::write(root.join("other.md"), "other").unwrap();
+    assert!(!has_warning(execute(&root, request()).unwrap()));
+    assert_eq!(object(&remote, "HEAD:note.md"), "v3");
+    assert!(git(&remote, &["show", "HEAD:other.md"]).is_err());
+}
+
+#[test]
+fn empty_clone_is_valid_but_a_dangling_remote_head_does_not_open_as_empty() {
+    let tmp = TempDir::new().unwrap();
+    let remote = tmp.path().join("backup.git");
+    fs::create_dir(&remote).unwrap();
+    git(
+        &remote,
+        &["init", "--bare", "--initial-branch=master", "--quiet"],
+    )
+    .unwrap();
+    let url = remote.to_str().unwrap();
+    let empty = clone_repository(tmp.path(), url, "empty").unwrap();
+    assert!(read(&empty).head.is_empty());
+    let root = tmp.path().join("local");
+    new_repo(&root);
+    connect(&root, &remote);
+    fs::write(root.join("note.md"), "正文").unwrap();
+    assert!(!has_warning(commit(&root, &["note.md"], true).unwrap()));
+    let error = clone_repository(tmp.path(), url, "另一台").unwrap_err();
+    assert!(error.contains("另一台") && error.contains("检出"));
+    let retained = tmp.path().join("另一台");
+    assert_eq!(object(&retained, "origin/main:note.md"), "正文");
+    assert!(!retained.join("note.md").exists());
 }
 
 #[test]

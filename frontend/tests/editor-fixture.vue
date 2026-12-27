@@ -1,5 +1,5 @@
 <script setup>
-import { ref, shallowRef, onMounted, watch } from 'vue'
+import { ref, shallowRef, onMounted, nextTick, watch } from 'vue'
 import 'quasar/dist/quasar.css'
 import 'katex/dist/katex.min.css'
 import '../src/style.css'
@@ -32,6 +32,11 @@ function tab(id) {
   changed(editor.value.view)
   editor.value.measure(typography.value.paragraphGap)
   editor.value.focus()
+}
+function closeSettings() {
+  settings.value=false
+  // Match Desktop.closeModal: restore the CodeMirror selection, not just DOM focus.
+  void nextTick(()=>editor.value.focus())
 }
 async function save() {
   const e=editor.value
@@ -82,6 +87,6 @@ watch(typography,v=>{for (const e of Object.values(all)) e.measure(v.paragraphGa
     <EditorTools :readonly="mode==='read'" @run="editor.run($event)" />
     <div class="paper"><div ref="host" class="editors replacing"></div></div>
     <footer><span class="stat">第 {{line}} 行</span><span class="status">{{status}}</span></footer>
-    <TypographyDialog v-if="settings" v-model="typography" :source="mode==='raw'" :paper="host" @close="settings=false"/>
+    <TypographyDialog v-if="settings" v-model="typography" :source="mode==='raw'" :paper="host" @close="closeSettings"/>
   </main>
 </template>

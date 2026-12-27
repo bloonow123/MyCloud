@@ -30,6 +30,12 @@ pub struct Note {
     pub data: Analysis,
 }
 
+pub(crate) enum TargetStatus {
+    Available,
+    Missing(&'static str),
+    Unverified,
+}
+
 #[derive(Default)]
 pub struct Catalog {
     pub generation: u64,
@@ -48,6 +54,33 @@ impl Catalog {
     }
     pub fn note(&self, path: &str) -> Option<&Note> {
         self.notes.get(self.actual(path)).map(Arc::as_ref)
+    }
+    // Use the same evidence for showing a repair button and authorizing a rewrite.
+    pub(crate) fn target_status(
+        &self,
+        root: &Path,
+        path: &str,
+        point: Option<&str>,
+        image: bool,
+    ) -> TargetStatus {
+        use TargetStatus::*;
+        if !image && let Some(note) = self.note(path) {
+            return if point.is_some_and(|name| !note.data.points.iter().any(|p| p.name == name)) {
+                Missing("知识点不存在或有歧义")
+            } else {
+                Available
+            };
+        }
+        match files::link_file_exists(root, path, image) {
+            Ok(false) => Missing(if image {
+                "图片不存在"
+            } else {
+                "文章不存在"
+            }),
+            Ok(true) if image => Available,
+            // An article on disk but absent from the index may just be locked.
+            _ => Unverified,
+        }
     }
     pub fn complete(&self) -> Result<()> {
         if self.generation == 0 {

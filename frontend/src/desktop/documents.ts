@@ -185,7 +185,6 @@ export function useDocuments(host:Ref<HTMLElement|undefined>, library:Ref<Librar
       tab.editor.markSaved(text)
       tab.dirty=tab.editor.isDirty()
       tab.other=''
-      return !tab.dirty
     }catch(e){
       tab.error=errorMessage(e)
       warn(tab.error)
@@ -205,6 +204,8 @@ export function useDocuments(host:Ref<HTMLElement|undefined>, library:Ref<Librar
       checkAfterSave.delete(tab)
       tab.writing=false
     }
+    // The editor is still writable while the watcher readback is pending.
+    return !tab.dirty
   }
   async function saveAll(){
     for(const tab of dirty.value)if(!await save(tab))return false

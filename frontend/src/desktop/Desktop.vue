@@ -123,7 +123,11 @@ async function confirmClose(write:boolean){
   const target=closing.value
   if(!target)return
   closing.value=undefined
-  if(write&&!(typeof target==='object'?await save(target):await saveAll()))return
+  if(write){
+    if(typeof target==='object'){
+      if(!await save(target)||target.dirty)return
+    }else if(!await saveAll()||dirty.value.length)return
+  }
   await finish(target)
 }
 function showMap(){mapOpen.value=mountedMap.value=true}
@@ -220,11 +224,19 @@ async function execute(request:Operation){
     throw e
   }finally{processing.value=false}
 }
-// Reserve the application shortcuts before CodeMirror's fallback from
-// Ctrl+Shift+F to Ctrl+F can open the in-document panel instead.
-function searchKeys(e:KeyboardEvent){
-  if(e.isComposing||e.defaultPrevented||picker.value||document.querySelector('dialog[open]')||!(e.ctrlKey||e.metaKey))return
+// WebView reload bypasses onCloseRequested, including while a dialog is open.
+// Capture before CodeMirror can also treat Ctrl+Shift+F as Ctrl+F.
+function captureKeys(e:KeyboardEvent){
+  const mod=e.ctrlKey||e.metaKey
   const key=e.key.toLowerCase()
+  if(key==='f5'||(mod&&!e.altKey&&(key==='r'||e.code==='KeyR'))){
+    e.preventDefault()
+    e.stopPropagation()
+    if(mod||e.altKey||e.shiftKey||e.isComposing||e.repeat)return
+    if(!picker.value&&!blocked.value&&!refreshing.value&&!document.querySelector('dialog[open]'))void refresh(true)
+    return
+  }
+  if(!mod||e.isComposing||e.defaultPrevented||picker.value||document.querySelector('dialog[open]'))return
   if(key==='p'||key==='f'&&e.shiftKey){
     e.preventDefault()
     e.stopPropagation()
@@ -255,7 +267,7 @@ function keys(e:KeyboardEvent){
 }
 const unsub:UnlistenFn[]=[]
 onMounted(async()=>{
-  window.addEventListener('keydown',searchKeys,true)
+  window.addEventListener('keydown',captureKeys,true)
   window.addEventListener('keydown',keys)
   try{
     unsub.push(await listen<{session:string;error?:string;media:boolean}>('library-changed',e=>{
@@ -272,7 +284,7 @@ onMounted(async()=>{
   }catch(e){selectionError.value=errorMessage(e)}
 })
 onUnmounted(()=>{
-  window.removeEventListener('keydown',searchKeys,true)
+  window.removeEventListener('keydown',captureKeys,true)
   window.removeEventListener('keydown',keys)
   for(const off of unsub)off()
   clearTimeout(timer);clearTimeout(reschedule);clear()
