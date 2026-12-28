@@ -2,7 +2,7 @@
 
 面向个人长期写作、整理与回读的 Windows 桌面应用。直接在普通目录中编辑 Markdown。可以只写文章，也可以把一段原文标成知识点，从引用一路读回出处。无需账户、数据库或常驻服务。
 
-[快速开始](#快速开始) · [日常使用](#日常使用) · [知识点与云图](#知识点与云图) · [Git 与备份](#git-与备份) · [开发导航](#开发导航) · [构建与验证](#构建与验证)
+[快速开始](#快速开始) · [日常使用](#日常使用) · [知识点与云图](#知识点与云图) · [Git 与备份](#git-与备份) · [开发导航](#开发导航) · [构建与验证](#构建与验证) · [许可与致谢](#许可与致谢)
 
 ## 当前状态
 
@@ -75,6 +75,7 @@
 | 解析、检索与诊断 | [知识语义](desktop/src/markdown.rs)、[链接改写](desktop/src/markdown/rewrite.rs)、[索引](desktop/src/library.rs)、[查询](desktop/src/query.rs)、[检索界面](frontend/src/desktop/SearchDialog.vue) | [语义测试](desktop/src/markdown/tests.rs)、[文件监听](desktop/tests/workspace.rs) |
 | 云图与待办 | [知识视图](frontend/src/Knowledge.vue)、[布局](frontend/src/mapLayout.ts)、[绘制](frontend/src/PointMap.vue)、[待办](desktop/src/todos.rs) | [布局测试](frontend/tests/mapLayout.test.mjs)、[缩放与回读](frontend/tests/desktop-map.test.mjs) |
 | Git | [面板](frontend/src/desktop/GitDialog.vue)、[操作](desktop/src/git.rs)、[进程](desktop/src/git/process.rs) | [交互](frontend/tests/desktop-git.test.mjs)、[双工作区](desktop/src/git/tests.rs) |
+| 许可与打包 | [关于窗口](frontend/src/desktop/AboutDialog.vue)、[声明生成](frontend/scripts/notices.mjs)、[桌面构建](frontend/scripts/desktop.mjs) | [离线查看](frontend/tests/desktop-ui.test.mjs)、[发布核对](docs/维护与演进.md#许可与发布) |
 
 ## 构建与验证
 
@@ -89,6 +90,8 @@ npm --prefix frontend test
 ```
 
 直接运行 `desktop\target\release\mycloud.exe`，或使用同目录 `bundle\nsis\MyCloud_版本号_x64-setup.exe`。仅运行 Rust 测试时也要先执行 `npm --prefix frontend run build` 生成内嵌的 `frontend/dist-desktop/`。验证使用隔离工作区、临时 Git 裸库和无头 Chromium；桌面界面测试模拟 IPC，不能代替真实 WebView2 和安装验收。
+
+桌面构建会先核对第三方声明，再将本机用户目录、Cargo 缓存及工程目录映射为通用的编译路径。单独核对可用 `npm --prefix frontend run notices:check`。依赖或资源有变化时，按[许可与发布](docs/维护与演进.md#许可与发布)更新声明。
 
 格式与静态检查：
 
@@ -108,3 +111,11 @@ cargo clippy --release --locked --manifest-path desktop/Cargo.toml --features cu
 - **改功能**：「我想在写作区看到当前文章的字数，帮我加一下。」
 
 [全仓评审](AGENTS.md#全仓评审)默认只报告问题，不改项目。如果 Agent 不会自动读取仓库规则，先加一句「请先读 MyCloud 的 AGENTS.md」。
+
+## 许可与致谢
+
+Copyright (c) 2026 Bloonow。除另有说明外，MyCloud 的自有代码和随附文档采用 [MIT 许可证](LICENSE)。第三方代码、字体、图标等保留各自的版权和许可，详见[第三方声明](THIRD_PARTY_NOTICES.md)。软件许可不改变你对笔记、图片和其他个人资料的权利。
+
+点击启动页的「关于 MyCloud」，或点击工作区左上角的 MyCloud 标志，即可离线查阅两份原文。选择「第三方声明」后，可按组件名、作者或许可文本搜索。仅在点击「项目主页」时才会请求系统浏览器打开 [GitHub 仓库](https://github.com/bloonow123/MyCloud)。
+
+MyCloud 由 Bloonow 设计和维护。感谢 OpenAI Codex 在产品设计讨论、代码实现、测试和文档整理中提供协助。

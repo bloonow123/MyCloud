@@ -31,6 +31,7 @@
   },
   "bundle": {
     "active": true,
+    "copyright": "Copyright (c) 2026 Bloonow",
     "targets": ["nsis"],
     "icon": ["icons/icon.ico", "icons/icon.png"],
     "windows": {

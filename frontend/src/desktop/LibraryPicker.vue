@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import {ref} from 'vue'
-import {ArrowLeft, FolderOpen, FolderPlus, GitBranch} from '@lucide/vue'
+import {ArrowLeft, FolderOpen, FolderPlus, GitBranch, Info} from '@lucide/vue'
 import Modal from './Modal.vue'
 defineProps<{current?:string; busy:boolean; error:string}>()
-const emit=defineEmits<{choose:[name?:string,url?:string];back:[];clear:[]}>()
+const emit=defineEmits<{choose:[name?:string,url?:string];back:[];clear:[];about:[]}>()
 const action=ref<'new'|'clone'>()
 const name=ref(''),url=ref('')
 function start(mode:'new'|'clone'){
@@ -25,6 +25,7 @@ function close(){action.value=undefined;emit('clear')}
       </div>
       <div class="more">
         <button :disabled="busy" @click="start('clone')"><GitBranch/>从 Git 克隆</button>
+        <button :disabled="busy" @click="emit('about')"><Info/>关于 MyCloud</button>
       </div>
       <div class="feedback" aria-live="polite">
         <span v-if="busy">正在准备知识库…</span>

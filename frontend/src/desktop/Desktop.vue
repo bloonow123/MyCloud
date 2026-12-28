@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import {computed,nextTick,onMounted,onUnmounted,ref,shallowRef,watch} from 'vue'
+import {computed,defineAsyncComponent,nextTick,onMounted,onUnmounted,ref,shallowRef,watch} from 'vue'
 import {invoke} from '@tauri-apps/api/core'
 import {listen,type UnlistenFn} from '@tauri-apps/api/event'
 import {getCurrentWindow} from '@tauri-apps/api/window'
 import {ArrowLeft,ArrowUpRight,BookOpen,Check,ChevronDown,ChevronRight,CodeXml,FileText,FolderPlus,GitBranch,HardDrive,
-  Link2,PanelLeft,PanelLeftClose,Plus,RefreshCw,Save,Search,Settings,TextSearch,X} from '@lucide/vue'
+  Info,Link2,PanelLeft,PanelLeftClose,Plus,RefreshCw,Save,Search,Settings,TextSearch,X} from '@lucide/vue'
 import type {Mode} from '../editor'
 import Knowledge from '../Knowledge.vue'
 import {call,errorMessage,title,type Library,type Place,type Point,type Operation,type Outcome} from './api'
@@ -20,6 +20,8 @@ import FileDialog from './FileDialog.vue'
 import LinksDialog from './LinksDialog.vue'
 import Modal from './Modal.vue'
 
+const AboutDialog=defineAsyncComponent(()=>import('./AboutDialog.vue'))
+const aboutOpen=ref(false)
 const library=shallowRef<Library>()
 const points=shallowRef<Point[]>([])
 const host=ref<HTMLElement>(),imageInput=ref<HTMLInputElement>()
@@ -320,13 +322,15 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
 <template>
   <div class="workspace desktop" :class="{configuring:settingsOpen}">
     <LibraryPicker v-if="picker" :current="library?.name" :busy="selecting" :error="selectionError"
-      @choose="choose" @clear="selectionError=''" @back="picker=false;closeModal()"/>
+      @choose="choose" @about="aboutOpen=true" @clear="selectionError=''" @back="picker=false;closeModal()"/>
     <Knowledge v-if="library&&mountedMap" v-show="mapOpen&&!picker" :key="library.session" :visible="mapOpen&&!picker"
       :library="library" :points="points" :refresh-key="refreshKey" @back="back" @open="go"
       @search="find($event?'full':'quick')" @warn="warn"/>
     <aside v-if="library" v-show="!picker&&!mapOpen&&sidebar&&!settingsOpen">
       <div class="brand">
-        <img src="./cloud.svg" alt="">MyCloud
+        <button class="about" title="关于 MyCloud" aria-label="关于 MyCloud" @click="aboutOpen=true">
+          <img src="./cloud.svg" alt="">MyCloud<Info/>
+        </button>
         <button class="icon" title="收起侧栏" aria-label="收起侧栏" @click="sidebar=false"><PanelLeftClose/></button>
       </div>
       <div class="lookup">
@@ -446,6 +450,7 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
       @close="links=undefined;closeModal()" @open="go"/>
     <GitDialog v-if="showGit&&library" :session="library.session" :dirty-count="dirty.length" :save-all="saveAll"
       @changed="refresh(true)" @close="showGit=false;closeModal()"/>
+    <AboutDialog v-if="aboutOpen" @close="aboutOpen=false;closeModal()"/>
     <TypographyDialog v-if="settingsOpen" v-model="settings" :source="active?.mode==='raw'" :paper="active?.editor.view.contentDOM"
       @close="settingsOpen=false;closeModal()"/>
     <Modal v-if="collect" title="收为知识点" @close="collect=false;closeModal()">
@@ -498,7 +503,9 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
 }
 .brand { height:64px; padding:0 3px; margin:0; gap:8px }
 .brand img { width:33px; height:33px }
-.brand button { margin-left:auto }
+.brand .icon { margin-left:auto }
+.brand .about { height:38px; padding:0; letter-spacing:inherit }
+.brand .about svg { width:15px; color:var(--muted) }
 .entry { flex:none; justify-content:flex-start; color:var(--muted); height:34px; gap:8px }
 .quick { background:var(--mc-paper); border:1px solid var(--line) }
 .entry kbd { margin-left:auto; font-size:11px }

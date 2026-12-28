@@ -2,6 +2,7 @@
 // file notifications and UI actions. Disk/rename behavior is tested in Rust.
 import {after,before,test} from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 import {extname,resolve} from 'node:path'
 import {build} from 'vite'
 import {chromium} from 'playwright-core'
@@ -16,7 +17,7 @@ before(async()=>{
   browser=await chromium.launch()
 })
 after(()=>browser?.close())
-async function desk(t,notes={},width=1160){
+async function launcher(t,notes,width){
   const p=await browser.newPage({viewport:{width,height:width<900?540:760},reducedMotion:'reduce'})
   const errors=[]
   p.on('pageerror',e=>errors.push(e.message))
@@ -53,6 +54,7 @@ async function desk(t,notes={},width=1160){
         if(cmd==='plugin:event|listen'){listeners.set(a.event,callbacks.get(a.handler));return a.handler}
         if(cmd.startsWith('plugin:'))return
         if(cmd==='current_library')return active?snapshot():null
+        if(cmd==='open_web'){window.externalUrl=a.url;return}
         if(cmd==='select_library'){if(window.cancelPicker)return null;active=true;return snapshot()}
         if(cmd==='list_library'){
           if(a.rescan)window.scans=(window.scans??0)+1
@@ -91,6 +93,10 @@ async function desk(t,notes={},width=1160){
     }
   },notes)
   await p.goto('https://desktop.invalid/index.html')
+  return p
+}
+async function desk(t,notes={},width=1160){
+  const p=await launcher(t,notes,width)
   await p.getByRole('button',{name:'打开知识库'}).click()
   await p.locator('.tree-heading').waitFor()
   return p
@@ -100,6 +106,49 @@ const open=(p,name)=>p.locator('.page-link').filter({hasText:name}).click()
 const status=(p,name)=>p.locator('.status').filter({hasText:name}).waitFor()
 async function type(p,text){await p.keyboard.insertText(text)}
 
+test('About: both licenses are available offline before opening any library',async t=>{
+  const p=await launcher(t,{},820)
+  const root=resolve(import.meta.dirname,'../..')
+  const read=path=>readFileSync(resolve(root,path),'utf8').replaceAll('\r\n','\n')
+  const version=JSON.parse(read('frontend/package.json')).version
+  assert.ok(read('desktop/Cargo.toml').includes('version = "'+version+'"'))
+  await p.getByRole('button',{name:'关于 MyCloud'}).click()
+  const dialog=p.getByRole('dialog',{name:'关于 MyCloud'})
+  await dialog.getByText('v'+version,{exact:true}).waitFor()
+  assert.equal(await dialog.locator('pre').textContent(),read('LICENSE'))
+  await dialog.getByRole('button',{name:'第三方声明'}).click()
+  const notices=dialog.getByRole('region',{name:'第三方声明'})
+  const sections=await notices.locator('pre').allTextContents()
+  const originals=[...read('THIRD_PARTY_NOTICES.md').matchAll(/^~~~text\n([\s\S]*?)\n~~~$/gm)]
+  assert.ok(originals.length>0)
+  assert.deepEqual(sections,originals.map(m=>m[1]))
+  const input=dialog.getByRole('textbox',{name:'搜索第三方声明'})
+  await input.fill('katex fonts')
+  assert.match(await notices.textContent(),/SIL OPEN FONT LICENSE Version 1\.1/)
+  await input.fill('WebView2LoaderStatic.lib')
+  assert.match(await notices.textContent(),/Microsoft Corporation/)
+  await input.fill('z-no-match-z')
+  await notices.getByText('未找到匹配的声明').waitFor()
+  assert.equal(await p.evaluate(()=>window.externalUrl),undefined)
+  await dialog.getByRole('button',{name:'项目主页'}).click()
+  assert.equal(await p.evaluate(()=>window.externalUrl),'https://github.com/bloonow123/MyCloud')
+  await p.keyboard.press('Escape')
+  await dialog.waitFor({state:'detached'})
+  assert.deepEqual(await p.evaluate(()=>window.disk),{})
+})
+test('About: closing from the workspace keeps the unsaved document and restores focus',async t=>{
+  const p=await desk(t,{'甲.md':'原文'},820)
+  await open(p,'甲')
+  await content(p).press('Control+End')
+  await type(p,'增补')
+  await p.getByRole('button',{name:'关于 MyCloud'}).click()
+  const dialog=p.getByRole('dialog',{name:'关于 MyCloud'})
+  await dialog.getByRole('button',{name:'第三方声明'}).click()
+  await dialog.getByRole('button',{name:'关闭窗口'}).click()
+  await p.waitForFunction(()=>document.activeElement.matches('.cm-content'))
+  assert.equal(await content(p).innerText(),'原文增补')
+  assert.deepEqual(await p.evaluate(()=>window.disk),{'甲.md':'原文'})
+})
 test('from empty workspace create folder, create article, save and reopen',async t=>{
   const p=await desk(t,{},820)
   await p.locator('.empty button').filter({hasText:'新建目录'}).click()
