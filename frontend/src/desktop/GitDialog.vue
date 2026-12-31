@@ -38,10 +38,10 @@ const diffLines=computed(()=>{
   const lines=preview.value.split('\n')
   return lines.length<=2500 ? lines : []
 })
-function label(code:string) {
+function label({code,selectable}:Change) {
   if (code==='??') return '新文件'
   if (code.includes('U') || code==='AA' || code==='DD') return '冲突'
-  if (code.includes('D')) return '删除'
+  if (code.includes('D')) return selectable?'删除':'待核对'
   if (code.includes('A')) return '新增'
   return '修改'
 }
@@ -222,11 +222,11 @@ onMounted(()=>{
               <div v-for="file in repo.changes" :key="file.path" class="file" :class="{active:active===file.path}">
                 <input v-model="selected" type="checkbox" :value="file.path" :aria-label="'提交 '+file.path" :disabled="!!busy||locked||!file.selectable"/>
                 <button type="button" :title="file.path+' · '+file.code" :aria-pressed="active===file.path" :disabled="!!busy||!file.selectable" @click="diff(file)">
-                  <span :class="{remove:file.code.includes('D')}">{{ label(file.code) }}</span>
+                  <span :class="{remove:file.code.includes('D')}">{{ label(file) }}</span>
                   <span>{{ file.path }}</span>
                 </button>
               </div>
-              <small v-if="currentFiles.length<repo.changes.length" class="exception">冲突、部分暂存和嵌套仓库请在外部 Git 工具中处理。</small>
+              <small v-if="currentFiles.length<repo.changes.length" class="exception">冲突、部分暂存、嵌套仓库及无法确认已从磁盘删除的文件，请使用外部 Git 工具处理。</small>
             </div>
             <div class="diff">
               <template v-if="active">
@@ -240,7 +240,8 @@ onMounted(()=>{
           <div v-else class="welcome">
             <Check :size="32"/>
             <h3>工作区干净</h3>
-            <p>没有可提交的磁盘变更。检查远端后可查看分支进度。</p>
+            <p v-if="!repo.head">当前分支尚无提交。首次拉取时，目录中除 .git 外不能有其他内容，包括被忽略的文件。</p>
+            <p v-else>没有可提交的磁盘变更。检查远端后可查看分支进度。</p>
           </div>
           <div v-if="repo.changes.length" class="commit">
             <input v-model="subject" aria-label="提交说明" placeholder="填写提交说明" maxlength="500" :disabled="!!busy||locked"/>

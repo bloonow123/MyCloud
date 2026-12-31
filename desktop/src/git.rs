@@ -21,6 +21,8 @@ const STALE: &str = "仓库、分支或目标已改变，请刷新后重新核�
 const DIRTY: &str = "工作区有未提交的文件，请先提交或使用外部 Git 工具处理。本次没有拉取。";
 const BUSY: &str = "仓库正在合并、变基或处理冲突，请先在外部 Git 工具中完成操作。";
 const UNSUPPORTED: &str = "Git 状态无法识别，请使用外部 Git 工具核对。";
+const EXTERNAL_ONLY: &str =
+    "冲突、部分暂存、嵌套仓库及无法确认已从磁盘删除的文件，请使用外部 Git 工具处理。";
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
@@ -324,6 +326,13 @@ fn relation(root: &Path, state: &mut GitState) -> Result<()> {
     Ok(())
 }
 
+// A staged removal can hide an ignored local copy. `commit --only` would
+// read that copy (or match a replacement directory), not commit a deletion.
+fn deletion_matches_disk(root: &Path, path: &str, code: &str) -> bool {
+    !code.contains('D')
+        || matches!(root.join(path).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn status(root: &Path) -> Result<GitState> {
     let mut state = GitState::default();
     if !root
@@ -371,12 +380,8 @@ fn status(root: &Path) -> Result<GitState> {
         &[],
     )?;
     parse_status(&text, &mut state)?;
-    // A file may have been replaced with a directory. A Git pathspec
-    // matching that directory would also match descendants not selected.
     for change in &mut state.changes {
-        if change.code.contains('D') && root.join(&change.path).is_dir() {
-            change.selectable = false;
-        }
+        change.selectable &= deletion_matches_disk(root, &change.path, &change.code);
     }
     state.remote_issue = relation(root, &mut state).err();
     // An earlier dialog must not commit/push a different branch, remote or HEAD.
@@ -416,7 +421,7 @@ fn selected_commit(
             continue;
         };
         if !change.selectable {
-            return Err("所选文件有部分暂存、冲突或嵌套仓库，请在外部 Git 工具中处理。".into());
+            return Err(EXTERNAL_ONLY.into());
         }
         if expected != &change.code {
             return Err(format!(
@@ -449,19 +454,27 @@ fn selected_commit(
             &new,
         )?;
     }
-    let result = command(
-        root,
-        &[
-            "commit",
-            "--only",
-            "--quiet",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-            "-m",
-            message.trim(),
-        ],
-        &all,
-    );
+    // Recheck after status and any intent-to-add work, right before commit.
+    let result = if files
+        .iter()
+        .all(|f| deletion_matches_disk(root, &f.path, &f.code))
+    {
+        command(
+            root,
+            &[
+                "commit",
+                "--only",
+                "--quiet",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+                "-m",
+                message.trim(),
+            ],
+            &all,
+        )
+    } else {
+        Err("无法确认所选文件已从磁盘删除，请使用外部 Git 工具核对。".into())
+    };
     result.map(|_| ()).map_err(|err| {
         if new.is_empty() {
             err
@@ -474,9 +487,7 @@ fn selected_commit(
 fn diff(root: &Path, state: &GitState, path: &str) -> Result<String> {
     let file = state.changes.iter().find(|f| f.path == path).ok_or(STALE)?;
     if !file.selectable {
-        return Err(
-            "该路径包含暂存与工作区的独立变化、冲突或子仓库。请在外部 Git 工具中分别查看。".into(),
-        );
+        return Err(EXTERNAL_ONLY.into());
     }
     let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
     if file.code == "??" || state.head.is_empty() {
@@ -522,10 +533,27 @@ fn push(root: &Path, state: &GitState) -> Result<()> {
     Ok(())
 }
 
+fn require_clean_worktree(root: &Path, state: &GitState) -> Result<()> {
+    if !state.changes.is_empty() {
+        return Err(DIRTY.into());
+    }
+    // Without a local HEAD, Git's initial checkout can overwrite ignored
+    // files even with merge --no-overwrite-ignore.
+    if state.head.is_empty() {
+        let unreadable = "无法确认工作目录为空，已停止首次拉取。请检查目录权限。";
+        for item in fs::read_dir(root).map_err(|_| unreadable)? {
+            if item.map_err(|_| unreadable)?.file_name() != ".git" {
+                return Err("当前分支尚无提交。为保护本机文件，首次拉取要求目录中只有 .git。请克隆到新目录或使用外部 Git 工具处理。".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn fetch(root: &Path, state: &GitState, pull: bool) -> Result<&'static str> {
     require_remote(state)?;
-    if pull && !state.changes.is_empty() {
-        return Err(DIRTY.into());
+    if pull {
+        require_clean_worktree(root, state)?;
     }
     // Explicit refspec, no implicit rebase, pull configuration, tags or submodules.
     let tracking = format!("refs/remotes/{}/{}", state.remote, state.target);
@@ -553,9 +581,7 @@ fn fetch(root: &Path, state: &GitState, pull: bool) -> Result<&'static str> {
     if fresh.blocked {
         return Err(BUSY.into());
     }
-    if !fresh.changes.is_empty() {
-        return Err(DIRTY.into());
-    }
+    require_clean_worktree(root, &fresh)?;
     if fresh.ahead.unwrap_or_default() > 0 && fresh.behind.unwrap_or_default() > 0 {
         return Err("分支已分叉，不能快进。请在外部 Git 工具中处理，工作区未合并。".into());
     }

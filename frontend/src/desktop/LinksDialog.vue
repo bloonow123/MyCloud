@@ -50,7 +50,7 @@ async function repair(){
         </select></label>
       </template>
     </template>
-    <p v-else>检查已保存的 Markdown 文章，定位缺失的图片、文章、知识点和异常标记。</p>
+    <p v-else>检查已保存的 Markdown 文章，定位缺失的图片、文章、章节、知识点和异常标记。</p>
     <div v-if="error" role="alert">{{error}}</div>
     <div class="rows">
       <div v-for="msg in library.errors" :key="msg" role="alert">{{msg}}</div>

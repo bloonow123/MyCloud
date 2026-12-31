@@ -193,6 +193,65 @@ fn a_reviewed_modification_cannot_be_committed_as_a_deletion() {
 }
 
 #[test]
+fn ignored_copy_at_a_staged_deletion_is_never_committed() {
+    let tmp = TempDir::new().unwrap();
+    let remote = tmp.path().join("backup.git");
+    fs::create_dir(&remote).unwrap();
+    git(
+        &remote,
+        &["init", "--bare", "--initial-branch=main", "--quiet"],
+    )
+    .unwrap();
+    let root = tmp.path().join("local");
+    new_repo(&root);
+    connect(&root, &remote);
+    let note = root.join("note.md");
+    fs::write(&note, "original").unwrap();
+    assert!(!has_warning(commit(&root, &["note.md"], true).unwrap()));
+    fs::write(root.join(".gitignore"), "note.md\n").unwrap();
+    git(&root, &["rm", "--cached", "--", "note.md"]).unwrap();
+    fs::remove_file(&note).unwrap();
+    let reviewed = read(&root);
+    let deletion = reviewed
+        .changes
+        .iter()
+        .find(|f| f.path == "note.md")
+        .unwrap();
+    assert_eq!(deletion.code, "D.");
+    assert!(deletion.selectable);
+
+    // A restored, ignored copy doesn't add a second status record or change `D.`.
+    fs::write(&note, "local only").unwrap();
+    let fresh = read(&root);
+    let file = fresh.changes.iter().find(|f| f.path == "note.md").unwrap();
+    assert_eq!(file.code, deletion.code);
+    assert!(!file.selectable);
+    let request = serde_json::json!({
+        "action":"commit","token":reviewed.token,"message":"停止跟踪","push":true,
+        "files":[{"path":"note.md","code":"D."},{"path":".gitignore","code":"??"}]
+    });
+    assert!(
+        matches!(execute(&root, serde_json::from_value(request).unwrap()), Err(e) if e.contains("外部 Git"))
+    );
+    // The same copy could appear after execute() refreshed the status.
+    let selected = [SelectedChange {
+        path: deletion.path.clone(),
+        code: deletion.code.clone(),
+    }];
+    assert!(selected_commit(&root, &reviewed, &selected, "停止跟踪").is_err());
+    assert_eq!(read(&root).head, reviewed.head);
+    assert_eq!(object(&remote, "HEAD:note.md"), "original");
+    assert_eq!(fs::read_to_string(&note).unwrap(), "local only");
+
+    fs::rename(&note, tmp.path().join("saved.md")).unwrap();
+    assert!(!has_warning(
+        commit(&root, &["note.md", ".gitignore"], true).unwrap()
+    ));
+    assert!(git(&remote, &["show", "HEAD:note.md"]).is_err());
+    assert_eq!(object(&remote, "HEAD:.gitignore"), "note.md");
+}
+
+#[test]
 fn empty_clone_is_valid_but_a_dangling_remote_head_does_not_open_as_empty() {
     let tmp = TempDir::new().unwrap();
     let remote = tmp.path().join("backup.git");
@@ -288,6 +347,42 @@ fn init_connect_push_clone_fetch_fast_forward_and_reject_divergence() {
     assert_eq!(fresh.ahead, Some(1));
     assert_eq!(object(&bare, "HEAD:note.md"), "a3");
     assert_eq!(fs::read_to_string(b.join("note.md")).unwrap(), "b3");
+}
+
+#[test]
+fn first_pull_requires_an_empty_worktree_even_when_git_reports_clean() {
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("origin.git");
+    fs::create_dir(&bare).unwrap();
+    git(
+        &bare,
+        &["init", "--bare", "--initial-branch=main", "--quiet"],
+    )
+    .unwrap();
+    let a = tmp.path().join("a");
+    new_repo(&a);
+    connect(&a, &bare);
+    fs::write(a.join("note.md"), "remote").unwrap();
+    assert!(!has_warning(commit(&a, &["note.md"], true).unwrap()));
+
+    let b = tmp.path().join("b");
+    new_repo(&b);
+    connect(&b, &bare);
+    fs::create_dir_all(b.join(".git/info")).unwrap();
+    fs::write(b.join(".git/info/exclude"), "note.md\n").unwrap();
+    let note = b.join("note.md");
+    fs::write(&note, "local only").unwrap();
+    let state = read(&b);
+    assert!(state.head.is_empty() && state.changes.is_empty());
+    execute(&b, GitRequest::Fetch { token: state.token }).unwrap();
+    assert!(matches!(pull(&b), Err(e) if e.contains("首次拉取")));
+    assert!(read(&b).head.is_empty());
+    assert_eq!(fs::read_to_string(&note).unwrap(), "local only");
+
+    fs::rename(&note, tmp.path().join("saved.md")).unwrap();
+    pull(&b).unwrap();
+    assert_eq!(read(&b).head, read(&a).head);
+    assert_eq!(fs::read_to_string(&note).unwrap(), "remote");
 }
 
 #[test]

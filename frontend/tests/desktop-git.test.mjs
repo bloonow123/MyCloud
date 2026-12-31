@@ -122,6 +122,36 @@ test('Git: a refresh never carries a selection from a modification to a deletion
   assert.equal(await p.getByLabel('提交 不选.md').isChecked(),true)
 })
 
+test('Git: a deletion becomes unselectable if a local copy reappears without a status code change',async t=>{
+  const {p,button,requests}=await workspace(t)
+  await p.evaluate(()=>window.gitStatus.changes[0].code='D.')
+  await button('刷新 Git 状态').click()
+  await p.getByText('删除',{exact:true}).waitFor()
+  const box=p.getByLabel('提交 数学/甲.md')
+  await box.check()
+  await p.evaluate(()=>window.gitStatus.changes[0].selectable=false)
+  await button('刷新 Git 状态').click()
+  await p.getByText('待核对',{exact:true}).waitFor()
+  await p.getByText(/无法确认已从磁盘删除.*外部 Git/).waitFor()
+  assert.equal(await box.isChecked(),false)
+  assert.equal(await box.isDisabled(),true)
+  assert.equal(await p.getByRole('button',{name:/数学\/甲/}).isDisabled(),true)
+  await p.getByLabel('选择全部可提交文件').check()
+  await p.getByLabel('提交说明').fill('仅提交可确认的文件')
+  await button('提交').click()
+  await p.getByText('已提交所选文件。').waitFor()
+  assert.deepEqual((await requests()).at(-1).files,[{path:'不选.md',code:'??'}])
+})
+
+test('Git: the first pull explains the empty directory rule and remains available for an empty clone',async t=>{
+  const {p,button,requests}=await workspace(t,{changed:false})
+  await p.evaluate(()=>window.gitStatus.head='')
+  await button('刷新 Git 状态').click()
+  await p.getByText(/首次拉取.*\.git.*被忽略的文件/).waitFor()
+  await button('快进拉取').click()
+  assert.deepEqual(await requests(),[{action:'pull',token:'one'}])
+})
+
 test('Git: save all then review; commit succeeds even if remote push is refused',async t=>{
   const {p,button,requests}=await workspace(t,{dirty:2})
   await p.getByRole('checkbox',{name:'选择全部可提交文件'}).check()

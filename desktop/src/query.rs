@@ -155,6 +155,13 @@ pub struct Location {
     version: String,
     excerpt: String,
 }
+fn heading_line(doc: &Note, fragment: &str) -> Option<usize> {
+    doc.data
+        .headings
+        .iter()
+        .find(|h| h.title == fragment || h.title.replace(' ', "-").eq_ignore_ascii_case(fragment))
+        .map(|h| h.line)
+}
 pub fn locate(c: &Catalog, path: &str, fragment: Option<&str>) -> Result<Location> {
     let doc = c.note(path).ok_or("文章不存在或尚未完成索引")?;
     let (line, start, end) = match fragment.filter(|s| !s.is_empty()) {
@@ -168,13 +175,8 @@ pub fn locate(c: &Catalog, path: &str, fragment: Option<&str>) -> Result<Locatio
             (p.line, p.line + 1, p.end_line.saturating_sub(1))
         }
         Some(f) => {
-            let h = doc
-                .data
-                .headings
-                .iter()
-                .find(|h| h.title == f || h.title.replace(' ', "-").eq_ignore_ascii_case(f))
-                .ok_or("未找到对应的章节")?;
-            (h.line, h.line, usize::MAX)
+            let line = heading_line(doc, f).ok_or("未找到对应的章节")?;
+            (line, line, usize::MAX)
         }
         None => (1, 1, usize::MAX),
     };
@@ -269,6 +271,17 @@ pub fn problems(c: &Catalog, root: &Path) -> Result<Vec<Occurrence>> {
             let status = c.target_status(root, &link.target, link.point.as_deref(), link.image);
             if !matches!(status, TargetStatus::Available) {
                 list.push(occurrence(&entry.path, note, link, status));
+            } else if !link.image
+                && link.point.is_none()
+                && let Some(fragment) = link.fragment.as_deref().filter(|f| !f.is_empty())
+                && let Some(target) = c.note(&link.target)
+                && heading_line(target, fragment).is_none()
+            {
+                // The article exists. File-level repair would also retarget valid links.
+                list.push(Occurrence {
+                    message: format!("未找到章节「{fragment}」"),
+                    ..occurrence(&entry.path, note, link, status)
+                });
             }
         }
     }

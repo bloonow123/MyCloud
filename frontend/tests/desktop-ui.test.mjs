@@ -31,7 +31,7 @@ async function launcher(t,notes,width){
   await p.addInitScript(notes=>{
     const disk=window.disk=notes
     let generation=1,active=false,callbackID=0
-    const dirs=new Set(Object.keys(notes).filter(n=>n.includes('/')).map(n=>n.split('/')[0]))
+    const dirs=window.dirs=new Set(Object.keys(notes).filter(n=>n.includes('/')).map(n=>n.split('/')[0]))
     const callbacks=new Map(),listeners=new Map()
     const emit=(event,payload)=>listeners.get(event)?.({event,payload})
     const change=window.change=(path,text)=>{
@@ -66,7 +66,16 @@ async function launcher(t,notes,width){
         if(cmd==='organize_files'){
           const r=a.request
           if(r.action==='create'){if(r.dir)dirs.add(r.path);else change(r.path,'')}
-          if(r.action==='move'){disk[r.to]=disk[r.path];change(r.path,null)}
+          if(r.action==='move'){
+            window.beforeMove={...disk}
+            if(dirs.delete(r.path))dirs.add(r.to)
+            for(const old of Object.keys(disk)){
+              if(old!==r.path&&!old.startsWith(r.path+'/'))continue
+              disk[r.to+old.slice(r.path.length)]=disk[old]
+              delete disk[old]
+            }
+            change()
+          }
           return {warnings:[],updated:[]}
         }
         if(cmd==='read_article'){
@@ -81,7 +90,11 @@ async function launcher(t,notes,width){
           change(path,text)
           return {status:'saved',version:'v'+text}
         }
-        if(cmd==='restore_article'){change(a.path,a.text);return 'v'+a.text}
+        if(cmd==='restore_article'){
+          if(a.path in disk)throw Error('目标已存在')
+          change(a.path,a.text)
+          return 'v'+a.text
+        }
         if(cmd==='link_url')return a.target
         if(cmd==='search_library'){
           const groups=Object.keys(disk).filter(path=>disk[path].includes(a.query)).map(path=>({path,version:'v'+disk[path],count:1}))
@@ -105,6 +118,10 @@ const content=p=>p.locator('.cm-content:visible')
 const open=(p,name)=>p.locator('.page-link').filter({hasText:name}).click()
 const status=(p,name)=>p.locator('.status').filter({hasText:name}).waitFor()
 async function type(p,text){await p.keyboard.insertText(text)}
+async function manage(p,path,action){
+  await p.getByRole('button',{name:'管理：'+path,exact:true}).click()
+  await p.locator('.file-actions button').filter({hasText:action}).click()
+}
 
 test('About: both licenses are available offline before opening any library',async t=>{
   const p=await launcher(t,{},820)
@@ -287,6 +304,102 @@ test('global literal search uses a floating grouped view and refuses stale coord
   await p.locator('.toast').filter({hasText:'版本已变化'}).waitFor()
   assert.equal(await content(p).innerText(),'不应覆盖运算内容')
 })
+test('collect pins the original selection across a reload, then allows a fresh undoable selection',async t=>{
+  const p=await desk(t,{'甲.md':'量子力学'})
+  await open(p,'甲')
+  await content(p).press('Control+a')
+  const collect=p.getByRole('button',{name:'收为知识点'})
+  await collect.click()
+  assert.equal(await p.locator('#point-name').inputValue(),'量子力学')
+  await p.evaluate(()=>window.change('甲.md','天气预报\n\n量子力学'))
+  await content(p).getByText('天气预报').waitFor()
+  await p.getByText('插入标记',{exact:true}).click()
+  await p.locator('dialog [role=alert]').filter({hasText:'重新选择原文'}).waitFor()
+  await p.keyboard.press('Escape')
+  await status(p,'已保存')
+  await content(p).press('Control+Home')
+  await p.keyboard.press('Shift+End')
+  await collect.click()
+  assert.equal(await p.locator('#point-name').inputValue(),'天气预报')
+  await p.getByText('插入标记',{exact:true}).click()
+  await status(p,'未保存')
+  await content(p).press('Control+z')
+  await status(p,'已保存')
+  assert.equal(await p.evaluate(()=>window.disk['甲.md']),'天气预报\n\n量子力学')
+})
+test('article picker rejects a selection remapped by external reload before choosing a target',async t=>{
+  const p=await desk(t,{'甲.md':'首句','乙.md':'目标'})
+  await open(p,'甲')
+  await content(p).press('Control+a')
+  await p.keyboard.press('Control+k')
+  const target=p.locator('dialog .results button').filter({hasText:'乙.md'})
+  await target.waitFor()
+  await p.evaluate(()=>window.change('甲.md','新句\n\n首句'))
+  await content(p).getByText('新句').waitFor()
+  await target.click()
+  await p.locator('.toast').filter({hasText:'重新选择原文'}).waitFor()
+  await status(p,'已保存')
+  await content(p).press('Control+Home')
+  await p.keyboard.press('Shift+End')
+  await p.keyboard.press('Control+k')
+  await target.click()
+  await status(p,'未保存')
+  await content(p).press('Control+s')
+  await status(p,'已保存')
+  assert.equal(await p.evaluate(()=>window.disk['甲.md']),'[新句](乙.md)\n\n首句')
+})
+test('move waits for the confirmed original-path save and leaves unrelated drafts untouched',async t=>{
+  const p=await desk(t,{'草稿.md':'','旁文.md':'旧','目标/同名.md':'另一篇','同名.md':'原目标'})
+  await open(p,'旁文')
+  await content(p).press('Control+End')
+  await type(p,'未保存')
+  await open(p,'草稿')
+  await content(p).press('Control+/')
+  await type(p,'[引用](同名.md)')
+  await manage(p,'草稿.md','移动到')
+  await p.locator('#destination').selectOption('目标')
+  await p.getByText('保存并移动',{exact:true}).waitFor()
+  assert.doesNotMatch(await p.locator('dialog').innerText(),/旁文\.md/)
+  await p.keyboard.press('Escape')
+  await status(p,'未保存')
+  assert.equal(await content(p).innerText(),'[引用](同名.md)')
+  assert.equal(await p.evaluate(()=>window.disk['草稿.md']),'')
+  await manage(p,'草稿.md','移动到')
+  await p.locator('#destination').selectOption('目标')
+  await p.evaluate(()=>window.delay=true)
+  await p.getByText('保存并移动',{exact:true}).click()
+  await p.waitForFunction(()=>!!window.release)
+  assert.equal(await p.evaluate(()=>window.beforeMove),undefined)
+  await p.evaluate(()=>window.release())
+  await p.locator('.tabs [title="目标/草稿.md"]').waitFor()
+  await status(p,'已保存')
+  assert.equal(await p.evaluate(()=>window.beforeMove['草稿.md']),'[引用](同名.md)')
+  assert.equal(await p.evaluate(()=>window.disk['旁文.md']),'旧')
+  await open(p,'旁文')
+  await status(p,'未保存')
+  assert.equal(await content(p).innerText(),'旧未保存')
+})
+test('directory rename stops on a nested draft conflict; retry saves the right article first',async t=>{
+  const p=await desk(t,{'目录/甲.md':'初稿','目录/乙.md':'乙'})
+  await open(p,'目录')
+  await open(p,'甲')
+  await content(p).press('Control+End')
+  await type(p,'保留')
+  await p.evaluate(()=>window.change('目录/甲.md','外改'))
+  await manage(p,'目录','重命名')
+  await p.locator('#filename').fill('新目录')
+  await p.getByText('保存并重命名',{exact:true}).click()
+  const conflict=p.getByRole('dialog',{name:'文件已经变化'})
+  await conflict.getByText('取消',{exact:true}).click()
+  assert.equal(await p.evaluate(()=>window.beforeMove),undefined)
+  assert.equal(await p.evaluate(()=>window.disk['目录/甲.md']),'外改')
+  assert.equal(await content(p).innerText(),'初稿保留')
+  await p.getByText('保存并重命名',{exact:true}).click()
+  await conflict.getByText('覆盖保存',{exact:true}).click()
+  await p.locator('dialog').getByText('确定',{exact:true}).click()
+  await p.locator('.tabs [title="新目录/甲.md"]').waitFor()
+  assert.deepEqual(await p.evaluate(()=>window.disk),{'新目录/甲.md':'初稿保留','新目录/乙.md':'乙'})
+})
 test('diagnostics allow locating but not repairing an unverified target',async t=>{
   const p=await desk(t,{'甲.md':'[引用](被占用.md)'})
   await p.evaluate(()=>{
@@ -320,4 +433,38 @@ test('never shadow an externally removed tab with a new article at its address',
   await p.getByText('重新创建',{exact:true}).click()
   await status(p,'已保存')
   assert.equal(await p.evaluate(()=>window.disk['甲.md']),'内容未保存')
+})
+test('a missing parent can be recreated without dismissing the draft or replacing an occupied path',async t=>{
+  const p=await desk(t,{'旧目录/甲.md':'初稿','目录/甲.md':'其他'})
+  await p.locator('.page-link[title="旧目录"]').click()
+  await open(p,'甲')
+  await content(p).press('Control+End')
+  await type(p,'保留')
+  await p.evaluate(()=>{window.dirs.delete('旧目录');window.change('旧目录/甲.md',null)})
+  const folder=p.getByText('新建父目录…',{exact:true})
+  await folder.click()
+  assert.equal(await p.locator('#filename').inputValue(),'旧目录')
+  await p.keyboard.press('Escape')
+  await manage(p,'目录','重命名')
+  await p.locator('#filename').fill('旧目录')
+  await p.locator('#filename').press('Enter')
+  await p.locator('dialog [role=alert]').filter({hasText:'保留的输入'}).waitFor()
+  await p.keyboard.press('Escape')
+  await folder.click()
+  await p.locator('#filename').press('Enter')
+  await p.getByText('重新创建…',{exact:true}).waitFor()
+  assert.equal(await p.evaluate(()=>window.disk['旧目录/甲.md']),undefined)
+  assert.equal(await content(p).innerText(),'初稿保留')
+  await p.getByText('重新创建…',{exact:true}).click()
+  await p.getByText('重新创建',{exact:true}).waitFor()
+  await p.evaluate(()=>window.change('旧目录/甲.md','外部恢复'))
+  await p.getByText('重新创建',{exact:true}).click()
+  await p.locator('.notice').filter({hasText:'目标已存在'}).waitFor()
+  assert.equal(await p.evaluate(()=>window.disk['旧目录/甲.md']),'外部恢复')
+  assert.equal(await content(p).innerText(),'初稿保留')
+  await p.evaluate(()=>window.change('旧目录/甲.md',null))
+  await p.getByText('重新创建…',{exact:true}).click()
+  await p.getByText('重新创建',{exact:true}).click()
+  await status(p,'已保存')
+  assert.deepEqual(await p.evaluate(()=>window.disk),{'旧目录/甲.md':'初稿保留','目录/甲.md':'其他'})
 })

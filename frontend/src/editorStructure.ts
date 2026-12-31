@@ -1,4 +1,4 @@
-import { StateEffect, StateField, type Text } from '@codemirror/state'
+import { StateEffect, StateField, type EditorState, type Text } from '@codemirror/state'
 import { EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view'
 import { ensureSyntaxTree } from '@codemirror/language'
 import { isolateHistory } from '@codemirror/commands'
@@ -20,13 +20,19 @@ function destination(raw:string) {
 
 function label(text:string) { return text.slice(1,-1).trim().replace(/\s+/g,' ').toLowerCase() }
 
+function reference(node:SyntaxNode, slice:Slice) {
+  const [a,b,paren]=node.getChildren('LinkMark')
+  if (!a || !b || paren) return
+  const ref=node.getChild('LinkLabel')
+  const id=label(ref && ref.to>ref.from+2 ? slice(ref.from,ref.to) : slice(a.to-1,b.to))
+  return {id,from:b.to,to:node.to}
+}
+
 export function linkURL(node:SyntaxNode, slice:Slice, definitions:DefinitionMap) {
   const url=node.getChild('URL')
   if (url) return destination(slice(url.from,url.to))
-  const ref=node.getChild('LinkLabel')
-  if (ref && ref.to>ref.from+2) return definitions.get(label(slice(ref.from,ref.to)))
-  const [a,b]=node.getChildren('LinkMark')
-  if (a && b) return definitions.get(label(slice(a.to-1,b.to)))
+  const ref=reference(node,slice)
+  if (ref) return definitions.get(ref.id)
 }
 
 const invalidName=/["<>\u0000-\u001f\u007f]/u
@@ -45,6 +51,7 @@ function inspect(doc:Text, tree:Tree) {
   const names=new Set<string>(), duplicates=new Set<string>()
   const protectedBlocks:{from:number;to:number;open:boolean}[]=[]
   const definitions=new Map<string,string>()
+  const rawDefinitions=new Map<string,string|null>()
   let broken=false
   tree.iterate({
     enter(ref) {
@@ -68,7 +75,11 @@ function inspect(doc:Text, tree:Tree) {
         const key=ref.node.getChild('LinkLabel'), url=ref.node.getChild('URL')
         if (key && url) {
           const id=label(doc.sliceString(key.from,key.to))
-          if (!definitions.has(id)) definitions.set(id,destination(doc.sliceString(url.from,url.to)))
+          const raw=doc.sliceString(url.from,url.to), title=ref.node.getChild('LinkTitle')
+          // Keep spelling, escaping and titles for paste. Preview follows the first
+          // definition, but a duplicate isn't safe to turn into a permanent edit.
+          rawDefinitions.set(id,definitions.has(id) ? null : raw+(title?' '+doc.sliceString(title.from,title.to):''))
+          if (!definitions.has(id)) definitions.set(id,destination(raw))
         }
         return false
       }
@@ -90,14 +101,15 @@ function inspect(doc:Text, tree:Tree) {
   })
   return {
     headings,points:pairs.filter(p=>p.endLine && !duplicates.has(p.name)),
-    names,definitions:definitions.size ? definitions : empty.definitions,
+    names,definitions:definitions.size ? definitions : empty.definitions,rawDefinitions,
     protectedBlocks,broken:broken||!!stack.length,
   }
 }
 
 const publish=StateEffect.define<ReturnType<typeof inspect>>()
 const empty={points:[] as LocalPoint[],definitions:new Map<string,string>()}
-export const structureState=StateField.define<Pick<ReturnType<typeof inspect>,'points'|'definitions'>>({
+type Structure=Pick<ReturnType<typeof inspect>,'points'|'definitions'> & {rawDefinitions?:ReadonlyMap<string,string|null>}
+export const structureState=StateField.define<Structure>({
   create:()=>empty,
   update(previous,tr) {
     for (const effect of tr.effects) if (effect.is(publish)) return effect.value
@@ -105,9 +117,95 @@ export const structureState=StateField.define<Pick<ReturnType<typeof inspect>,'p
     // Keep line colors stable while typing, but never resolve an address from
     // an out-of-date reference definition during the next parse slice.
     if (tr.startState.doc.lines!==tr.newDoc.lines) return empty
-    return previous.definitions.size ? {points:previous.points,definitions:empty.definitions} : previous
+    return previous.rawDefinitions ? {points:previous.points,definitions:empty.definitions} : previous
   },
 })
+
+type ReferenceRange={id:string;from:number;to:number;definition:boolean;inline?:string}
+
+// Only edit the label after the alias (or the zero-width position after a
+// shortcut). An image inside a link can therefore keep both original aliases.
+function referenceRanges(doc:Text, tree:Tree, from=0, to=doc.length) {
+  const ranges:ReferenceRange[]=[]
+  const slice=(a:number,b:number)=>doc.sliceString(a,b)
+  let partial=false
+  tree.iterate({from,to,enter(part) {
+    if (part.to<=from || part.from>=to) return false
+    const {name}=part
+    if (name!=='LinkReference' && name!=='Link' && name!=='Image') return
+    const {node}=part
+    if (name==='LinkReference') {
+      const key=node.getChild('LinkLabel')
+      if (!key || node.from<from || node.to>to) partial=true
+      else ranges.push({id:label(slice(key.from,key.to)),from:key.from-from,to:key.to-from,definition:true})
+      return false
+    }
+    const ref=reference(node,slice)
+    if (!ref) return
+    if (node.from<from || node.to>to) {
+      if (ref.from<to && ref.to>from) partial=true
+      return
+    }
+    ranges.push({id:ref.id,from:ref.from-from,to:ref.to-from,definition:false})
+  }})
+  return partial ? null : ranges
+}
+
+export function copyReferences(state:EditorState, tree:Tree) {
+  const {from,to}=state.selection.main
+  const ranges=referenceRanges(state.doc,tree,from,to)
+  if (!ranges?.length) return ranges
+  // Copy can immediately follow an edit, before the debounced outline update.
+  let definitions=state.field(structureState).rawDefinitions
+  if (!definitions) {
+    const complete=ensureSyntaxTree(state,state.doc.length,8)
+    if (!complete) return null
+    definitions=inspect(state.doc,complete).rawDefinitions
+  }
+  const included=new Set(ranges.filter(r=>r.definition).map(r=>r.id))
+  for (const range of ranges) {
+    const body=definitions.get(range.id)
+    if (body===null) return null
+    if (included.has(range.id)) continue
+    if (body===undefined) {
+      if (range.to!==range.from) return null
+      continue // An unmatched shortcut can just be ordinary text such as [0,1].
+    }
+    range.inline='('+body+')'
+  }
+  return ranges.sort((a,b)=>a.from-b.from)
+}
+
+export function pasteReferences(state:EditorState, text:string, ranges:ReferenceRange[]) {
+  // When both the reference and definition were selected, let the ordinary
+  // file rewriter move the definition. Rename only colliding labels, so a
+  // pasted definition cannot silently bind an existing target reference.
+  const renamed=new Map<string,string>()
+  if (ranges.some(r=>r.definition)) {
+    const tree=ensureSyntaxTree(state,state.doc.length,8)
+    const target=tree && referenceRanges(state.doc,tree)
+    if (!target) return
+    const {from,to}=state.selection.main
+    const occupied=new Set(target.filter(r=>from===to || r.from<from || r.to>to).map(r=>r.id))
+    const used=new Set([...occupied,...ranges.map(r=>r.id)])
+    for (const {id,definition} of ranges) {
+      if (!definition || !occupied.has(id)) continue
+      let n=2
+      while (used.has(id+'-'+n)) n++
+      const fresh=id+'-'+n
+      used.add(fresh)
+      renamed.set(id,'['+fresh+']')
+    }
+  }
+  let result='', cursor=0
+  for (const {id,from,to,inline} of ranges) {
+    const replacement=inline ?? renamed.get(id)
+    if (!replacement) continue
+    result+=text.slice(cursor,from)+replacement
+    cursor=to
+  }
+  return result+text.slice(cursor)
+}
 
 export function outlineUpdates(changed:(headings:Heading[],points:LocalPoint[])=>void) {
   // A long document may extend past CM's initial viewport parse. Advance it

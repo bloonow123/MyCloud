@@ -664,6 +664,100 @@ async function pasteAt(p,from,to=from) {
   },[from,to])
 }
 
+test('cross-article cut snapshots out-of-selection definitions from the unsaved source, not the destination',async t=>{
+  const part='[**说明**][Guide] ![图][pic] [Guide][] [Guide] [0,1]'
+  const source=part+'\n\n[guide]: <旧 文.md> "提示"\n[pic]: 甲.assets/图.png'
+  const target='乙文\n\n[guide]: 错.md\n[pic]: 错.png\n\n'
+  const {p}=await writing(t,{text:source},{text:target})
+  await p.evaluate(()=>{
+    // Copy immediately, without waiting for the asynchronous outline to catch up.
+    const {view}=window.note
+    const from=view.state.doc.toString().indexOf('旧')
+    view.dispatch({changes:{from,to:from+1,insert:'新&amp;'}})
+    window.clip=new DataTransfer()
+    view.dispatch({selection:{anchor:0,head:view.state.doc.line(1).to}})
+    view.contentDOM.dispatchEvent(new ClipboardEvent('cut',{clipboardData:window.clip,bubbles:true,cancelable:true}))
+    window.pasteFrom=async(from,text)=>{
+      window.received=[from,text]
+      return text.replace('甲.assets','乙.assets')
+    }
+  })
+  assert.equal(await p.evaluate(()=>window.clip.getData('text/plain')),part)
+  assert.equal(await p.evaluate(()=>window.note.text()),source.slice(part.length).replace('旧','新&amp;'))
+  await p.getByRole('tab',{name:'乙'}).click()
+  await pasteAt(p,target.length)
+  const dest='(<新&amp; 文.md> "提示")'
+  const inline='[**说明**]'+dest+' ![图](甲.assets/图.png) [Guide]'+dest+' [Guide]'+dest+' [0,1]'
+  await dirty(p)
+  assert.deepEqual(await p.evaluate(()=>window.received),['甲.md',inline])
+  assert.equal(await p.evaluate(()=>window.note.text()),target+inline.replace('甲.assets','乙.assets'))
+  assert.deepEqual(await p.evaluate(()=>window.warnings),[])
+  await p.keyboard.press('Control+z')
+  assert.equal(await p.evaluate(()=>window.note.text()),target)
+})
+
+test('a copied definition keeps its own uses without taking over the destination’s existing labels',async t=>{
+  const part='[![图][图源]][文] ![图源][] ![图源]\n\n[图源]: 甲.assets/图.png "插图"\n[文]: 甲.md\n\n'
+  const target='![原图][图源] [图源-2]\n\n[图源]: 原图.png'
+  const {p}=await writing(t,{text:part},{text:target})
+  await copyRange(p,0,part.length)
+  await p.getByRole('tab',{name:'乙'}).click()
+  await pasteAt(p,0)
+  await dirty(p)
+  const expected='[![图][图源-3]][文] ![图源][图源-3] ![图源][图源-3]\n\n[图源-3]: 乙.assets/图.png "插图"\n[文]: 甲.md\n\n'
+  assert.equal(await p.evaluate(()=>window.note.text()),expected+target)
+  await p.waitForFunction(()=>window.images.includes('乙.assets/图.png') && window.images.includes('原图.png'))
+  assert.deepEqual(await p.evaluate(()=>window.warnings),[])
+  assert.equal(await p.evaluate(()=>window.clip.getData('text/plain')),part)
+  // Replacing all of the destination removes the competing definition.
+  await pasteAt(p,0,expected.length+target.length)
+  assert.equal(await p.evaluate(()=>window.note.text()),part.replace('甲.assets','乙.assets'))
+})
+
+test('only real reference uses change on internal cross-article paste; examples and same-note paste stay literal',async t=>{
+  const part='[正文][r]\n\n`[代码][r]`\n\n~~~md\n[例][r]\n~~~\n\n$$\n[公式][r]\n$$\n\n<!-- [注释][r] -->'
+  const source=part+'\n\n[r]: 文件.md\n\n'
+  const {p}=await writing(t,{text:source})
+  await copyRange(p,0,part.length)
+  await pasteAt(p,source.length)
+  assert.equal(await p.evaluate(()=>window.note.text()),source+part)
+  await p.getByRole('tab',{name:'乙'}).click()
+  await pasteAt(p,0)
+  await dirty(p)
+  assert.equal(await p.evaluate(()=>window.note.text()),part.replace('[正文][r]','[正文](文件.md)'))
+  assert.deepEqual(await p.evaluate(()=>window.warnings),[])
+  await p.keyboard.press('Control+z')
+  // Text from another application has no in-process clipboard provenance.
+  await p.evaluate(text=>{
+    window.clip=new DataTransfer()
+    window.clip.setData('text/plain',text)
+  },part)
+  await pasteAt(p,0)
+  assert.equal(await p.evaluate(()=>window.note.text()),part)
+})
+
+test('ambiguous definitions or a failed image copy fall back to the original reference, never its expansion',async t=>{
+  const part='![图][id]', first=part+'\n\n[id]: 原图.png'
+  const {p}=await writing(t,{text:first+'\n[ID]: 重名.png'})
+  await p.evaluate(()=>{window.pasteFrom=async(_source,text)=>{window.received=text;throw new Error('图片不存在')}})
+  await copyRange(p,0,part.length)
+  await p.getByRole('tab',{name:'乙'}).click()
+  await pasteAt(p,0)
+  assert.equal(await p.evaluate(()=>window.note.text()),part)
+  assert.equal(await p.evaluate(()=>window.received),undefined)
+  assert.match(await p.evaluate(()=>window.warnings[0]),/按原文粘贴.*定义/)
+  await p.keyboard.press('Control+z')
+  await p.getByRole('tab',{name:'甲'}).click()
+  await p.evaluate(text=>window.note.reload(text),first)
+  await copyRange(p,0,part.length)
+  await p.getByRole('tab',{name:'乙'}).click()
+  await pasteAt(p,0)
+  await dirty(p)
+  assert.equal(await p.evaluate(()=>window.received),'![图](原图.png)')
+  assert.equal(await p.evaluate(()=>window.note.text()),part)
+  assert.match(await p.evaluate(()=>window.warnings[1]),/按原文粘贴.*图片不存在/)
+})
+
 test('cross-article copy and cut of a link inside code or math examples are literal',async t=>{
   const link='[说明](目录/说明.md)'
   const {p}=await writing(t)

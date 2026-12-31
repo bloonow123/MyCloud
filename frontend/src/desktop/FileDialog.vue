@@ -3,7 +3,10 @@ import {computed,ref} from 'vue'
 import Modal from './Modal.vue'
 import type {FileAction} from './FileTree.vue'
 import {child,parent,type Library,type Operation,errorMessage} from './api'
-const props=defineProps<{library:Library;kind:Exclude<FileAction,'search'>;path:string;execute:(op:Operation)=>Promise<void>}>()
+const props=defineProps<{
+  library:Library;kind:Exclude<FileAction,'search'>;path:string;suggestion?:string
+  moveSaves:string[];execute:(op:Operation,approvedSaves:readonly string[])=>Promise<void>
+}>()
 const emit=defineEmits<{close:[]}>()
 const {kind,path}=props
 const generation=props.library.generation
@@ -12,11 +15,16 @@ const create=kind==='file'||kind==='folder'
 const isDir=create?kind==='folder':!!props.library.entries.find(e=>e.path===path)?.dir
 const original=path.split('/').at(-1)??''
 const stem=isDir?original:original.replace(/\.md$/i,'')
-const name=ref(create?'':kind==='copy'?stem+' - 副本':stem)
+const name=ref(create?props.suggestion??'':kind==='copy'?stem+' - 副本':stem)
 const dest=ref(create?path:parent(path))
 const dirs=computed(()=>props.library.entries.filter(e=>e.dir&&(create||e.path!==path&&!e.path.startsWith(path+'/'))))
 const withImages=ref(false)
 const busy=ref(false),error=ref('')
+const button=computed(()=>{
+  if(busy.value)return '处理中…'
+  if(props.moveSaves.length)return kind==='rename'?'保存并重命名':'保存并移动'
+  return kind==='recycle'?'移入回收站':create?'创建':'确定'
+})
 async function submit(){
   if(busy.value)return
   const trimmed=name.value.trim()
@@ -27,7 +35,7 @@ async function submit(){
   try{
     await props.execute(kind==='recycle'?{action:'recycle',path,dir:isDir,generation,assets:withImages.value}
       :create?{action:'create',path:to,dir:isDir}
-      :{action:kind==='copy'?'copy':'move',path,to})
+      :{action:kind==='copy'?'copy':'move',path,to},props.moveSaves)
     emit('close')
   }catch(e){error.value=errorMessage(e)}finally{busy.value=false}
 }
@@ -54,11 +62,15 @@ async function submit(){
         <input id="filename" v-model="name" autofocus autocomplete="off" :placeholder="isDir?'例如：计算数学':'例如：精度与舍入'" @focus="($event.target as HTMLInputElement).select()">
         <small v-if="kind==='copy'">复制已保存的正文及配套图片，不改变其他文章的入链。</small>
         <small v-else-if="!create">将一并维护配套资源和能确定目标的已保存链接。</small>
+        <template v-if="moveSaves.length">
+          <p>为保留相对链接的目标，先在原位置保存以下文章。其他标签不会保存。</p>
+          <p v-for="item in moveSaves" :key="item">{{item}}</p>
+        </template>
       </template>
       <div role="alert" v-if="error">{{error}}</div>
       <div class="row">
         <button type="button" :disabled="busy" @click="emit('close')">取消</button>
-        <button :class="kind==='recycle'?'danger':'primary'" :disabled="busy">{{busy?'处理中…':kind==='recycle'?'移入回收站':create?'创建':'确定'}}</button>
+        <button :class="kind==='recycle'?'danger':'primary'" :disabled="busy">{{button}}</button>
       </div>
     </form>
   </Modal>

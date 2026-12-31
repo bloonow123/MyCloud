@@ -7,7 +7,7 @@ import {ArrowLeft,ArrowUpRight,BookOpen,Check,ChevronDown,ChevronRight,CodeXml,F
   Info,Link2,PanelLeft,PanelLeftClose,Plus,RefreshCw,Save,Search,Settings,TextSearch,X} from '@lucide/vue'
 import type {Mode} from '../editor'
 import Knowledge from '../Knowledge.vue'
-import {call,errorMessage,title,type Library,type Place,type Point,type Operation,type Outcome} from './api'
+import {call,child,errorMessage,title,type Library,type Place,type Point,type Operation,type Outcome} from './api'
 import {useDocuments,type Tab} from './documents'
 import {loadTypography,typographyStyle} from './typography'
 import TypographyDialog from './TypographyDialog.vue'
@@ -33,10 +33,10 @@ const settings=ref(loadTypography()),settingsOpen=ref(false)
 const style=computed(()=>typographyStyle(settings.value))
 const showGit=ref(false)
 const links=ref<'backlinks'|'problems'>()
-const search=ref<{kind:SearchKind;scope:string}>()
-const manage=ref<{kind:Exclude<FileAction,'search'>;path:string}>()
+const search=shallowRef<{kind:SearchKind;scope:string;source?:EditSource}>()
+const manage=ref<{kind:Exclude<FileAction,'search'>;path:string;suggestion?:string}>()
 const previous=ref<string>()
-const collect=ref(false),pointName=ref(''),pointError=ref('')
+const collect=shallowRef<EditSource>(),pointName=ref(''),pointError=ref('')
 const message=ref(''),warning=ref(''),warnings=ref<string[]>([])
 const processing=ref(false),refreshing=ref(false)
 let timer:number|undefined
@@ -151,61 +151,112 @@ function reveal(path:string,folder=true){
   search.value=undefined;mapOpen.value=false;sidebar.value=true
   void nextTick(()=>tree.value?.reveal(path,folder))
 }
-function find(kind:SearchKind,scope=''){search.value={kind,scope}}
+// A clean tab can reload behind a modal. The same line and column may now
+// refer to different text, so pin the document before asking for a target.
+function editSource(tab:Tab){
+  return {tab,path:tab.path,state:tab.editor.view.state}
+}
+type EditSource=ReturnType<typeof editSource>
+function stillEditing({tab,path,state}:EditSource){
+  const current=tab.editor.view.state
+  if(active.value===tab&&tab.path===path&&!current.readOnly&&
+    current.doc===state.doc&&current.selection.eq(state.selection))return true
+  warn('文章或选区已变化，请重新选择原文。')
+  return false
+}
+function find(kind:SearchKind,scope=''){
+  if(kind==='article'||kind==='point'){
+    if(!active.value||active.value.mode==='read')return
+    search.value={kind,scope,source:editSource(active.value)}
+  }else search.value={kind,scope}
+}
 async function insert(path:string,name?:string){
-  const tab=active.value
-  if(!tab||!library.value)return
-  const before=tab.editor.view.state
-  const from=tab.path
+  const source=search.value?.source
   search.value=undefined
+  if(!source||!stillEditing(source)){closeModal();return}
+  const {tab,path:from,state:before}=source
   try{
     const url=await invoke<string>('link_url',{path:from,target:path,point:name??null})
+    if(!stillEditing(source)){closeModal();return}
     const {main}=before.selection
-    if(active.value!==tab||tab.path!==from||tab.editor.view.state.doc!==before.doc||!tab.editor.view.state.selection.eq(before.selection)){
-      warn('文章或选区已变化，请重新选择引用');return
-    }
     const label=(before.sliceDoc(main.from,main.to)||name||title(path)).replace(/[[\]\\]/g,'\\$&').replace(/\r?\n/g,' ')
     tab.editor.insertLink('['+label+']('+url+')')
   }catch(e){warn(errorMessage(e))}
 }
 function askCollect(){
   if(!active.value||active.value.mode==='read')return
-  const {state}=active.value.editor.view
+  const source=editSource(active.value)
+  const {state}=source
   const {from,to}=state.selection.main
   const text=state.sliceDoc(from,Math.min(to,from+60)).split('\n')[0]
   pointName.value=text.replace(/^#+\s+/,'').trim()||title(active.value.path)
-  pointError.value='';collect.value=true
+  pointError.value='';collect.value=source
 }
 function collectSelection(){
-  if(active.value?.editor.collect(pointName.value)){collect.value=false;closeModal()}
+  const source=collect.value
+  if(source&&stillEditing(source)&&source.tab.editor.collect(pointName.value)){
+    collect.value=undefined
+    closeModal()
+  }
 }
 function pickedImage(){
   const file=imageInput.value?.files?.[0]
   if(file&&active.value)void active.value.editor.insertImage(file)
   if(imageInput.value)imageInput.value.value=''
 }
-function fileAction(kind:FileAction,path=''){
+const missingParent=computed(()=>{
+  const tab=active.value
+  if(tab?.other!=='missing')return
+  const dirs=new Set(library.value?.entries.filter(e=>e.dir).map(e=>e.path))
+  let dir=''
+  for(const name of tab.path.split('/').slice(0,-1)){
+    const path=child(dir,name)
+    if(!dirs.has(path))return {dir,name,path}
+    dir=path
+  }
+})
+function fileAction(kind:FileAction,path='',suggestion?:string){
   if(blocked.value)return
   if(kind==='search')find('full',path)
-  else manage.value={kind,path}
+  else manage.value={kind,path,suggestion}
 }
-async function execute(request:Operation){
+function affectedTabs(path:string){
+  return tabs.filter(t=>t.path===path||t.path.startsWith(path+'/'))
+}
+const moveSaves=computed(()=>{
+  const item=manage.value
+  if(!item||item.kind!=='move'&&item.kind!=='rename')return []
+  return affectedTabs(item.path).filter(t=>t.dirty).map(t=>t.path)
+})
+async function execute(request:Operation,approvedSaves:readonly string[]=[]){
   const lib=library.value
   if(!lib||blocked.value)throw new Error('有文件操作正在进行，请稍后重试')
-  const affected='path' in request?tabs.filter(t=>t.path===request.path||t.path.startsWith(request.path+'/')):[]
+  const affected='path' in request?affectedTabs(request.path):[]
   if(request.action==='recycle'&&affected.some(t=>t.dirty))throw new Error('请先保存或关闭即将回收的文章，未保存输入仍在标签中。')
   const destination=request.action==='copy'||request.action==='move'?request.to:request.action==='create'?request.path:''
   if(destination){
     const key=destination.toLowerCase()
+    // Creating an empty parent restores access to a missing tab, never its file.
+    const emptyFolder=request.action==='create'&&request.dir
     const retained=tabs.some(t=>{
       if(request.action==='move'&&affected.includes(t))return false
       const path=t.path.toLowerCase()
-      return path===key||path.startsWith(key+'/')
+      return path===key||!emptyFolder&&path.startsWith(key+'/')
     })
     if(retained)throw new Error('目标位置已有打开的文章。请先处理该标签中保留的输入。')
   }
   processing.value=true
   try{
+    // The backend maintains links in saved files, not in editor buffers.
+    if(request.action==='move'){
+      for(const tab of affected){
+        if(!tab.dirty)continue
+        if(!approvedSaves.includes(tab.path)||!await save(tab)){
+          throw new Error('「'+tab.path+'」尚未保存，未执行移动或改名。请核对后重试。')
+        }
+      }
+      if(affected.some(t=>t.dirty))throw new Error('保存期间又有输入，未执行移动或改名。请重新确认。')
+    }
     const result=await call<Outcome>(lib.session,'organize_files',{request})
     if(request.action==='move'){
       for(const tab of affected)tab.path=request.to+tab.path.slice(request.path.length)
@@ -398,9 +449,11 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
         <button @click="links='problems'">查看</button>
       </div>
       <div v-if="active?.other" role="alert" class="notice">
-        <span>{{active.other==='changed'?'磁盘文件已被修改，保留了当前输入。':active.other==='missing'?'文章已移走或删除，编辑内容仍保留。':'无法读取最新文件，保留了编辑内容。'}}</span>
-        <button v-if="active.other==='changed'" @click="compare(active)">查看差异</button>
-        <button v-if="active.other==='missing'" @click="save(active)">重新创建…</button>
+        <span v-if="missingParent">原目录「{{missingParent.path}}」不在目录树中。输入仍保留，可先新建目录再恢复文章。</span>
+        <span v-else>{{active.other==='changed'?'磁盘文件已被修改，保留了当前输入。':active.other==='missing'?'文章已移走或删除，编辑内容仍保留。':'无法读取最新文件，保留了编辑内容。'}}</span>
+        <button v-if="missingParent" :disabled="blocked" @click="fileAction('folder',missingParent.dir,missingParent.name)">新建父目录…</button>
+        <button v-else-if="active.other==='changed'" @click="compare(active)">查看差异</button>
+        <button v-else-if="active.other==='missing'" @click="save(active)">重新创建…</button>
         <button v-else-if="active.other==='unreadable'" @click="refresh(true)">重试</button>
       </div>
       <div class="writing">
@@ -445,7 +498,8 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
     </div>
     <SearchDialog v-if="search&&library" :library="library" :points="points" :kind="search.kind" :scope="search.scope"
       @close="search=undefined;closeModal()" @open="go" @insert="insert" @folder="reveal"/>
-    <FileDialog v-if="manage&&library" :library="library" :kind="manage.kind" :path="manage.path" :execute="execute" @close="manage=undefined;closeModal()"/>
+    <FileDialog v-if="manage&&library" :library="library" :kind="manage.kind" :path="manage.path" :suggestion="manage.suggestion"
+      :move-saves="moveSaves" :execute="execute" @close="manage=undefined;closeModal()"/>
     <LinksDialog v-if="links&&library" :library="library" :points="points" :path="links==='backlinks'?active?.path:undefined" :execute="execute"
       @close="links=undefined;closeModal()" @open="go"/>
     <GitDialog v-if="showGit&&library" :session="library.session" :dirty-count="dirty.length" :save-all="saveAll"
@@ -453,13 +507,13 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
     <AboutDialog v-if="aboutOpen" @close="aboutOpen=false;closeModal()"/>
     <TypographyDialog v-if="settingsOpen" v-model="settings" :source="active?.mode==='raw'" :paper="active?.editor.view.contentDOM"
       @close="settingsOpen=false;closeModal()"/>
-    <Modal v-if="collect" title="收为知识点" @close="collect=false;closeModal()">
+    <Modal v-if="collect" title="收为知识点" @close="collect=undefined;closeModal()">
       <form @submit.prevent="collectSelection">
-        <p>{{active?.selected?'将选中的连续源码行标为知识点。':'未选中文字，将标记整篇文章。'}}保存正文后，全库视图随之更新。</p>
+        <p>{{!collect.state.selection.main.empty?'将选中的连续源码行标为知识点。':'未选中文字，将标记整篇文章。'}}保存正文后，全库视图随之更新。</p>
         <label for="point-name">知识点名称</label>
         <input id="point-name" v-model="pointName" autofocus @focus="($event.target as HTMLInputElement).select()">
         <div v-if="pointError" role="alert">{{pointError}}</div>
-        <div class="row"><button type="button" @click="collect=false;closeModal()">取消</button><button class="primary">插入标记</button></div>
+        <div class="row"><button type="button" @click="collect=undefined;closeModal()">取消</button><button class="primary">插入标记</button></div>
       </form>
     </Modal>
     <Modal v-if="conflict" :title="conflict.disk?'文件已经变化':'原文件已不存在'" wide @close="resolveConflict('cancel')">

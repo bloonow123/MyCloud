@@ -13,7 +13,7 @@ import { rustLanguage } from '@codemirror/lang-rust'
 import { javascriptLanguage, typescriptLanguage } from '@codemirror/lang-javascript'
 import { liveCursor, liveMarkdown, mathSyntax, paragraphSpacing, linkNavigation, refreshImages, type LinkActions } from './live'
 import { knowledgeMargin } from './knowledgeMargin'
-import { collectPoint, structureState, outlineUpdates, type Heading, type LocalPoint } from './editorStructure'
+import { collectPoint, copyReferences, pasteReferences, structureState, outlineUpdates, type Heading, type LocalPoint } from './editorStructure'
 import { editorText } from './editorText'
 
 export type { Heading, LocalPoint }
@@ -119,12 +119,12 @@ function format(view: EditorView, action: Tool) {
 // Clipboard provenance is meaningful only inside this running instance. Put an
 // opaque handle on the clipboard, not an absolute path or persistent identity.
 const originType='application/x-mycloud-source'
-let copied:{token:string;library:string;path:string}|undefined
+let copied:{token:string;library:string;path:string;text:string;references:ReturnType<typeof copyReferences>}|undefined
 
 // A fragment cut from a code or math example is not a standalone Markdown
 // document. Only send it to the path rewriter when both boundaries are safe.
 // Entire fenced examples keep their delimiters for the Markdown parser.
-function canRebase(state:EditorState) {
+function rebaseTree(state:EditorState) {
   const {main,ranges}=state.selection
   if (ranges.length!==1) return false
   // Two adjacent delimiters become an inline span only after pasting.
@@ -133,7 +133,7 @@ function canRebase(state:EditorState) {
     if ((left==='`' || left==='$') && left===state.sliceDoc(main.to,main.to+1)) return false
   }
   const tree=ensureSyntaxTree(state,state.doc.lineAt(main.to).to,8)
-  if (!tree) return false
+  if (!tree) return null
   for (const side of [1,-1] as const) {
     const pos=side===1?main.from:main.to
     // Stay in the Markdown tree, not the nested language of a code block.
@@ -144,7 +144,7 @@ function canRebase(state:EditorState) {
           /^(FencedCode|InlineCode|InlineMath|DisplayMath|CommentBlock|Comment|HTMLBlock)$/.test(node.name)) return false
     }
   }
-  return true
+  return tree
 }
 
 export function createEditor(parent:HTMLElement, opts:EditorOptions) {
@@ -218,10 +218,11 @@ export function createEditor(parent:HTMLElement, opts:EditorOptions) {
     data.clearData()
     data.setData('text/plain',text)
     copied=undefined
-    if (text.includes(']') && canRebase(state)) {
+    const tree=text.includes(']') && rebaseTree(state)
+    if (tree!==false) {
       const token=crypto.randomUUID()
       data.setData(originType,token)
-      copied={token,library:opts.library,path:opts.path()}
+      copied={token,library:opts.library,path:opts.path(),text,references:tree && copyReferences(state,tree)}
     }
     if (event.type==='cut' && !state.readOnly) {
       v.dispatch({changes:{from:main.from,to:main.to},scrollIntoView:true,userEvent:'delete.cut'})
@@ -240,15 +241,22 @@ export function createEditor(parent:HTMLElement, opts:EditorOptions) {
     const origin=copied
     if (!opts.pasteFrom || !origin || origin.library!==opts.library || origin.path===path ||
         data.getData(originType)!==origin.token) return false
-    const text=data.getData('text/plain')
-    if (!text.includes(']') || !canRebase(v.state)) return false
+    const text=data.getData('text/plain').replace(/\r\n?/g,'\n')
+    if (text!==origin.text) return false
     const before=v.state
+    const tree=rebaseTree(before)
+    if (tree===false) return false
     function insert(markdown:string,warning?:string) {
       if (!samePosition(before,path)) return
       v.dispatch(before.replaceSelection(markdown),{scrollIntoView:true,userEvent:'input.paste',annotations:isolateHistory.of('full')})
       if (warning) opts.warn(warning)
     }
-    void opts.pasteFrom(origin.path,text).then(
+    const prepared=tree && origin.references && pasteReferences(before,text,origin.references)
+    if (prepared==null) {
+      insert(text,'已按原文粘贴，无法确认引用定义或范围，请核对链接和图片。')
+      return true
+    }
+    void opts.pasteFrom(origin.path,prepared).then(
       markdown=>insert(markdown),
       error=>insert(text,'已按原文粘贴，未自动调整路径，请核对链接和图片。'+(error instanceof Error?error.message:String(error))),
     ).catch(report)

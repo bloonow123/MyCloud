@@ -107,6 +107,63 @@ fn search_and_excerpts_share_editor_lines_without_converting_the_file() {
 }
 
 #[test]
+fn chapter_diagnostics_follow_navigation_without_offering_article_repair() {
+    let (_dir, ws, _) = fixture();
+    let source = "# 本篇\n\n[本章](#本篇) [目录](概念.md#) [点](概念.md#mycloud:定义)\n\
+                  [缩写](概念.md#getting-started) [旧章](概念.md#旧%20章节)";
+    fs::write(ws.root.join(ARTICLE), source).unwrap();
+    let target = format!("{DEFINITION}\n# Getting Started\n\n# 旧 章节\n");
+    fs::write(ws.root.join(TARGET), &target).unwrap();
+    let before = ws.scan(None).unwrap();
+    assert!(query::locate(&before, TARGET, Some("getting-started")).is_ok());
+    assert!(query::locate(&before, TARGET, Some("旧 章节")).is_ok());
+    assert!(query::problems(&before, &ws.root).unwrap().is_empty());
+
+    fs::write(ws.root.join(TARGET), target.replace("旧", "新")).unwrap();
+    let c = ws.scan(Some(&[TARGET.to_lowercase()].into())).unwrap();
+    assert!(query::locate(&c, TARGET, Some("旧 章节")).is_err());
+    let issues = query::problems(&c, &ws.root).unwrap();
+    assert_eq!(issues.len(), 1);
+    let issue = serde_json::to_value(&issues[0]).unwrap();
+    assert_eq!(issue["path"], ARTICLE);
+    assert_eq!(issue["line"], 4);
+    assert_eq!(issue["target"], TARGET);
+    assert_eq!(issue["message"], "未找到章节「旧 章节」");
+    assert_eq!(issue["repairable"], false);
+
+    let repair = Action::Repair {
+        generation: c.generation,
+        from: TARGET.into(),
+        to: ARTICLE.into(),
+        point: None,
+        replacement: None,
+        image: false,
+    };
+    assert!(organize::perform(&ws, repair).is_err());
+    assert_eq!(files::text(&ws.root.join(ARTICLE)).unwrap(), source);
+}
+
+#[test]
+fn chapter_checks_require_an_indexed_article_not_an_image_or_missing_file() {
+    let (_dir, ws, _) = fixture();
+    fs::write(ws.root.join(TARGET), [0xff]).unwrap();
+    fs::write(ws.root.join("图.svg"), "<svg/>").unwrap();
+    fs::write(
+        ws.root.join(ARTICLE),
+        "[不可读](概念.md#章节) [缺文](缺文.md#章节) ![图](../图.svg#图层)",
+    )
+    .unwrap();
+    let c = ws.scan(None).unwrap();
+    let issues = query::problems(&c, &ws.root).unwrap();
+    assert_eq!(issues.len(), 2);
+    let issues = serde_json::to_value(issues).unwrap();
+    assert_eq!(issues[0]["message"], "暂时无法核对目标，请刷新后重试");
+    assert_eq!(issues[0]["repairable"], false);
+    assert_eq!(issues[1]["message"], "文章不存在");
+    assert_eq!(issues[1]["repairable"], true);
+}
+
+#[test]
 fn incremental_and_full_reads_agree_after_source_and_target_changes() {
     let (_dir, ws, _) = fixture();
     let old = ws.scan(None).unwrap();
@@ -206,6 +263,72 @@ fn image_diagnostics_distinguish_missing_files_from_unsupported_previews() {
     let issue = serde_json::to_value(&issues[0]).unwrap();
     assert_eq!(issue["target"], "数学/旧目录/缺图.png");
     assert_eq!(issue["repairable"], true);
+}
+
+#[test]
+fn move_rebases_a_just_saved_draft_before_the_watcher_runs() {
+    let (_dir, ws, _) = fixture();
+    let root = &ws.root;
+    let draft = root.join("草稿.md");
+    fs::write(&draft, "").unwrap();
+    fs::write(root.join("概念.md"), "原目标").unwrap();
+    let c = ws.scan(None).unwrap();
+    let image = files::insert_image(root, "草稿.md", b"\xff\xd8\xffabc").unwrap();
+    let input = format!("[引用](概念.md) ![图]({image})");
+    let version = &c.notes["草稿.md"].version;
+    assert!(matches!(
+        files::save(&draft, version, &input).unwrap(),
+        files::Save::Saved { .. }
+    ));
+    let moved = "数学/新名.md";
+    let out = organize::perform(
+        &ws,
+        Action::Move {
+            path: "草稿.md".into(),
+            to: moved.into(),
+        },
+    )
+    .unwrap();
+    assert!(out.warnings.is_empty());
+    let c = ws.scan(None).unwrap();
+    let links = &c.notes[moved].data.links;
+    assert_eq!(links[0].target, "概念.md"); // Not the other 数学/概念.md.
+    assert_eq!(links[1].target, image.replace("草稿.", "数学/新名."));
+    assert_eq!(
+        files::image_bytes(root, &links[1].target).unwrap(),
+        b"\xff\xd8\xffabc"
+    );
+    assert!(query::problems(&c, root).unwrap().is_empty());
+}
+
+#[test]
+fn cross_article_paste_keeps_resolved_references_and_the_existing_image_distinct() {
+    let (_dir, ws, _) = fixture();
+    let root = &ws.root;
+    fs::write(root.join("数学/图.png"), b"\x89PNG\r\n\x1a\nred").unwrap();
+    fs::write(root.join("图.png"), b"\x89PNG\r\n\x1a\nblue").unwrap();
+    let original = "![旧图][id]\n\n[id]: 图.png\n\n";
+    fs::write(root.join("乙.md"), original).unwrap();
+    // The editor expands out-of-selection definitions and disambiguates
+    // selected definitions before sending the fragment to paste_markdown.
+    let fragment = "[文](概念.md) ![图](图.png) ![同图][id-2]\n\n[id-2]: 图.png \"图注\"";
+    let paste = organize::paste(&ws, ARTICLE, "乙.md", fragment).unwrap();
+    assert!(paste.ends_with("\"图注\""));
+    fs::write(root.join("乙.md"), format!("{original}{paste}")).unwrap();
+    let c = ws.scan(None).unwrap();
+    let links = &c.notes["乙.md"].data.links;
+    assert_eq!(links[0].target, "图.png");
+    assert_eq!(links[1].target, TARGET);
+    assert!(links[2].target.starts_with("乙.assets/"));
+    assert_eq!(links[2].target, links[3].target);
+    assert_eq!(
+        files::image_bytes(root, &links[2].target).unwrap(),
+        b"\x89PNG\r\n\x1a\nred"
+    );
+    assert_eq!(
+        files::image_bytes(root, "图.png").unwrap(),
+        b"\x89PNG\r\n\x1a\nblue"
+    );
 }
 
 #[test]
