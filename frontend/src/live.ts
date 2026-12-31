@@ -1,6 +1,7 @@
 import { EditorState, Facet, StateEffect, StateField, type Extension, type Range } from '@codemirror/state'
-import { Decoration, EditorView, ViewPlugin, hoverTooltip, WidgetType, type ViewUpdate } from '@codemirror/view'
-import { paragraphKeys, tableCells } from './blockKeys'
+import { BlockWrapper, Decoration, EditorView, ViewPlugin, hoverTooltip, WidgetType, type ViewUpdate } from '@codemirror/view'
+import { paragraphKeys } from './blockKeys'
+import { cellBreak, cellInput, editableTable, tableAlignment, tableCells, tableCursor } from './table'
 import { syntaxTree } from '@codemirror/language'
 import { GFM, parser, type MarkdownConfig } from '@lezer/markdown'
 import katex from 'katex'
@@ -123,10 +124,7 @@ function renderInline(parent:HTMLElement, source:string, node:SyntaxNode, defini
 
 function renderTable(root:HTMLElement, source:string, definitions:Definitions) {
   const lines=source.split('\n')
-  const alignment=tableCells(lines[1]).map(({text:value})=>{
-    const s=value.trim()
-    return s.endsWith(':') ? (s.startsWith(':') ? 'center' : 'right') : 'left'
-  })
+  const alignment=tableAlignment(lines[1])
   const table=document.createElement('table')
   root.append(table)
   // Lezer omits empty cells. Match by source offset rather than column,
@@ -159,6 +157,24 @@ function renderTable(root:HTMLElement, source:string, definitions:Definitions) {
 type PreviewKind='Image'|'Table'|'InlineMath'|'DisplayMath'|'Point'
 type Span={from:number;to:number}
 type ImageReader=LinkActions['readImage']
+
+// A separate zero-length widget leaves the source, cursor and undo stack
+// entirely in CodeMirror while a display formula is being edited.
+export class MathResult extends WidgetType {
+  constructor(readonly text:string){super()}
+  eq(other:MathResult){return other.text===this.text}
+  toDOM(){
+    const el=document.createElement('div')
+    el.className='mc-displaymath mc-math-result'
+    el.setAttribute('aria-label','公式预览')
+    formula(el,this.text,true)
+    if(el.classList.contains('mc-invalid')){
+      el.textContent='公式尚未完整，暂时无法预览'
+      el.removeAttribute('title')
+    }
+    return el
+  }
+}
 
 class Preview extends WidgetType {
   constructor(readonly kind:PreviewKind,readonly raw:string,readonly read:ImageReader,
@@ -271,6 +287,9 @@ function decorate(state:EditorState, span:Span, read:ImageReader) {
   const {doc,selection}=state
   const definitions=state.field(structureState).definitions
   const ranges:Range<Decoration>[]=[]
+  const cells:Range<Decoration>[]=[]
+  const tables:Range<BlockWrapper>[]=[]
+  const boundaries:Range<Decoration>[]=[]
   const active=(from:number,to:number)=>!state.readOnly && selection.ranges.some(r=>r.from<=to && r.to>=from)
   function hide(from:number,to:number) {
     if (to>from) ranges.push(Decoration.replace({}).range(from,to))
@@ -286,6 +305,7 @@ function decorate(state:EditorState, span:Span, read:ImageReader) {
     const widget=new Preview(kind,doc.sliceString(from,to),read,value,kind==='Table'?definitions:undefined)
     ranges.push(Decoration.replace({widget,block}).range(from,to))
   }
+  let tableEnd=-1
   syntaxTree(state).iterate({
     ...span,
     enter(ref) {
@@ -297,8 +317,38 @@ function decorate(state:EditorState, span:Span, read:ImageReader) {
         else mark(row.from,row.to,'mc-boundary-source')
         return false
       }
+      if (name==='Table' && !state.readOnly && ref.node.parent?.name==='Document') {
+        tableEnd=to
+        editableTable(state,ref.node,span,ranges,cells,tables)
+        return
+      }
+      const inCell=from<tableEnd
+      if (inCell && name==='HTMLTag' && /^<br\s*\/?>$/i.test(doc.sliceString(from,to))) {
+        ranges.push(cellBreak.range(from,to))
+        boundaries.push(boundary.range(from,to))
+        return false
+      }
+      if (inCell && name==='Escape' && (selection.main.empty||!active(from,to))) {
+        hide(from,from+1)
+        boundaries.push(boundary.range(from,to))
+      }
       if (name==='Table' || name==='DisplayMath' || name==='InlineMath' || name==='Image') {
-        if (active(from,to)) return false
+        const editing=inCell
+          ? selection.ranges.some(r=>r.from<to&&r.to>from&&(r.from>from||r.to<to))
+          : active(from,to)
+        if (editing) {
+          if (name==='DisplayMath' && !inCell) {
+            const first=doc.lineAt(from),last=doc.lineAt(to)
+            if (!doc.sliceString(first.from,from).trim()&&!doc.sliceString(to,last.to).trim()){
+              const text=doc.sliceString(from+2,to-2).trim()
+              if(text)ranges.push(Decoration.widget({block:true,side:1,widget:new MathResult(text)}).range(last.to))
+              for(let n=Math.max(first.number,doc.lineAt(span.from).number);n<=Math.min(last.number,doc.lineAt(span.to).number);n++){
+                line(doc.line(n).from,'mc-math-source')
+              }
+            }
+          }
+          return false
+        }
         if (name==='Image') {
           const url=linkURL(ref.node,(a,b)=>doc.sliceString(a,b),definitions)
           if (url && !/^(?:[a-z][a-z0-9+.-]*:|[\\/])/i.test(url)) preview(name,from,to,url)
@@ -364,13 +414,13 @@ function decorate(state:EditorState, span:Span, read:ImageReader) {
   // Include the terminating LF so CodeMirror can reconstruct whitespace
   // from the editable DOM after multiline input. The next line, even if
   // empty, must remain outside the widget. Delete both LFs as a unit.
-  const boundaries: Range<Decoration>[] = []
   const spacing = state.facet(paragraphSpacing)
   for (const gap of paragraphGaps(state, doc.lineAt(span.from).number, doc.lineAt(span.to).number)) {
     ranges.push(spacing.range(gap.from, gap.to+1))
     boundaries.push(boundary.range(gap.from - 1, gap.to + 1))
   }
-  return { decorations:Decoration.set(ranges, true), boundaries:Decoration.set(boundaries) }
+  return { decorations:Decoration.set(ranges, true), boundaries:Decoration.set(boundaries,true),
+    cells:Decoration.set(cells,true),tables:BlockWrapper.set(tables,true) }
 }
 
 export class ParagraphSpace extends WidgetType {
@@ -428,13 +478,14 @@ function* paragraphGaps(state:EditorState, first:number, last:number) {
   }
 }
 
-// Direct programmatic jumps and a switch from source mode don't go through
-// CodeMirror's motion commands. Keep a cursor out of the spacer in those cases.
+// Programmatic jumps and mode changes bypass CodeMirror's motion commands.
+// Keep the caret out of paragraph gaps and hidden table syntax.
 export function liveCursor(state:EditorState) {
   const {head,empty} = state.selection.main
   if (!empty || state.selection.ranges.length!==1) return
   const n = state.doc.lineAt(head).number
   for (const gap of paragraphGaps(state,n,n)) return {anchor:gap.to+1}
+  return tableCursor(state)
 }
 
 // Multiline replacements must be supplied directly by a state field, not a
@@ -501,6 +552,8 @@ export function liveMarkdown(actions:LinkActions):Extension {
     },
     provide: f => [
       EditorView.decorations.from(f, value => value.decorations),
+      EditorView.outerDecorations.from(f, value => value.cells),
+      EditorView.blockWrappers.from(f, value => value.tables),
       EditorView.atomicRanges.of(view => view.state.field(f).boundaries),
     ],
   })
@@ -525,6 +578,6 @@ export function liveMarkdown(actions:LinkActions):Extension {
     const selection = liveCursor(tr.state)
     return selection ? [tr,{selection,sequential:true}] : tr
   })
-  return [typingLine, field, viewport, navigation, cursor, paragraphKeys,
+  return [typingLine, field, viewport, navigation, cursor, cellInput, paragraphKeys,
     EditorView.editorAttributes.of({ class: 'cm-live' })]
 }

@@ -70,6 +70,42 @@ fn object(dir: &Path, spec: &str) -> String {
 }
 
 #[test]
+fn article_decorations_exclude_assets_and_do_not_stage_or_init() {
+    let tmp = TempDir::new().unwrap();
+    assert!(article_changes(tmp.path()).unwrap().is_empty());
+    assert!(!tmp.path().join(".git").exists());
+    let dir = tmp.path().join("library");
+    new_repo(&dir);
+    fs::write(dir.join("正文.md"), "原文").unwrap();
+    commit(&dir, &["正文.md"], false).unwrap();
+    for folder in ["正文.assets", ".mycloud"] {
+        fs::create_dir(dir.join(folder)).unwrap();
+        fs::write(dir.join(folder).join("说明.md"), "不计入正文").unwrap();
+    }
+    fs::write(dir.join("正文.assets/图片.png"), "data").unwrap();
+    assert!(article_changes(&dir).unwrap().is_empty());
+    fs::write(dir.join("正文.md"), "已保存").unwrap();
+    fs::write(dir.join("新建.MD"), "新").unwrap();
+    let changes = article_changes(&dir).unwrap();
+    assert_eq!(changes.len(), 2);
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.path == "正文.md" && c.code == ".M")
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.path == "新建.MD" && c.code == "??")
+    );
+    assert!(
+        git(&dir, &["diff", "--cached", "--name-only"])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn uses_only_explicit_root_and_checked_literal_paths() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("新 知识库");

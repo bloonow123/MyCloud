@@ -26,6 +26,39 @@ fn fixture() -> (tempfile::TempDir, Arc<Workspace>, mpsc::Receiver<Refresh>) {
     (dir, ws, rx)
 }
 #[test]
+fn local_links_distinguish_folders_articles_and_non_articles() {
+    let (dir, ws, _) = fixture();
+    fs::create_dir(dir.path().join("参考 A")).unwrap();
+    let c = ws.scan(None).unwrap();
+    for (url, expected) in [
+        ("../参考%20a/", "参考 A"),
+        ("../参考%20A", "参考 A"),
+        ("./", "数学"),
+        ("../", ""),
+    ] {
+        let target = query::follow(&c, ARTICLE, url).unwrap();
+        assert_eq!(
+            serde_json::to_value(target).unwrap(),
+            serde_json::json!({"folder":expected})
+        );
+    }
+    let article = query::follow(&c, ARTICLE, "概念.md#mycloud:定义").unwrap();
+    assert_eq!(serde_json::to_value(article).unwrap()["path"], TARGET);
+    for (url, message) in [
+        ("../不存在/", "目录"),
+        ("不存在.md", "文章不存在"),
+        ("../无关.txt", "不支持"),
+        ("../.mycloud/", "目录"),
+        ("概念.assets/", "目录"),
+        ("../../越界/", "不是库内"),
+        ("../数学/#章节", "目录链接"),
+    ] {
+        let error = query::follow(&c, ARTICLE, url).err().unwrap();
+        assert!(error.contains(message), "{url}: {error}");
+    }
+}
+
+#[test]
 fn saved_queries_are_literal_but_graph_only_uses_semantic_links() {
     let (dir, ws, _) = fixture();
     assert_eq!(ws.listing().entries.len(), 3);

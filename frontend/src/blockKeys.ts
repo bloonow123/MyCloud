@@ -2,6 +2,7 @@ import { Prec, type ChangeSpec } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
 import { isolateHistory } from '@codemirror/commands'
 import { syntaxTree } from '@codemirror/language'
+import { rowBlock, tableCells, tableEdge } from './table'
 
 function paragraphEdit(view:EditorView, changes:ChangeSpec, anchor:number) {
   const tr = view.state.update({
@@ -27,20 +28,6 @@ function leaveBlock(view:EditorView, end:number, from=end) {
 
 const headingPrefix = /^ {0,3}#{1,6}[ \t]+/
 
-// Empty cells aren't emitted as syntax nodes. Keep their source offsets
-// and padding so a click, Enter and Tab all agree on the same columns.
-export function tableCells(line:string) {
-  const row=line.trim()
-  let pos=line.length-line.trimStart().length+Number(row.startsWith('|'))
-  return row.replace(/^\||(?<!\\)\|$/g,'').split(/(?<!\\)\|/).map(raw=>{
-    const text=raw.trim()
-    const from=pos+(text ? raw.length-raw.trimStart().length : Math.floor(raw.length/2))
-    const end=pos+raw.length
-    pos=end+1
-    return {from,end,text}
-  })
-}
-
 function tableKey(view:EditorView, key:'Enter'|'Tab'|'BackTab'|'newRow'|'break') {
   const {state}=view
   const {doc,selection}=state
@@ -48,10 +35,8 @@ function tableKey(view:EditorView, key:'Enter'|'Tab'|'BackTab'|'newRow'|'break')
   if (state.readOnly || view.compositionStarted || selection.ranges.length!==1) return false
   const row=doc.lineAt(head)
   if (from<row.from || to>row.to) return false
-  const tree=syntaxTree(state)
-  if (row.to>tree.length) return false
-  let node=tree.resolve(row.from+row.text.trimEnd().length,-1)
-  while (node.parent && node.parent.name!=='Document') node=node.parent
+  const node=rowBlock(state,row)
+  if(!node)return false
   if (node.name==='Paragraph' && key==='Enter' && empty && head===row.to &&
       /^\s*\|.*(?<!\\)\|\s*$/.test(row.text) && node.from>=row.from) {
     const cells=tableCells(row.text)
@@ -97,7 +82,7 @@ function tableKey(view:EditorView, key:'Enter'|'Tab'|'BackTab'|'newRow'|'break')
     return paragraphEdit(view,{from:at,insert:'\n|'+'  |'.repeat(width)},at+3)
   }
   if (target>bottom) {
-    if (node.to>=tree.length && tree.length<doc.length) return false
+    if (node.to>=syntaxTree(state).length && node.to<doc.length) return false
     // Never land before the syntax marker of a following heading or list.
     if (node.nextSibling && node.nextSibling.name!=='Paragraph') return leaveBlock(view,row.to)
     const after=doc.sliceString(row.to,row.to+2)
@@ -206,5 +191,8 @@ export const paragraphKeys=Prec.highest(keymap.of([
   {key:'Mod-Enter',run:view=>tableKey(view,'newRow') || newParagraph(view,true)},
   {key:'Shift-Enter',run:view=>tableKey(view,'break')},
   {key:'Tab',run:view=>tableKey(view,'Tab'),shift:view=>tableKey(view,'BackTab')},
-  {key:'Backspace',run:demoteHeading},
+  {key:'ArrowLeft',run:view=>tableEdge(view,false)},
+  {key:'ArrowRight',run:view=>tableEdge(view,true)},
+  {key:'Backspace',run:view=>tableEdge(view,false,true)||demoteHeading(view)},
+  {key:'Delete',run:view=>tableEdge(view,true,true)},
 ]))

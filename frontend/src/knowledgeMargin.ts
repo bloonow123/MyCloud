@@ -1,6 +1,6 @@
 import type { EditorState } from '@codemirror/state'
 import { BlockType, gutter, GutterMarker, ViewPlugin, type BlockInfo, type EditorView, type ViewUpdate } from '@codemirror/view'
-import { ParagraphSpace } from './live'
+import { MathResult, ParagraphSpace } from './live'
 import { structureState } from './editorStructure'
 
 class LineLabel extends GutterMarker {
@@ -38,7 +38,7 @@ function label(state:EditorState, block:BlockInfo, gap=false) {
 const margin=gutter({
   class:'cm-lineNumbers mc-knowledge-margin',
   lineMarker:(view,block)=>label(view.state,block),
-  widgetMarker:(view,widget,block)=>label(view.state,block,widget instanceof ParagraphSpace),
+  widgetMarker:(view,widget,block)=>label(view.state,block,widget instanceof ParagraphSpace||widget instanceof MathResult),
   lineMarkerChange:update=>update.startState.field(structureState)!==update.state.field(structureState),
 })
 

@@ -3,6 +3,12 @@ use percent_encoding::{percent_decode_str, percent_encode_byte};
 /// Resolve an already Markdown-unescaped URL against an article, not against
 /// the process directory. Never treat a URL authority or a drive as a filename.
 pub fn resolve(path: &str, url: &str) -> Option<(String, Option<String>)> {
+    // Only navigation has a use for the library root. It is not a file
+    // destination for rewriting, indexing or reading images.
+    resolve_navigation(path, url).filter(|(target, _)| !target.is_empty())
+}
+
+pub(crate) fn resolve_navigation(path: &str, url: &str) -> Option<(String, Option<String>)> {
     let (local, fragment) = match url.split_once('#') {
         Some((local, suffix)) => (
             local,
@@ -33,7 +39,7 @@ pub fn resolve(path: &str, url: &str) -> Option<(String, Option<String>)> {
             name => components.push(name),
         }
     }
-    (!components.is_empty()).then(|| (components.join("/"), fragment))
+    Some((components.join("/"), fragment))
 }
 
 // Keep readable Unicode names, while ensuring that Markdown punctuation,

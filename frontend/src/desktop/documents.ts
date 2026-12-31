@@ -20,7 +20,7 @@ function imageData(file:File){
 }
 
 export function useDocuments(host:Ref<HTMLElement|undefined>, library:Ref<Library|undefined>, typography:Ref<Typography>,
-  warn:(message:string)=>void, pick:()=>void, navigate:(target:Place)=>void){
+  warn:(message:string)=>void, pick:()=>void, navigate:(target:Place)=>void, reveal:(folder:string)=>void){
   const tabs=shallowReactive<Tab[]>([])
   const active=shallowRef<Tab>()
   const dirty=computed(()=>tabs.filter(t=>t.dirty))
@@ -65,7 +65,7 @@ export function useDocuments(host:Ref<HTMLElement|undefined>, library:Ref<Librar
       path,version:disk.version,editor:undefined!,dirty:false,writing:false,mode:'live',other:'',error:'',
       headings:[],points:[],line:1,column:1,selected:false,
     })
-    const locate=(url:string)=>call<Location>(session,'locate',{path:tab.path,url})
+    const locate=(url:string)=>call<Location|{folder:string}>(session,'locate',{path:tab.path,url})
     tab.editor=createEditor(host.value!,{
       text:disk.text,path:()=>tab.path,library:session,gap:typography.value.paragraphGap,
       changed(view,textChanged){
@@ -76,7 +76,10 @@ export function useDocuments(host:Ref<HTMLElement|undefined>, library:Ref<Librar
       },
       modeChanged:mode=>tab.mode=mode,
       structure(headings,points){tab.headings=headings;tab.points=points},
-      preview:async url=>(await locate(url)).excerpt,
+      preview:async url=>{
+        const target=await locate(url)
+        return 'folder' in target?'':target.excerpt
+      },
       openLink:async url=>{
         try{
           if(/^https?:\/\//i.test(url)){
@@ -85,7 +88,9 @@ export function useDocuments(host:Ref<HTMLElement|undefined>, library:Ref<Librar
           }
           const origin=tab.path
           const target=await locate(url)
-          if(active.value===tab&&tab.path===origin)navigate(target)
+          if(active.value!==tab||tab.path!==origin||library.value?.session!==session)return
+          if('folder' in target)reveal(target.folder)
+          else navigate(target)
         }catch(e){warn(errorMessage(e))}
       },
       readImage:url=>call<string>(session,'read_image',{path:tab.path,url}),

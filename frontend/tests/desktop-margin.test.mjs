@@ -51,8 +51,10 @@ test('nested point ranges and wrapped source numbers align with text, tables and
 
 
   await p.evaluate(()=>window.note.jump(17))
-  await number(18).waitFor()
-  assert.equal(await number(18).getAttribute('title'),'数据')
+  // The alignment rule is hidden; the next editable row keeps its source number.
+  await number(19).waitFor()
+  assert.equal(await number(18).isVisible(),false)
+  assert.equal(await number(19).getAttribute('title'),'数据')
   await p.evaluate(()=>window.note.jump(9))
   await click('源码')
   await margin.waitFor({state:'hidden'})

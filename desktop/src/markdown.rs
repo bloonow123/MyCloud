@@ -4,6 +4,7 @@
 mod paths;
 mod rewrite;
 
+pub(crate) use paths::resolve_navigation;
 pub use paths::{relative, resolve};
 pub use rewrite::{relocate, repair};
 

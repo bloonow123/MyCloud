@@ -21,7 +21,8 @@ test('desktop: editing a long note preserves the other tab’s position and unto
   await p.locator('.mc-image img').waitFor()
   await p.locator('.mc-displaymath .katex').waitFor()
   await p.locator('.mc-table td').first().click()
-  assert.match(await content(p).innerText(),/[|] 十进制整数 /)
+  assert.equal(await p.locator('.mc-cell-active').innerText(),'甲')
+  assert.doesNotMatch(await content(p).innerText(),/[|] 十进制整数 /)
   await p.locator('.mc-displaymath').click()
   assert.match(await content(p).innerText(),/\\Delta = /)
   await p.locator('.mc-table').waitFor()
@@ -436,6 +437,47 @@ test('desktop live Enter preserves code and math lines, Ctrl+Enter leaves the fe
   }
 })
 
+test('display math previews each edit below the source; unfinished input remains editable',async t=>{
+  const doc='序言\n\n$$\nx+1\n$$\n\n正文 $x+1$'
+  const {p,click,notes}=await writing(t,{text:doc})
+  await p.locator('.mc-displaymath').click()
+  const result=p.locator('.mc-math-result')
+  const source=content(p).locator('.mc-math-source').nth(1)
+  await result.locator('.katex').waitFor()
+  assert.ok((await source.boundingBox()).y<(await result.boundingBox()).y)
+  await p.keyboard.press('End')
+  await p.keyboard.insertText('+\\frac{2}')
+  assert.match(await result.innerText(),/暂时无法预览/)
+  await p.keyboard.insertText('{3}')
+  assert.equal(await result.locator('annotation').textContent(),'x+1+\\frac{2}{3}')
+  await saveCurrent(p)
+  assert.equal(notes.a.text,doc.replace('x+1','x+1+\\frac{2}{3}'))
+  await p.locator('.mc-inlinemath').click()
+  assert.equal(await result.count(),0)
+  assert.equal(await p.locator('.mc-inlinemath').count(),0)
+  assert.equal(await p.locator('.mc-displaymath .katex').count(),1)
+  await click('阅读')
+  assert.equal(await p.locator('.mc-inlinemath .katex').count(),1)
+  await click('源码')
+  assert.equal(await p.locator('.katex').count(),0)
+})
+
+test('a table at the start of the note accepts the first keystroke inside the first cell',async t=>{
+  const doc='| 名称 | 数值 |\n| --- | --- |\n| 甲 | 1 |'
+  const {p,notes}=await writing(t,{text:doc})
+  await p.keyboard.insertText('项目')
+  assert.equal(await p.locator('.mc-grid th').first().innerText(),'项目名称')
+  await p.keyboard.press('Control+z')
+  assert.equal(await p.evaluate(()=>window.note.text()),doc)
+  // External reload preserves the old source column. Reproduce an empty
+  // note replaced by a table while the caret is still at column zero.
+  await p.evaluate(()=>window.note.reload(''))
+  await p.evaluate(text=>window.note.reload(text),'||值|\n|---|---|\n|甲|1|')
+  await p.keyboard.insertText('名称')
+  await saveCurrent(p)
+  assert.equal(notes.a.text,'|名称|值|\n|---|---|\n|甲|1|')
+})
+
 test('live table: Enter moves down, Ctrl+Enter inserts below, Tab wraps and Shift+Enter stays in the cell',async t=>{
   const table='| A | B |\n| --- | --- |\n| a\\|b | c |\n| d | e |'
   const {p,notes}=await writing(t,{text:table+'\n\n下文'})
@@ -466,7 +508,7 @@ test('live table: Enter moves down, Ctrl+Enter inserts below, Tab wraps and Shif
   await p.keyboard.insertText('接')
   await saveCurrent(p)
   assert.equal(notes.a.text,table.replace('| d', '| 新<br />行 |  |\n| d')+'\n| 末 |  |\n\n接下文')
-  assert.equal(await p.locator('table td').filter({hasText:'新'}).locator('br').count(),1)
+  assert.equal(await p.locator('.mc-table td').filter({hasText:'新'}).locator('br').count(),1)
 })
 
 test('live table: a soft break preserves the selected value and leaving protects a following heading',async t=>{
@@ -610,10 +652,73 @@ test('tables combine multiple formulas, escaped separators, emphasis, ordinary l
   assert.equal(await cells.nth(2).innerText(),'a|b 链接')
   await cells.nth(2).getByText('链接').click({modifiers:['Control']})
   assert.deepEqual(await p.evaluate(()=>window.urls),['跳转.md'])
-  await cells.nth(1).click()
-  assert.equal(await p.evaluate(()=>window.note.view.state.selection.main.head),doc.indexOf('**当'))
+  await cells.nth(1).click({position:{x:244,y:16}})
+  assert.equal(await cells.nth(1).locator('.katex').count(),2)
+  await cells.nth(1).locator('.mc-inlinemath').nth(1).click()
+  assert.equal(await p.evaluate(()=>window.note.view.state.selection.main.head),doc.indexOf('$x^2$')+1)
+  assert.equal(await cells.nth(1).locator('.katex').count(),1)
+  assert.match(await cells.nth(1).innerText(),/\$x\^2\$/)
+  await p.keyboard.insertText('2')
+  assert.equal(await p.evaluate(()=>window.note.text()),doc.replace('$x^2$','$2x^2$'))
+  await cells.first().click()
+  assert.equal(await cells.nth(1).locator('.katex').count(),2)
   await p.keyboard.insertText('前缀')
-  assert.equal(await p.evaluate(()=>window.note.text()),doc.replace('**当','前缀**当'))
+  assert.equal(await p.evaluate(()=>window.note.text()),doc.replace('$x^2$','$2x^2$').replace('|  |','| 前缀 |'))
+})
+
+test('live cells keep Chinese composition, spaces, undo and source boundaries in one document',async t=>{
+  const doc='引言\n\n| 名称 | 公式 |\n| --- | --- |\n|  | $x$ |\n\n下一段'
+  const {p,click,notes}=await writing(t,{text:doc})
+  const cell=p.locator('.mc-grid td').first()
+  await cell.click()
+  await p.keyboard.press('Backspace')
+  await p.keyboard.press('Delete')
+  assert.equal(await p.evaluate(()=>window.note.text()),doc)
+  const ime=await p.context().newCDPSession(p)
+  for(const text of ['ce','ceshi']){
+    await ime.send('Input.imeSetComposition',{text,selectionStart:text.length,selectionEnd:text.length})
+  }
+  await ime.send('Input.insertText',{text:'测试'})
+  await ime.detach()
+  await p.keyboard.press('Control+z')
+  assert.equal(await p.evaluate(()=>window.note.text()),doc)
+  await p.keyboard.press('Control+Shift+z')
+  await p.keyboard.type(' A B')
+  await p.keyboard.press('ArrowRight')
+  assert.equal(await p.locator('.mc-cell-active').getAttribute('data-col'),'1')
+  assert.equal(await p.locator('.mc-grid td .katex').count(),1)
+  await saveCurrent(p)
+  assert.equal(notes.a.text,doc.replace('|  |','| 测试 A B |'))
+  await click('源码')
+  assert.equal(await p.locator('.mc-grid').count(),0)
+  assert.match(await content(p).innerText(),/\| 测试 A B \| \$x\$ \|/)
+  await click('阅读')
+  await p.locator('.reading table td').first().click()
+  assert.equal(await p.locator('.mc-cell-active').count(),0)
+  assert.equal(await p.evaluate(()=>window.note.text()),notes.a.text)
+})
+
+test('single-cell paste escapes pipes and breaks, preserves other cells and round-trips through undo',async t=>{
+  const doc='| A | B |\r\n| --- | --- |\r\n|  | 原文 |\r\n\r\n结尾'
+  const {p,notes}=await writing(t,{text:doc})
+  const cell=p.locator('.mc-cell').nth(2)
+  await cell.click()
+  await p.evaluate(()=>{
+    const data=new DataTransfer()
+    data.setData('text/plain','a|b\\|c\r\n续')
+    window.note.view.contentDOM.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:data}))
+  })
+  const expected=doc.replace('|  |','| a\\|b\\|c<br />续 |')
+  assert.equal(await p.evaluate(()=>window.note.text()),expected)
+  assert.equal(await cell.innerText(),'a|b|c\n续')
+  await p.keyboard.press('Control+z')
+  assert.equal(await p.evaluate(()=>window.note.text()),doc)
+  await p.keyboard.press('Control+Shift+z')
+  await p.keyboard.press('Backspace')
+  await p.keyboard.press('Backspace')
+  await saveCurrent(p)
+  assert.equal(notes.a.text,expected.replace('<br />续',''))
+  assert.equal(await p.locator('.mc-grid td').count(),2)
 })
 
 test('links use visible aliases, decoded destinations and hover previews; examples remain source',async t=>{

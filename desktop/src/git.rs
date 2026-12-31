@@ -333,7 +333,7 @@ fn deletion_matches_disk(root: &Path, path: &str, code: &str) -> bool {
         || matches!(root.join(path).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
-fn status(root: &Path) -> Result<GitState> {
+fn worktree_status(root: &Path) -> Result<GitState> {
     let mut state = GitState::default();
     if !root
         .join(".git")
@@ -380,6 +380,25 @@ fn status(root: &Path) -> Result<GitState> {
         &[],
     )?;
     parse_status(&text, &mut state)?;
+    Ok(state)
+}
+
+// Decorations use only the local worktree. Do not query remotes or compute
+// commit eligibility on every refresh. Attachments are not article edits.
+pub fn article_changes(root: &Path) -> Result<Vec<Change>> {
+    use mycloud::files;
+    let mut changes = worktree_status(root)?.changes;
+    changes.retain(|change| {
+        files::is_article(&change.path) && !change.path.split('/').any(files::hidden_dir)
+    });
+    Ok(changes)
+}
+
+fn status(root: &Path) -> Result<GitState> {
+    let mut state = worktree_status(root)?;
+    if !state.initialized {
+        return Ok(state);
+    }
     for change in &mut state.changes {
         change.selectable &= deletion_matches_disk(root, &change.path, &change.code);
     }

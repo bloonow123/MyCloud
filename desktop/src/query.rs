@@ -149,6 +149,37 @@ pub fn points(c: &Catalog) -> Result<Vec<Point>> {
     Ok(points)
 }
 #[derive(Serialize)]
+#[serde(untagged)]
+pub enum Destination {
+    Folder { folder: String },
+    Article(Location),
+}
+
+pub fn follow(c: &Catalog, source: &str, url: &str) -> Result<Destination> {
+    let (path, fragment) = markdown::resolve_navigation(source, url).ok_or("不是库内链接")?;
+    let actual = c.actual(&path);
+    // Only directories already discovered by the library are navigable.
+    // Never send a local link to the OS or guess an index article.
+    if actual.is_empty()
+        || (!c.notes.contains_key(actual) && c.entries.iter().any(|e| e.dir && e.path == actual))
+    {
+        if fragment.is_some_and(|s| !s.is_empty()) {
+            return Err("目录链接不支持章节或知识点定位".into());
+        }
+        return Ok(Destination::Folder {
+            folder: actual.into(),
+        });
+    }
+    if url.split(['?', '#']).next().unwrap().ends_with(['/', '\\']) {
+        return Err("未在知识库中找到该目录".into());
+    }
+    if !files::is_article(actual) {
+        return Err("未找到对应目录，或暂不支持打开此类型的文件".into());
+    }
+    locate(c, actual, fragment.as_deref()).map(Destination::Article)
+}
+
+#[derive(Serialize)]
 pub struct Location {
     path: String,
     line: usize,
@@ -163,7 +194,15 @@ fn heading_line(doc: &Note, fragment: &str) -> Option<usize> {
         .map(|h| h.line)
 }
 pub fn locate(c: &Catalog, path: &str, fragment: Option<&str>) -> Result<Location> {
-    let doc = c.note(path).ok_or("文章不存在或尚未完成索引")?;
+    let doc = c.note(path).ok_or_else(|| {
+        if c.generation == 0 {
+            "正在索引，请稍后再试"
+        } else if c.names.contains_key(&path.to_lowercase()) {
+            "目标文章暂时无法读取，请检查文件后刷新"
+        } else {
+            "目标文章不存在"
+        }
+    })?;
     let (line, start, end) = match fragment.filter(|s| !s.is_empty()) {
         Some(f) if f.starts_with("mycloud:") => {
             let p = doc

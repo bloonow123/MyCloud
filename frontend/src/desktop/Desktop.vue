@@ -13,6 +13,7 @@ import {loadTypography,typographyStyle} from './typography'
 import TypographyDialog from './TypographyDialog.vue'
 import LibraryPicker from './LibraryPicker.vue'
 import FileTree,{type FileAction} from './FileTree.vue'
+import SidebarPane from './SidebarPane.vue'
 import EditorTools from './EditorTools.vue'
 import GitDialog from './GitDialog.vue'
 import SearchDialog,{type SearchKind} from './SearchDialog.vue'
@@ -47,7 +48,7 @@ function warn(msg:string){
   timer=window.setTimeout(()=>message.value='',4500)
 }
 const {tabs,active,dirty,saving,opening,conflict,open,focus,remove,clear,measure,compare,reconcile,save,saveAll,resolveConflict}
-  =useDocuments(host,library,settings,warn,()=>find('article'),go)
+  =useDocuments(host,library,settings,warn,()=>find('article'),go,reveal)
 const dirtyIds=computed(()=>new Set(dirty.value.map(t=>t.path)))
 const currentHeading=computed(()=>active.value?.headings.filter(h=>h.line<=active.value!.line).at(-1)?.line)
 const blocked=computed(()=>selecting.value||saving.value||processing.value||opening.value)
@@ -377,7 +378,7 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
     <Knowledge v-if="library&&mountedMap" v-show="mapOpen&&!picker" :key="library.session" :visible="mapOpen&&!picker"
       :library="library" :points="points" :refresh-key="refreshKey" @back="back" @open="go"
       @search="find($event?'full':'quick')" @warn="warn"/>
-    <aside v-if="library" v-show="!picker&&!mapOpen&&sidebar&&!settingsOpen">
+    <SidebarPane v-if="library" v-show="!picker&&!mapOpen&&sidebar&&!settingsOpen">
       <div class="brand">
         <button class="about" title="关于 MyCloud" aria-label="关于 MyCloud" @click="aboutOpen=true">
           <img src="./cloud.svg" alt="">MyCloud<Info/>
@@ -389,11 +390,11 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
         <button class="icon" title="全文搜索 (Ctrl+Shift+F)" aria-label="全文搜索" @click="find('full')"><TextSearch/></button>
       </div>
       <button class="entry islands" @click="showMap">知识云图<ArrowUpRight/></button>
-      <FileTree ref="tree" :key="library.session" :entries="library.entries" :active="active?.path" :name="library.name"
+      <FileTree ref="tree" :key="library.session" :session="library.session" :entries="library.entries" :active="active?.path" :name="library.name"
         :dirty="dirtyIds" @open="previous=undefined;open({path:$event})" @action="fileAction"/>
       <template v-if="active?.headings.length">
         <button class="outline-toggle" :aria-expanded="outlineOpen" @click="outlineOpen=!outlineOpen">
-          本篇大纲<ChevronDown v-if="outlineOpen"/><ChevronRight v-else/>
+          <ChevronDown v-if="outlineOpen"/><ChevronRight v-else/>本篇大纲
         </button>
         <div v-show="outlineOpen" class="outline">
           <button v-for="h in active.headings" :key="h.line" :style="{paddingLeft:(h.level*11)+'px'}"
@@ -402,7 +403,7 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
       </template>
       <template v-if="active?.points.length">
         <button class="outline-toggle" :aria-expanded="pointsOpen" @click="pointsOpen=!pointsOpen">
-          本篇知识点<ChevronDown v-if="pointsOpen"/><ChevronRight v-else/>
+          <ChevronDown v-if="pointsOpen"/><ChevronRight v-else/>本篇知识点
         </button>
         <div v-show="pointsOpen" class="outline page-points">
           <button v-for="p in active.points" :key="p.line" :class="{here:p.line<=active.line&&active.line<=p.endLine}"
@@ -418,7 +419,7 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
       </div>
       <button class="device" @click="showGit=true"><GitBranch/><span>Git 版本管理</span></button>
       <button class="device" :title="library.name" :disabled="blocked" @click="askClose('switch')"><HardDrive/><span>{{library.name}}</span>切换知识库</button>
-    </aside>
+    </SidebarPane>
     <main v-show="!picker&&!mapOpen">
       <header>
         <button v-if="!sidebar" class="icon" aria-label="展开侧栏" @click="sidebar=true"><PanelLeft/></button>
@@ -503,7 +504,7 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
     <LinksDialog v-if="links&&library" :library="library" :points="points" :path="links==='backlinks'?active?.path:undefined" :execute="execute"
       @close="links=undefined;closeModal()" @open="go"/>
     <GitDialog v-if="showGit&&library" :session="library.session" :dirty-count="dirty.length" :save-all="saveAll"
-      @changed="refresh(true)" @close="showGit=false;closeModal()"/>
+      @changed="refresh(true)" @close="showGit=false;tree?.refreshGit();closeModal()"/>
     <AboutDialog v-if="aboutOpen" @close="aboutOpen=false;closeModal()"/>
     <TypographyDialog v-if="settingsOpen" v-model="settings" :source="active?.mode==='raw'" :paper="active?.editor.view.contentDOM"
       @close="settingsOpen=false;closeModal()"/>
@@ -551,10 +552,6 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
 <style scoped>
 .desktop { background:var(--mc-paper); color:var(--ink); --settings-width:clamp(300px,26vw,348px) }
 .desktop.configuring { padding-left:var(--settings-width) }
-.desktop aside {
-  position:static; width:clamp(220px,19.2vw,264px);
-  padding-bottom:7px; font-size:13px; overflow-y:auto;
-}
 .brand { height:64px; padding:0 3px; margin:0; gap:8px }
 .brand img { width:33px; height:33px }
 .brand .icon { margin-left:auto }
@@ -571,20 +568,21 @@ button.islands {
 }
 .islands svg { width:15px; margin-top:1px }
 button.islands:not(:disabled):hover { background-color:#cbe7dc; color:#0d584f; box-shadow:inset 0 0 0 1px #a3cfc1 }
-.desktop aside :deep(.tree-heading),.outline-toggle {
-  font-size:12px; font-weight:600; height:31px; padding-left:7px; margin:2px 0;
+.side-pane :deep(.tree-heading),.outline-toggle {
+  font-size:12px; font-weight:600; height:27px; padding-left:4px; margin:2px 0; flex:none;
 }
-.desktop aside :deep(nav) { flex:0 1 auto; min-height:65px; max-height:none; margin:0 }
-.desktop aside:has(.outline-toggle[aria-expanded=true]) :deep(nav) { max-height:40vh }
-.desktop aside :deep(.node) { height:32px; color:var(--ink) }
-.desktop aside :deep(.node.current),.tab.chosen {
+.side-pane :deep(nav) { flex:0 1 auto; min-height:54px; max-height:none; margin:0 }
+.side-pane:has(.outline-toggle[aria-expanded=true]) :deep(nav) { max-height:40vh }
+.side-pane :deep(.node) { height:27px; color:var(--ink) }
+.side-pane :deep(.node.current),.tab.chosen {
   background:var(--pale); color:var(--accent); font-weight:600;
 }
-.desktop aside :deep(.node:not(.current):hover) { background:#e3ede7 }
-.desktop aside :deep(.page-link svg) { width:15px; color:var(--muted) }
-.outline-toggle { justify-content:space-between; margin-top:7px }
-.outline { flex:0 1 auto; min-height:29px; max-height:22vh; margin:0 2px 0 10px }
-.outline button { color:var(--muted); border-color:var(--line); height:27px; font-size:12px }
+.side-pane :deep(.node:not(.current):hover) { background:#e3ede7 }
+.side-pane :deep(.page-link svg) { width:15px; color:var(--muted) }
+.outline-toggle { justify-content:flex-start; gap:5px; margin-top:5px }
+.outline-toggle svg { width:15px }
+.outline { flex:0 1 auto; min-height:25px; max-height:22vh; margin:0 2px 0 10px }
+.outline button { color:var(--muted); border-color:var(--line); height:23px; font-size:12px }
 .outline button.here { color:var(--accent); border-color:var(--accent) }
 .page-points button { display:flex; align-items:center; gap:7px; padding:0 7px 0 10px }
 .page-points button i { flex:none; width:8px; height:8px; border-radius:50%; opacity:.8 }
@@ -599,6 +597,11 @@ button.islands:not(:disabled):hover { background-color:#cbe7dc; color:#0d584f; b
 .shelf { display:flex; flex:none }
 .shelf button { padding:0 8px; gap:5px; font-size:13px }
 .shelf .settings { margin-left:auto }
+@container (max-width:214px) {
+  .shelf button { padding-inline:4px }
+  .entry kbd { display:none }
+  .brand { gap:4px }
+}
 .device { justify-content:flex-start; gap:8px; color:var(--muted); flex:none; padding-inline:8px; height:32px }
 .device span { text-align:left; overflow:hidden; text-overflow:ellipsis; flex:1 }
 .device svg,.shelf svg { width:16px }

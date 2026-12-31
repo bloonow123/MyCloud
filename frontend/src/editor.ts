@@ -306,7 +306,7 @@ export function createEditor(parent:HTMLElement, opts:EditorOptions) {
   })
 
   function buildState(doc:Text, selection?:{anchor:number;head?:number}) {
-    return EditorState.create({doc,selection,extensions:[
+    const state=EditorState.create({doc,selection,extensions:[
       translated,digits,history(),source.extensions,language,highlights,structureState,outlineUpdates(opts.structure),
       spacing.of(paragraphSpacing.of(gap)),display.of(presentation(current)),linkNavigation(opts),
       search({top:true}),EditorView.lineWrapping,placeholder('在这里开始书写…'),
@@ -317,6 +317,10 @@ export function createEditor(parent:HTMLElement, opts:EditorOptions) {
       ]),
       updates,
     ]})
+    // Initial selections and reloads bypass the live transaction filter.
+    // A document starting with a table must not accept input before its pipe.
+    const cursor=current==='live' ? liveCursor(state) : undefined
+    return cursor ? state.update({selection:cursor}).state : state
   }
 
   const initial=source.doc

@@ -54,6 +54,15 @@ async function launcher(t,notes,width){
         if(cmd==='plugin:event|listen'){listeners.set(a.event,callbacks.get(a.handler));return a.handler}
         if(cmd.startsWith('plugin:'))return
         if(cmd==='current_library')return active?snapshot():null
+        if(cmd==='article_changes'){
+          window.statusReads=(window.statusReads??0)+1
+          return window.changes??[]
+        }
+        if(cmd==='locate'){
+          if(a.url==='目录/')return {folder:'目录'}
+          if(a.url==='目录/文章.md')return {path:a.url,line:1,version:'v'+disk[a.url],excerpt:disk[a.url]}
+          throw Error('未在知识库中找到该目录')
+        }
         if(cmd==='open_web'){window.externalUrl=a.url;return}
         if(cmd==='select_library'){if(window.cancelPicker)return null;active=true;return snapshot()}
         if(cmd==='list_library'){
@@ -122,6 +131,96 @@ async function manage(p,path,action){
   await p.getByRole('button',{name:'管理：'+path,exact:true}).click()
   await p.locator('.file-actions button').filter({hasText:action}).click()
 }
+
+test('directory links reveal the tree without replacing the active draft',async t=>{
+  const note='# 导航\n\n[目录](目录/)\n\n[正文](目录/文章.md)\n\n末段'
+  const p=await desk(t,{'首页.md':note,'目录/文章.md':'详情'})
+  await open(p,'首页')
+  await content(p).press('Control+End')
+  await type(p,'继续写')
+  const root=p.locator('.tree-heading .root')
+  await root.click()
+  await p.locator('nav').waitFor({state:'hidden'})
+  await p.getByRole('button',{name:'收起侧栏'}).click()
+  await p.locator('.mc-link[data-url="目录/"]').click({modifiers:['Control']})
+  await p.locator('.node.current .page-link[title="目录"]').waitFor()
+  assert.equal(await root.getAttribute('aria-expanded'),'true')
+  assert.equal(await p.locator('.page-link[title="目录"]').getAttribute('aria-expanded'),'true')
+  await p.locator('.page-link[title="目录/文章.md"]').waitFor()
+  assert.match(await content(p).innerText(),/继续写/)
+  assert.equal(await p.locator('.tab').count(),1)
+  assert.equal(await p.evaluate(()=>window.disk['首页.md']),note)
+  await p.getByRole('button',{name:'阅读',exact:true}).click()
+  await root.click()
+  await p.locator('.mc-link[data-url="目录/"]').click()
+  await p.locator('nav').waitFor()
+  await p.locator('.mc-link[data-url="目录/文章.md"]').click()
+  await p.locator('.tab.chosen').filter({hasText:'文章'}).waitFor()
+})
+
+test('sidebar sash persists, clamps to the window, resets and preserves editor state',async t=>{
+  const p=await desk(t,{'首页.md':'# 文档\n\n末段'})
+  await open(p,'首页')
+  await content(p).press('Control+End')
+  await type(p,'草稿')
+  const sash=p.getByRole('separator',{name:'侧栏宽度'})
+  const width=async()=>Math.round((await p.locator('aside').boundingBox()).width)
+  assert.equal((await p.locator('.node').first().boundingBox()).height,27)
+  assert.equal((await p.locator('.outline button').first().boundingBox()).height,23)
+  assert.equal(await p.locator('.outline-toggle').first().evaluate(e=>e.firstChild.nodeName),'svg')
+  const original=await width()
+  const rect=await sash.boundingBox()
+  await p.mouse.move(rect.x+4,rect.y+40)
+  await p.mouse.down()
+  await p.mouse.move(rect.x+104,rect.y+40,{steps:6})
+  await p.mouse.up()
+  assert.equal(await width(),original+100)
+  assert.ok((await p.locator('main').boundingBox()).width>=480)
+  await p.setViewportSize({width:720,height:540})
+  await p.waitForFunction(()=>document.querySelector('aside').offsetWidth<=240)
+  await p.setViewportSize({width:1160,height:760})
+  await p.waitForFunction(w=>document.querySelector('aside').offsetWidth===w,original+100)
+  assert.match(await content(p).innerText(),/草稿/)
+  await content(p).press('Control+s')
+  await status(p,'已保存到本机')
+  await p.reload()
+  await p.getByRole('button',{name:'打开知识库'}).click()
+  await sash.waitFor()
+  assert.equal(await width(),original+100)
+  await sash.dblclick()
+  assert.equal(await width(),original)
+  await sash.press('ArrowLeft')
+  assert.equal(await width(),original-10)
+  await sash.press('Enter')
+  assert.equal(await width(),original)
+})
+
+test('Git decorations are independent of unsaved markers and roll up through folders',async t=>{
+  const p=await desk(t,{'目录/文章.md':'初稿','冲突.md':'x','未跟踪.md':'y','新增.md':'z'})
+  await p.locator('.page-link[title="目录"]').click()
+  await open(p,'文章')
+  const article=p.locator('.node').filter({has:p.locator('[title="目录/文章.md"]')})
+  const root=p.locator('.tree-heading .git-mark')
+  await p.evaluate(()=>{window.changes=[
+    {path:'目录/文章.md',code:'.M'},{path:'冲突.md',code:'UU'},
+    {path:'未跟踪.md',code:'??'},{path:'新增.md',code:'A.'},
+  ];window.dispatchEvent(new Event('focus'))})
+  await article.locator('[data-status=M]').waitFor()
+  assert.equal(await root.innerText(),'●')
+  assert.equal(await p.locator('.node [data-status="●"]').count(),1)
+  for(const symbol of ['!','A','U'])assert.equal(await p.locator('[data-status="'+symbol+'"]').count(),1)
+  const reads=await p.evaluate(()=>window.statusReads)
+  await content(p).press('Control+End')
+  await type(p,'未存')
+  await article.locator('[title="未保存"]').waitFor()
+  assert.equal(await article.locator('.git-mark').innerText(),'M')
+  assert.equal(await p.evaluate(()=>window.statusReads),reads)
+  await p.evaluate(()=>{window.changes=[]})
+  await content(p).press('Control+s')
+  await root.waitFor({state:'detached'})
+  assert.equal(await p.locator('.git-mark').count(),0)
+  assert.equal(await article.locator('[title="未保存"]').count(),0)
+})
 
 test('About: both licenses are available offline before opening any library',async t=>{
   const p=await launcher(t,{},820)

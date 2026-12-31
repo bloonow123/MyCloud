@@ -127,6 +127,12 @@ fn clone_repository(
     state.open(&window, current.as_deref(), &dir).map(Some)
 }
 #[tauri::command(async)]
+fn article_changes(state: State<'_, Desktop>, session: String) -> Result<Vec<git::Change>> {
+    let ws = state.current(&session)?;
+    let _shared = ws.mutations.read().unwrap();
+    git::article_changes(&ws.root)
+}
+#[tauri::command(async)]
 fn git_operation(
     state: State<'_, Desktop>,
     session: String,
@@ -279,14 +285,13 @@ fn locate(
     path: String,
     url: Option<String>,
     point: Option<String>,
-) -> Result<query::Location> {
+) -> Result<query::Destination> {
     let c = state.current(&session)?.snapshot();
-    let (target, fragment) = if let Some(u) = url {
-        markdown::resolve(&path, &u).ok_or("不是库内文章链接")?
-    } else {
-        (path, point.map(|name| format!("mycloud:{name}")))
-    };
-    query::locate(&c, &target, fragment.as_deref())
+    if let Some(url) = url {
+        return query::follow(&c, &path, &url);
+    }
+    let fragment = point.map(|name| format!("mycloud:{name}"));
+    query::locate(&c, &path, fragment.as_deref()).map(query::Destination::Article)
 }
 #[tauri::command]
 fn link_url(path: String, target: String, point: Option<String>) -> String {
@@ -359,6 +364,7 @@ fn main() {
             current_library,
             select_library,
             clone_repository,
+            article_changes,
             git_operation,
             list_library,
             read_article,
