@@ -156,6 +156,28 @@ test('map layout: equally populated domains and subdomains form spaced islands, 
   assert.deepEqual(layoutPoints(points,[],graph),graph)
 })
 
+test('map layout: irregular domains connect through local gaps of at most half their mean projected width',()=>{
+  const dirs=['数据','自然','书籍','工程','历史','艺术','旅行','摄影']
+  const graph=layoutPoints([],dirs.flatMap((dir,i)=>[dir,
+    ...Array.from({length:[13,11,10,8,7,5,0,1][i]},(_,n)=>dir+'/方向'+n)]))
+  verify(graph,0)
+  const large=graph.coasts.regions.slice(0,6)
+  // Test an actual path of neighbours, not a bound on all pairs or on
+  // empty space inside the rectangular allocation.
+  function nearby(a,b){
+    const dx=b.area.x-a.area.x,dy=b.area.y-a.area.y
+    const widths=[a,b].map(({rim})=>{
+      const spans=rim.map(p=>(dx*p.x+dy*p.y)/Math.hypot(dx,dy))
+      return Math.max(...spans)-Math.min(...spans)
+    })
+    const gap=Math.min(...a.rim.flatMap(p=>b.rim.map(q=>Math.hypot(dx+q.x-p.x,dy+q.y-p.y))))
+    return gap<=(widths[0]+widths[1])/4
+  }
+  const reached=new Set([large[0]])
+  for(const a of reached)for(const b of large)if(!reached.has(b)&&nearby(a,b))reached.add(b)
+  assert.equal(reached.size,large.length)
+})
+
 test('map layout: irregular clusters preserve clearance and repeat without a cached layout',()=>{
   const points=Array.from({length:96},(_,i)=>point('id'+i,'science/math',{
     references:i ? [{target:'id'+(i-1)}] : [],

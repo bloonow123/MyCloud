@@ -19,7 +19,7 @@
 * { scrollbar-color:#bdcfc7 transparent; accent-color:var(--accent) }
 button.icon { color:var(--muted) }
 button:hover:not(:disabled) { background:var(--pale); color:var(--ink) }
-button.primary:hover:not(:disabled),button.save:hover:not(:disabled) { background:#104e46; color:white }
+button.primary:hover:not(:disabled) { background:#104e46; color:white }
 .q-menu,.card { background:var(--mc-paper); color:var(--ink) }
 .q-menu { border:1px solid var(--line); border-radius:9px; box-shadow:0 6px 24px #133a3021 }
 .card { border-radius:12px; box-shadow:0 12px 44px #15332d1c }

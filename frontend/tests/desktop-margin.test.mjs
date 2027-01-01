@@ -65,10 +65,17 @@ test('nested point ranges and wrapped source numbers align with text, tables and
   await checkFirstLine()
   await click('排版设置')
   await p.getByRole('spinbutton',{name:'正文字号',exact:true}).fill('14')
+  // Ensure the smaller type has been measured before changing line height.
+  // Both layouts now fit entirely inside the taller, toolbar-free viewport.
+  await checkFirstLine()
   await p.getByRole('spinbutton',{name:'正文行高',exact:true}).fill('1.2')
   await click('应用')
   await p.getByRole('dialog',{name:'排版设置'}).waitFor({state:'hidden'})
   await checkFirstLine()
+  const pane=await p.locator('.cm-scroller:visible').boundingBox()
+  await p.mouse.click(pane.x+pane.width/2,pane.y+pane.height-16)
+  await p.keyboard.insertText('补充')
+  assert.ok((await p.evaluate(()=>window.note.text())).endsWith('总结补充'))
 })
 
 test('unsaved edits, tab changes and undo preserve the correct knowledge positions',async t=>{

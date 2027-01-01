@@ -3,8 +3,8 @@ import {computed,defineAsyncComponent,nextTick,onMounted,onUnmounted,ref,shallow
 import {invoke} from '@tauri-apps/api/core'
 import {listen,type UnlistenFn} from '@tauri-apps/api/event'
 import {getCurrentWindow} from '@tauri-apps/api/window'
-import {ArrowLeft,ArrowUpRight,BookOpen,Check,ChevronDown,ChevronRight,CodeXml,FileText,FolderPlus,GitBranch,HardDrive,
-  Info,Link2,PanelLeft,PanelLeftClose,Plus,RefreshCw,Save,Search,Settings,TextSearch,X} from '@lucide/vue'
+import {ArrowLeft,ArrowUpRight,Check,ChevronDown,ChevronRight,FileText,FolderPlus,GitBranch,
+  Link2,PanelLeft,PanelLeftClose,Plus,RefreshCw,Save,Settings,X} from '@lucide/vue'
 import type {Mode} from '../editor'
 import Knowledge from '../Knowledge.vue'
 import {call,child,errorMessage,title,type Library,type Place,type Point,type Operation,type Outcome} from './api'
@@ -14,7 +14,8 @@ import TypographyDialog from './TypographyDialog.vue'
 import LibraryPicker from './LibraryPicker.vue'
 import FileTree,{type FileAction} from './FileTree.vue'
 import SidebarPane from './SidebarPane.vue'
-import EditorTools from './EditorTools.vue'
+import EditorMenu from './EditorMenu.vue'
+import WindowCaption from './WindowCaption.vue'
 import GitDialog from './GitDialog.vue'
 import SearchDialog,{type SearchKind} from './SearchDialog.vue'
 import FileDialog from './FileDialog.vue'
@@ -30,6 +31,7 @@ const picker=ref(true),selecting=ref(false),selectionError=ref('')
 const sidebar=ref(true),outlineOpen=ref(true),pointsOpen=ref(true),replacing=ref(false)
 const mapOpen=ref(false),mountedMap=ref(false),refreshKey=ref(0)
 const tree=ref<InstanceType<typeof FileTree>>()
+const editorMenu=ref<InstanceType<typeof EditorMenu>>()
 const settings=ref(loadTypography()),settingsOpen=ref(false)
 const style=computed(()=>typographyStyle(settings.value))
 const showGit=ref(false)
@@ -298,7 +300,7 @@ function captureKeys(e:KeyboardEvent){
   }
 }
 function keys(e:KeyboardEvent){
-  if(e.key==='Escape')dismiss()
+  if(e.key==='Escape')editorMenu.value?.dismiss()
   if(e.isComposing||e.defaultPrevented||picker.value||document.querySelector('dialog[open]'))return
   if(e.altKey&&e.key==='ArrowLeft'){e.preventDefault();back();return}
   if(!e.ctrlKey&&!e.metaKey)return
@@ -356,38 +358,31 @@ const comparison=computed(()=>{
   return [a,b].map(s=>({before:(left>240?'…':'')+s.slice(Math.max(0,left-240),left),
     highlight:s.slice(left,s.length-right),after:s.slice(s.length-right,s.length-right+240)+(right>240?'…':'')}))
 })
-const menu=ref<{left:number;top:number}>()
-function selectionMenu(e:MouseEvent){
-  if(active.value?.selected&&active.value.mode!=='read'){
-    e.preventDefault()
-    menu.value={left:Math.min(e.clientX,innerWidth-185),top:Math.min(e.clientY,innerHeight-128)}
-  }
-}
-function dismiss(){menu.value=undefined}
 function scrollTabs(event:WheelEvent){
   const el=event.currentTarget as HTMLElement
   if(el.scrollWidth>el.clientWidth&&event.deltaY){event.preventDefault();el.scrollLeft+=event.deltaY}
 }
-onMounted(()=>window.addEventListener('mousedown',dismiss))
-onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
+watch([active,()=>active.value?.mode,mapOpen,picker],()=>editorMenu.value?.dismiss())
+watch(sidebar,async()=>{
+  await nextTick()
+  document.querySelector('.tabs .chosen')?.scrollIntoView({block:'nearest',inline:'nearest'})
+})
 </script>
 <template>
-  <div class="workspace desktop" :class="{configuring:settingsOpen}">
+  <div class="workspace desktop">
+    <div v-if="picker" class="picker-drag" data-tauri-drag-region></div>
+    <WindowCaption :busy="blocked" @exit="askClose('exit')" @warn="warn"/>
     <LibraryPicker v-if="picker" :current="library?.name" :busy="selecting" :error="selectionError"
       @choose="choose" @about="aboutOpen=true" @clear="selectionError=''" @back="picker=false;closeModal()"/>
     <Knowledge v-if="library&&mountedMap" v-show="mapOpen&&!picker" :key="library.session" :visible="mapOpen&&!picker"
       :library="library" :points="points" :refresh-key="refreshKey" @back="back" @open="go"
-      @search="find($event?'full':'quick')" @warn="warn"/>
-    <SidebarPane v-if="library" v-show="!picker&&!mapOpen&&sidebar&&!settingsOpen">
-      <div class="brand">
-        <button class="about" title="关于 MyCloud" aria-label="关于 MyCloud" @click="aboutOpen=true">
-          <img src="./cloud.svg" alt="">MyCloud<Info/>
+      @warn="warn"/>
+    <SidebarPane v-if="library" v-show="!picker&&!mapOpen&&sidebar">
+      <div class="brand" data-tauri-drag-region>
+        <button class="switch" :title="'切换知识库：'+library.name" :aria-label="'切换知识库：'+library.name" :disabled="blocked" @click="askClose('switch')">
+          <img src="./cloud.svg" alt=""><span>{{library.name}}</span><ChevronDown/>
         </button>
         <button class="icon" title="收起侧栏" aria-label="收起侧栏" @click="sidebar=false"><PanelLeftClose/></button>
-      </div>
-      <div class="lookup">
-        <button class="entry quick" title="快速打开 (Ctrl+P)" @click="find('quick')"><Search/>快速打开<kbd>Ctrl P</kbd></button>
-        <button class="icon" title="全文搜索 (Ctrl+Shift+F)" aria-label="全文搜索" @click="find('full')"><TextSearch/></button>
       </div>
       <button class="entry islands" @click="showMap">知识云图<ArrowUpRight/></button>
       <FileTree ref="tree" :key="library.session" :session="library.session" :entries="library.entries" :active="active?.path" :name="library.name"
@@ -414,17 +409,16 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
       </template>
       <div class="mountains"></div>
       <div class="shelf">
-        <button title="检查已保存的链接与标记" @click="links='problems'"><Link2/>检查链接</button>
-        <button class="entry settings" title="排版设置 (Ctrl+,)" @click="settingsOpen=true"><Settings/>排版设置</button>
+        <button class="icon" title="排版设置 (Ctrl+,)" aria-label="排版设置" @click="settingsOpen=true"><Settings/></button>
+        <button class="git" @click="showGit=true"><GitBranch/>Git 管理</button>
+        <button class="icon links" title="检查已保存的链接与标记" aria-label="检查链接" @click="links='problems'"><Link2/></button>
       </div>
-      <button class="device" @click="showGit=true"><GitBranch/><span>Git 版本管理</span></button>
-      <button class="device" :title="library.name" :disabled="blocked" @click="askClose('switch')"><HardDrive/><span>{{library.name}}</span>切换知识库</button>
     </SidebarPane>
     <main v-show="!picker&&!mapOpen">
-      <header>
+      <header data-tauri-drag-region="deep">
         <button v-if="!sidebar" class="icon" aria-label="展开侧栏" @click="sidebar=true"><PanelLeft/></button>
         <button v-if="previous" class="back" title="返回 (Alt+←)" @click="back"><ArrowLeft/>{{previous===':map'?'返回云图':'返回'}}</button>
-        <div class="tabs" role="tablist" aria-label="已打开的文章" @wheel="scrollTabs">
+        <div class="tabs" data-tauri-drag-region="deep" role="tablist" aria-label="已打开的文章" @wheel="scrollTabs">
           <div v-for="t in tabs" :key="t.path" class="tab" :class="{chosen:active===t}">
             <button role="tab" :aria-selected="active===t" :title="t.path" @click="open({path:t.path})">
               <i v-if="t.dirty" title="未保存"></i><FileText v-else/>
@@ -434,16 +428,7 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
           </div>
         </div>
         <button class="icon new-page" title="新建文章 (Ctrl+N)" aria-label="新建根目录文章" @click="fileAction('file')"><Plus/></button>
-        <div class="actions" v-if="active">
-          <div class="modes">
-            <button v-for="m in modes" :key="m.mode" :aria-pressed="active.mode===m.mode" @click="active.editor.setMode(m.mode)">
-              <CodeXml v-if="m.mode==='raw'"/><BookOpen v-if="m.mode==='read'"/>{{m.name}}
-            </button>
-          </div>
-          <button class="save" title="保存到本机 (Ctrl+S)" :disabled="active.writing||!active.dirty&&active.other!=='missing'" @click="save(active)">
-            <Save/>{{active.writing?'保存中':'保存'}}
-          </button>
-        </div>
+        <div class="drag-space" data-tauri-drag-region></div>
       </header>
       <div v-if="warning||library?.errors.length" role="alert" class="notice">
         <span>{{warning||library?.errors[0]}}</span>
@@ -458,12 +443,12 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
         <button v-else-if="active.other==='unreadable'" @click="refresh(true)">重试</button>
       </div>
       <div class="writing">
-        <EditorTools v-if="active" :readonly="active.mode==='read'" :has-selection="active.selected" @run="active?.editor.run($event)"
+        <EditorMenu v-if="active" ref="editorMenu" :editor="active.editor" @warn="warn"
           @image="imageInput?.click()" @reference="find('article')" @cite="find('point')" @collect="askCollect" @backlinks="links='backlinks'"/>
         <input ref="imageInput" type="file" hidden accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" @change="pickedImage">
         <div v-if="active?.error" role="alert" class="notice"><span>{{active.error}}</span><button @click="active.error=''">关闭</button></div>
         <div class="paper">
-          <div ref="host" class="editors" :style="style" :class="{replacing}" @contextmenu="selectionMenu"></div>
+          <div ref="host" class="editors" :style="style" :class="{replacing}" @contextmenu="editorMenu?.open($event)"></div>
           <button v-if="active?.mode!=='read'" class="replace-toggle" :aria-expanded="replacing" :aria-label="replacing?'收起替换':'展开替换'" @click="replacing=!replacing;measure()">
             <ChevronDown v-if="replacing"/><ChevronRight v-else/>
           </button>
@@ -485,18 +470,20 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
         <button class="sync" title="重新扫描磁盘文件" aria-label="刷新知识库" :disabled="refreshing" @click="refresh(true)">
           <RefreshCw/>{{refreshing||!library.generation?'索引中…':library.watching?'刷新':'定期扫描'}}
         </button>
-        <div class="status" v-if="active">
-          <Check v-if="!active.dirty&&!active.other"/>
-          {{active.writing?'正在保存…':active.other?'磁盘有变化':active.dirty?'未保存':'已保存到本机'}}
-        </div>
-        <span v-if="active" class="stat" :title="active.path">第 {{active.line}} 行，第 {{active.column}} 列</span>
+        <template v-if="active">
+          <button class="status" title="保存到本机 (Ctrl+S)" :disabled="active.writing||!active.dirty&&active.other!=='missing'" @mousedown.prevent @click="save(active)">
+            <Check v-if="!active.dirty&&!active.other"/><Save v-else/>
+            {{active.writing?'正在保存…':active.other?'磁盘有变化':active.dirty?'未保存':'已保存到本机'}}
+          </button>
+          <span class="stat" :title="active.path">第 {{active.line}} 行，第 {{active.column}} 列</span>
+          <label class="mode" title="切换显示模式">
+            <select aria-label="显示模式" :value="active.mode" @change="active.editor.setMode(($event.target as HTMLSelectElement).value as Mode)">
+              <option v-for="m in modes" :key="m.mode" :value="m.mode">{{m.name}}</option>
+            </select><ChevronDown/>
+          </label>
+        </template>
       </footer>
     </main>
-    <div v-if="menu" class="selection-menu" :style="{top:menu.top+'px',left:menu.left+'px'}" @mousedown.stop.prevent>
-      <button @click="menu=undefined;askCollect()">收为知识点</button>
-      <button @click="menu=undefined;find('article')">插入文章链接</button>
-      <button @click="menu=undefined;find('point')">引用知识点</button>
-    </div>
     <SearchDialog v-if="search&&library" :library="library" :points="points" :kind="search.kind" :scope="search.scope"
       @close="search=undefined;closeModal()" @open="go" @insert="insert" @folder="reveal"/>
     <FileDialog v-if="manage&&library" :library="library" :kind="manage.kind" :path="manage.path" :suggestion="manage.suggestion"
@@ -507,7 +494,7 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
       @changed="refresh(true)" @close="showGit=false;tree?.refreshGit();closeModal()"/>
     <AboutDialog v-if="aboutOpen" @close="aboutOpen=false;closeModal()"/>
     <TypographyDialog v-if="settingsOpen" v-model="settings" :source="active?.mode==='raw'" :paper="active?.editor.view.contentDOM"
-      @close="settingsOpen=false;closeModal()"/>
+      @about="aboutOpen=true" @close="settingsOpen=false;closeModal()"/>
     <Modal v-if="collect" title="收为知识点" @close="collect=undefined;closeModal()">
       <form @submit.prevent="collectSelection">
         <p>{{!collect.state.selection.main.empty?'将选中的连续源码行标为知识点。':'未选中文字，将标记整篇文章。'}}保存正文后，全库视图随之更新。</p>
@@ -550,16 +537,18 @@ onUnmounted(()=>window.removeEventListener('mousedown',dismiss))
 </template>
 
 <style scoped>
-.desktop { background:var(--mc-paper); color:var(--ink); --settings-width:clamp(300px,26vw,348px) }
-.desktop.configuring { padding-left:var(--settings-width) }
-.brand { height:64px; padding:0 3px; margin:0; gap:8px }
-.brand img { width:33px; height:33px }
-.brand .icon { margin-left:auto }
-.brand .about { height:38px; padding:0; letter-spacing:inherit }
-.brand .about svg { width:15px; color:var(--muted) }
-.entry { flex:none; justify-content:flex-start; color:var(--muted); height:34px; gap:8px }
-.quick { background:var(--mc-paper); border:1px solid var(--line) }
-.entry kbd { margin-left:auto; font-size:11px }
+.desktop { background:var(--mc-paper); color:var(--ink); --caption-height:45px; --caption-width:138px }
+.picker-drag { position:absolute; z-index:5; inset:0 var(--caption-width) auto 0; height:var(--caption-height) }
+.brand {
+  height:var(--caption-height); gap:4px; padding:0 8px 0 11px; margin:0 calc(-1 * var(--inset));
+  border-bottom:1px solid var(--line); user-select:none;
+}
+.brand .switch { min-width:0; padding:0 4px; font-size:14px; letter-spacing:normal }
+.switch span { overflow:hidden; text-overflow:ellipsis }
+.brand .switch img { width:23px; height:23px }
+.brand .switch svg { width:14px; color:var(--muted) }
+.brand .icon { margin-left:auto; flex:none }
+.entry { flex:none }
 button.islands {
   justify-content:flex-start; align-items:flex-start; gap:4px; padding:10px 12px;
   height:clamp(54px,8.5vh,78px); color:var(--accent); font-weight:600; font-size:14px;
@@ -590,66 +579,54 @@ button.islands:not(:disabled):hover { background-color:#cbe7dc; color:#0d584f; b
 .page-points small { margin-left:auto; font-size:11px; font-variant-numeric:tabular-nums }
 .mountains {
   flex:1 3 114px; min-height:62px; max-height:155px;
-  margin:auto -14px 0; pointer-events:none;
+  margin:auto calc(-1 * var(--inset)) 0; pointer-events:none;
   background:url('./mountains.svg') center 25% / cover no-repeat;
   mask-image:linear-gradient(transparent,#000 11%,#000 75%,transparent);
 }
-.shelf { display:flex; flex:none }
-.shelf button { padding:0 8px; gap:5px; font-size:13px }
-.shelf .settings { margin-left:auto }
-@container (max-width:214px) {
-  .shelf button { padding-inline:4px }
-  .entry kbd { display:none }
-  .brand { gap:4px }
-}
-.device { justify-content:flex-start; gap:8px; color:var(--muted); flex:none; padding-inline:8px; height:32px }
-.device span { text-align:left; overflow:hidden; text-overflow:ellipsis; flex:1 }
-.device svg,.shelf svg { width:16px }
+.shelf { display:flex; align-items:center; flex:none; gap:5px; padding-top:4px; color:var(--muted) }
+.shelf .git { height:31px; font-size:13px; padding:0 5px; gap:6px }
+.shelf .git svg { width:15px }
+.shelf .links { margin-left:auto }
 @media (max-height:680px) {
-  .brand { height:48px }
-  .brand img { width:28px; height:28px }
   button.islands { height:41px; margin:6px 0 2px; background-size:auto 60px }
   .outline-toggle { margin-top:3px }
   .mountains { min-height:0; flex-basis:64px }
-  .shelf button,.device { height:29px }
+  .shelf button { height:29px }
 }
 @media (max-height:560px) {
   .mountains { background:none; flex-basis:0 }
 }
-header { height:49px; padding:0 14px; gap:8px }
+header { height:var(--caption-height); padding:0 var(--caption-width) 0 12px; gap:7px; user-select:none; background:#f6f8f5 }
+main {container-type:inline-size}
+.drag-space { flex:1 0 40px; height:100% }
+.tabs { scrollbar-width:none; overflow-y:hidden }
+.tab [role=tab] span { min-width:0 }
+.tab .close-tab { flex:none }
 header .back { flex:none; font-size:13px; padding-inline:6px; color:var(--accent) }
 .tab { max-width:100%; color:var(--muted) }
 .tab [role=tab] { min-width:0; height:31px }
 .tab.chosen .close-tab:hover { background:#c7e6de }
 .new-page { margin:0 }
 .empty .primary { color:white; justify-self:center }
-.actions { flex:none; gap:10px }
-.modes { background:var(--sidebar); padding:2px }
-.modes button { color:var(--muted) }
-.modes [aria-pressed=true] { color:var(--accent); background:var(--mc-paper) }
-button.save { height:31px; min-width:78px; font-size:13px; padding-inline:10px }
-button.save:disabled { background:var(--sidebar); color:var(--muted); opacity:1 }
 .writing { flex:1; min-height:0; display:flex; flex-direction:column; container-type:inline-size }
 .replace-toggle { display:none; position:absolute; top:5px; left:4px; width:26px; height:26px; padding:0; color:var(--accent) }
 .editors:has(> .cm-editor:not([hidden]) .cm-search) + .replace-toggle { display:flex }
-footer { height:33px; color:var(--muted); padding:0 16px; gap:14px; white-space:nowrap }
+footer { height:34px; color:var(--muted); padding:0 12px; gap:12px; white-space:nowrap }
+footer button { flex:none; height:27px; font-size:12px; padding:0 6px; gap:5px }
 .status { color:var(--accent) }
+.status:disabled { opacity:1 }
 .stat { min-width:0; overflow:hidden; text-overflow:ellipsis }
-.sync { height:28px; padding-inline:5px; flex:none }
 .sync svg { width:15px }
-.selection-menu {
-  position:fixed; z-index:40; display:grid; min-width:164px; padding:5px;
-  background:var(--mc-paper,white); border:1px solid var(--line); border-radius:9px;
-  box-shadow:0 8px 24px rgba(24,52,46,0.16);
+.mode { display:flex; align-items:center; position:relative; border-radius:5px }
+.mode:hover { background:var(--pale) }
+.mode select { appearance:none; background:none; font:inherit; color:var(--ink); border:0; border-radius:5px;
+  padding:0 21px 0 7px; height:27px; cursor:pointer; text-align:right }
+.mode svg { pointer-events:none; position:absolute; right:5px; width:13px }
+@container (max-width:590px) {
+  footer { padding-inline:6px; gap:4px }
+  .stat { font-size:11px }
 }
-.selection-menu button { justify-content:flex-start; gap:8px; height:32px; font-size:13px; color:var(--ink) }
-.selection-menu button:first-child { color:var(--accent); font-weight:600 }
-.selection-menu button svg { width:15px; height:15px }
 
-.lookup {display:flex;gap:4px;flex:none}
-.lookup .quick {flex:1}
-.lookup .icon {height:34px}
-button.entry.quick {font-size:13px}
 .desktop .empty {background:var(--mc-paper);text-align:center;justify-items:center;color:var(--muted);gap:10px}
 .empty img {width:54px;opacity:.86}
 .empty h2 {font-size:22px;color:var(--ink);font-weight:600;max-width:420px;overflow-wrap:anywhere}

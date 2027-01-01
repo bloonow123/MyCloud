@@ -10,6 +10,7 @@
     "windows": [
       {
         "title": "MyCloud · 本地知识库",
+        "decorations": false,
         "width": 1210,
         "height": 806,
         "minWidth": 820,
@@ -24,7 +25,11 @@
         {
           "identifier": "editor",
           "windows": ["main"],
-          "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-destroy"]
+          "permissions": [
+            "core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-destroy",
+            "core:window:allow-minimize", "core:window:allow-toggle-maximize", "core:window:allow-is-maximized",
+            "core:window:allow-start-dragging", "core:window:allow-internal-toggle-maximize"
+          ]
         }
       ]
     }

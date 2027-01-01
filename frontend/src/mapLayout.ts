@@ -1,4 +1,5 @@
 import type { KnowledgePoint } from './points'
+import { shorelines } from './mapClouds.ts'
 
 export type Position = { x:number; y:number }
 export type PlacedPoint = Position & { point:KnowledgePoint; region:string|null; group:string|null }
@@ -21,16 +22,36 @@ function move(box:Area, x:number, y:number) {
   box.y=(box.top+box.bottom)/2
 }
 
+// Compare the visible gap to half the mean width along the line of centres.
+// Coast vertices are local to their boxes; labels can be off-centre.
+function distant(a:Position[],b:Position[],x:number,y:number) {
+  const length=Math.hypot(x,y)
+  function width(rim:Position[]) {
+    let min=Infinity,max=-Infinity
+    for(const p of rim){
+      const d=p.x*x+p.y*y
+      min=Math.min(min,d);max=Math.max(max,d)
+    }
+    return (max-min)/length
+  }
+  const limit=((width(a)+width(b))/4)**2
+  for(const p of a)for(const q of b){
+    if((x+q.x-p.x)**2+(y+q.y-p.y)**2<=limit)return false
+  }
+  return true
+}
+
 // Build an archipelago around the largest area, not a row of tiles. The
 // grid is only a collision index. A stable golden-angle walk avoids lanes,
 // while the gutter scales with the island rather than disappearing at 5k.
-function pack(boxes:Area[], previous:Map<string,Area>, level:'region'|'group', parent?:Area) {
-  const siblings=level==='group'
+function pack(boxes:Area[], previous:Map<string,Area>, options:{parent?:Area; rims?:Map<Area,Position[]>}) {
+  const {parent,rims}=options
+  const siblings=!rims
   const cell=52, goldenAngle=Math.PI*(3-Math.sqrt(5))
   const left=parent ? parent.left+inset : 0, top=parent ? parent.top+regionTitle : 0
   const rows=new Map<number,Set<number>>()
   const items=boxes.map(box=>{
-    const margin=Math.max(siblings?16:56,Math.min(box.right,box.bottom)*(siblings ? .035 : .27))
+    const margin=Math.max(siblings?16:56,Math.min(box.right,box.bottom)*(siblings ? .035 : .20))
     const w=Math.ceil((box.right+margin)/cell),h=Math.ceil((box.bottom+margin)/cell)
     const old=previous.get(box.id)
     if (!old || old.region!==box.region) return {box,w,h}
@@ -46,8 +67,10 @@ function pack(boxes:Area[], previous:Map<string,Area>, level:'region'|'group', p
     return true
   }
   let minX=Infinity,minY=Infinity,right=-Infinity,bottom=-Infinity
+  const placed:Area[]=[]
   function place(box:Area,x:number,y:number,w:number,h:number) {
     move(box,x*cell,y*cell)
+    if(rims)placed.push(box)
     minX=Math.min(minX,box.left);minY=Math.min(minY,box.top)
     right=Math.max(right,box.right);bottom=Math.max(bottom,box.bottom)
     for (let r=y;r<y+h;r++) {
@@ -63,6 +86,30 @@ function pack(boxes:Area[], previous:Map<string,Area>, level:'region'|'group', p
     else pending.push(item)
   }
   const anchored=rows.size>0
+  // Pull a new island towards its nearest settled neighbour, one free grid
+  // step at a time. A retained position or an intervening island wins.
+  function tighten(box:Area,x:number,y:number,w:number,h:number) {
+    if(!rims || !placed.length)return {x,y}
+    const cx=x*cell+box.right/2,cy=y*cell+box.bottom/2
+    let nearest=placed[0],best=Infinity
+    for(const other of placed){
+      const gapX=Math.max(other.left-x*cell-box.right,x*cell-other.right,0)
+      const gapY=Math.max(other.top-y*cell-box.bottom,y*cell-other.bottom,0)
+      const distance=gapX*gapX+gapY*gapY
+      if(distance<best){nearest=other;best=distance}
+    }
+    const dx=nearest.x-cx,dy=nearest.y-cy
+    const distance=Math.max(Math.abs(dx),Math.abs(dy))
+    let sx=0,sy=0
+    for(let step=1;step*cell<distance;step++){
+      if(!distant(rims.get(box)!,rims.get(nearest)!,dx-sx*cell,dy-sy*cell))break
+      const nx=Math.round(step*dx/distance),ny=Math.round(step*dy/distance)
+      if(anchored&&(x+nx<0||y+ny<0))break
+      if(!free(x+nx,y+ny,w,h))break
+      sx=nx;sy=ny
+    }
+    return {x:x+sx,y:y+sy}
+  }
   const ox=anchored?(minX+right)/(2*cell):0,oy=anchored?(minY+bottom)/(2*cell):0
   pending.sort((a,b)=>b.w*b.h-a.w*a.h || b.w-a.w || a.box.id.localeCompare(b.box.id))
   let cursor=0,lastWidth=0,lastHeight=0
@@ -82,7 +129,8 @@ function pack(boxes:Area[], previous:Map<string,Area>, level:'region'|'group', p
       const y=Math.round(oy+Math.sin(angle)*radius-h/2)
       if (anchored && (x<0 || y<0)) continue
       if (!free(x,y,w,h)) continue
-      place(box,x,y,w,h)
+      const slot=tighten(box,x,y,w,h)
+      place(box,slot.x,slot.y,w,h)
       break
     }
   }
@@ -172,10 +220,6 @@ function fillGroup(group:Area, previous:Layout|undefined, old:Area|undefined,
     while (used[free[cursor]]) cursor++
     put(id,free[cursor])
   }
-  if (group.members.length===1) {
-    const dot=dots.get(group.members[0])!
-    group.x=dot.x; group.y=dot.y
-  }
 }
 
 // Root articles and TODOs have positions, never a synthetic island. Reserve previous
@@ -235,7 +279,7 @@ function placeOutside(dots:Map<string,PlacedPoint>, regions:Area[], previous?:La
   }
 }
 
-export function layoutPoints(points:readonly KnowledgePoint[], directories:readonly string[], previous?:Layout):Layout {
+export function layoutPoints(points:readonly KnowledgePoint[], directories:readonly string[], previous?:Layout) {
   const regions=new Map<string,Area>(), groups=new Map<string,Area>(), directs=new Map<string,Area>()
   const children=new Map<string,Area[]>()
   const dots=new Map<string,PlacedPoint>()
@@ -322,22 +366,34 @@ export function layoutPoints(points:readonly KnowledgePoint[], directories:reado
       region.bottom=Math.round(dy*1.3)+regionTitle+inset
       continue
     }
-    const {width,height}=pack(list,oldBoxes,'group',oldRegions.get(region.id))
+    const {width,height}=pack(list,oldBoxes,{parent:oldRegions.get(region.id)})
     region.right=width+2*inset
     region.bottom=height+regionTitle+inset
+    for (const box of list) {
+      move(box,inset,regionTitle)
+      fillGroup(box,previous,oldBoxes.get(box.id),dots,neighbours,directs.has(box.id))
+    }
   }
+  // Build each coastline just once in local coordinates, before translating
+  // the whole family. The renderer uses exactly the same outlines.
   const all=[...regions.values()]
-  pack(all,oldRegions,'region')
+  const graph={dots,regions:all,groups:[...groups.values()],direct:[...directs.values()]}
+  const coasts=shorelines(graph)
+  pack(all,oldRegions,{rims:new Map(coasts.regions.map(s=>[s.area,s.rim]))})
   for (const region of all) {
     const list=children.get(region.id)!
     for (const box of list) {
-      move(box,region.left+inset,region.top+regionTitle)
-      fillGroup(box,previous,oldBoxes.get(box.id),dots,neighbours,directs.has(box.id))
+      move(box,region.left,region.top)
+      for(const id of box.members){
+        const dot=dots.get(id)!
+        dot.x+=region.left;dot.y+=region.top
+        if(box.members.length===1){box.x=dot.x;box.y=dot.y}
+      }
     }
     if (list.length===1) { region.x=list[0].x; region.y=list[0].y }
   }
   placeOutside(dots,all,previous)
-  return {dots,regions:all,groups:[...groups.values()],direct:[...directs.values()]}
+  return {...graph,coasts}
 }
 
 // A retained layout owns the latest point data as well as its coordinates.

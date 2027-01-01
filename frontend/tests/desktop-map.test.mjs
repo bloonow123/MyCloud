@@ -156,13 +156,30 @@ function smallMap(t,reverse=false) {
   return workspace(t,{points,width:1920,height:1080})
 }
 
+test('map: fitting a large layout always means 100%, including after a resize',async t=>{
+  const {p,click,canvas}=await openMap(t)
+  const percentage=()=>p.locator('.zoom span').innerText()
+  await click('适应画布')
+  await mapSettled(p,'region')
+  assert.equal(await percentage(),'100%')
+  await click('放大云图')
+  await p.locator('canvas:not([data-transitioning])').waitFor()
+  assert.equal(await percentage(),'125%')
+  const before=await canvas.boundingBox()
+  await p.setViewportSize({width:920,height:560})
+  await p.waitForFunction(w=>document.querySelector('canvas').clientWidth!==w,before.width)
+  await click('适应画布')
+  await mapSettled(p,'region')
+  assert.equal(await percentage(),'100%')
+})
+
 test('map: a small library returns to its region when zooming out to the overview',async t=>{
   const {p,click,canvas}=await smallMap(t)
   const percent=async()=>parseInt(await p.locator('.zoom span').innerText())
   await click('领域')
   await mapSettled(p,'region')
   const initial=await percent()
-  assert.equal(initial,115)
+  assert.equal(initial,100)
   const box=await canvas.boundingBox()
   const clientX=box.x+box.width/2,clientY=box.y+box.height/2
   for (const [deltaY,level] of [[-150,'group'],[-150,'point'],[150,'group'],[150,'region']]) {
@@ -253,10 +270,8 @@ test('map: address-specific excerpt, repeated citation lines and versioned navig
   assert.equal(await trace.locator('article').count(),2)
   await click('打开出处：数学/甲.md · 第 4 行')
   assert.deepEqual(await p.evaluate(()=>window.locationRead),{path:a.path,line:4,version:'v1'})
-  await click('全文搜索')
-  assert.equal(await p.evaluate(()=>window.searchRequest),true)
-  await click('快速打开')
-  assert.equal(await p.evaluate(()=>window.searchRequest),false)
+  assert.equal(await button(p,'全文搜索').count(),0)
+  assert.equal(await button(p,'快速打开').count(),0)
 })
 
 test('map: content-only edits and link changes preserve viewport, latest citation opens its own line',async t=>{

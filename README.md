@@ -17,14 +17,16 @@
 1. 运行 Windows x64 版 `mycloud.exe`，或使用当前用户安装包。需要 WebView2；如果系统尚未安装，安装时可能需要联网。只有源码时见[构建与验证](#构建与验证)。
 2. 选「打开知识库」，指定已有的普通 Markdown 目录或空目录。也可以「新建知识库」，输入目录名后选择存放位置。打开不会导入、改写文章或初始化 Git。
 3. 从左侧打开文章，或按 `Ctrl+N` 在根目录新建文章。目录右侧「…」可以在其中新建文章和目录。文章名即文件名，不需要正文标题、编号或头信息。
-4. 用 `Ctrl+S` **手动保存**，可在其他编辑器中直接核对同一文件。没有自动保存、本机持久草稿或异常退出恢复。正常关闭、切库和退出时会提示处理未保存的输入。
+4. 用 `Ctrl+S` 或点击底部的「未保存」**手动保存**，可在其他编辑器中直接核对同一文件。没有自动保存、本机持久草稿或异常退出恢复。正常关闭、切库和退出时会提示处理未保存的输入。
 
 ## 日常使用
 
 | 操作 | 用法 |
 | --- | --- |
-| 切换显示 | `Ctrl+/` 切换即时编辑和源码；「阅读」只读查看当前输入。三种模式共用正文、选区和编辑历史 |
-| 标签与排版 | `Ctrl+Tab` / `Ctrl+Shift+Tab` 切换，`Ctrl+W` 关闭。悬停标签看完整路径。`Ctrl+,` 预览及保存本机排版偏好 |
+| 切换显示 | 在右下角选择即时编辑、源码或阅读。`Ctrl+/` 切换即时编辑和源码；「阅读」只读查看当前输入。三种模式共用正文、选区和编辑历史 |
+| 窗口与标签 | 拖动标签栏空白处移动窗口，双击最大化或还原。`Ctrl+Tab` / `Ctrl+Shift+Tab` 切换文章，`Ctrl+W` 关闭。悬停标签看完整路径 |
+| 编辑命令 | 在正文右键打开菜单，可剪贴、撤销、重做、设置段落格式、插入表格、公式、图片和链接。阅读时仅提供复制、反向链接和查找 |
+| 知识库与设置 | 点击左上角的库名切换知识库。点击左下角的齿轮或按 `Ctrl+,` 弹出排版设置，预览及保存本机偏好 |
 | 侧栏 | 拖动右侧分隔线调宽度，双击恢复默认。知识库根目录、本篇大纲和知识点可分别折叠 |
 | 段落、公式、代码 | 即时模式下回车分段。点击行内公式显示源码；编辑块公式时在源码下实时预览，离开恢复渲染。代码与公式块内可以换行，`Ctrl+Enter` 出块 |
 | 表格 | 输入带竖线的表头后回车成表。普通表格直接在单元格内编辑，点击公式只展开该公式。`Tab` / `Shift+Tab` 前后移动，回车向下或离表，`Ctrl+Enter` 插行，`Shift+Enter` 格内换行 |
@@ -34,7 +36,7 @@
 | 全文搜索 | `Ctrl+Shift+F` 在已保存的 Markdown 源码中逐字查找，区分大小写，包含公式、代码、路径和知识标记。可选目录、展开文章、跳转到命中处 |
 | 刷新知识库 | 工作区空闲时按 `F5` 重新扫描磁盘，保留未保存输入；`Ctrl+R` 不会重新加载窗口 |
 | 改名、移动、复制和删除 | 条目右侧「…」。改名或移动会维护能确定的链接；若移走的文章尚未保存，先确认「保存并移动」或「保存并重命名」，也可以取消。删除使用 Windows 回收站，删除目录包括其中其他文件；恢复后可点「刷新」 |
-| 检查链接 | 从左侧查看失效链接和异常标记，核对目标及受影响范围后再批量修复。普通章节找不到时，点击出处手动更正；暂时无法核对的目标请解除占用后再刷新。工具栏「反向链接」可看哪些已保存文章引用当前文章 |
+| 检查链接 | 点击侧栏底部的链环图标查看失效链接和异常标记，核对目标及受影响范围后再批量修复。普通章节找不到时，点击出处手动更正；暂时无法核对的目标请解除占用后再刷新。在正文右键选择「反向链接」可看哪些已保存文章引用当前文章 |
 
 **外部修改。** 未修改的标签自动重载；有未保存输入时保留当前内容并提示。保存前再按实际文件核对。若有冲突可比较、采用磁盘版本、明确覆盖或取消。对照期间磁盘再变，需要重新核对。不要把“保存了上一版”理解为后续输入也已经保存。
 
@@ -46,7 +48,7 @@
 
 ## 知识点与云图
 
-选中一段连续原文，点「收为知识点」，输入篇内唯一的名称；未选择时标记整篇。边界可完整嵌套，不可部分交叉。`Ctrl+Alt+K` 选择已保存的知识点作为目标；`Ctrl+K` 或输入 `[[` 可选择文章。写入的是标准 Markdown 链接，不是动态嵌入。若填写名称或选目标期间正文重载，请重新选择原文。
+选中一段连续原文，右键选「收为知识点」，输入篇内唯一的名称；未选择时可用「整篇收为知识点」。边界可完整嵌套，不可部分交叉。`Ctrl+Alt+K` 选择已保存的知识点作为目标；`Ctrl+K` 或输入 `[[` 可选择文章。写入的是标准 Markdown 链接，不是动态嵌入。若填写名称或选目标期间正文重载，请重新选择原文。
 
 例如，在 `精度与舍入.md` 中，下面这段文字会引用同目录 `浮点表示.md` 里名为「最低位单位」的点：
 
@@ -60,11 +62,11 @@
 
 保存后，有效的知识引用从所在的最内层点连向目标。普通链接和点外跳转不产生知识边。悬停可临时预览库内原文，编辑时 `Ctrl+点击` 跳转，阅读时直接点击。自由剪贴或外部改名不会自动推断原目标去了哪里；需要时用「检查链接」。
 
-「知识云图」按一级目录和二级目录形成领域与方向。缩放进入知识点，查看摘录、引用及出处，打开原文后可返回先前视野。`Alt+←` 可返回。灰点是独立的待办，在云图中新建、编辑或完成；首次保存才创建 `.mycloud/todos.json`，不改 Markdown。
+「知识云图」按一级目录和二级目录形成领域与方向。100% 表示当前画布的全景视野，点击右下角「适应画布」回到全景。缩放进入知识点，查看摘录、引用及出处，打开原文后可返回先前视野。`Alt+←` 可返回。灰点是独立的待办，在云图中新建、编辑或完成；首次保存才创建 `.mycloud/todos.json`，不改 Markdown。
 
 ## Git 与备份
 
-可直接复制整个知识库目录备份。要用 Git，先安装系统 Git 并配置身份和凭据，准备好远端仓库。左侧「Git 版本管理」支持初始化、关联远端、查看变更和差异、勾选文件提交、检查远端、推送与快进拉取。在另一台电脑上可从启动页「从 Git 克隆」。
+可直接复制整个知识库目录备份。要用 Git，先安装系统 Git 并配置身份和凭据，准备好远端仓库。左下角「Git 管理」支持初始化、关联远端、查看变更和差异、勾选文件提交、检查远端、推送与快进拉取。在另一台电脑上可从启动页「从 Git 克隆」。
 
 - 目录树显示文章自身的 Git 状态，如 `M` 已修改、`U` 未跟踪、`A` 新增。目录圆点表示其中有文章变更。只改图片不标记文章，图片状态请看「Git 版本管理」。
 - 保存、提交、推送分别确认，不自动同步。未保存输入、未跟踪和被忽略的文件不因推送而得到保护。核对文章、图片和待办是否都在希望提交的范围内，别把同一目录中无关或私密文件一起提交。
@@ -78,8 +80,8 @@
 
 | 场景 | 实现入口 | 代表性验证 |
 | --- | --- | --- |
-| 桌面与文件操作 | [工作空间](frontend/src/desktop/Desktop.vue)、[编辑会话](frontend/src/desktop/documents.ts)、[命令](desktop/src/main.rs)、[文件](desktop/src/files.rs)、[整理](desktop/src/organize.rs) | [窗口场景](frontend/tests/desktop-ui.test.mjs)、[磁盘集成](desktop/tests/workspace.rs) |
-| 写作与排版 | [编辑器](frontend/src/editor.ts)、[行尾](frontend/src/editorText.ts)、[即时渲染](frontend/src/live.ts)、[块级按键](frontend/src/blockKeys.ts)、[文章结构](frontend/src/editorStructure.ts) | [编辑](frontend/tests/desktop-editor.test.mjs)、[范围](frontend/tests/desktop-margin.test.mjs)、[排版](frontend/tests/desktop-typography.test.mjs) |
+| 桌面与文件操作 | [工作空间](frontend/src/desktop/Desktop.vue)、[窗口控制](frontend/src/desktop/WindowCaption.vue)、[Windows 贴靠](desktop/src/caption.rs)、[编辑会话](frontend/src/desktop/documents.ts)、[命令](desktop/src/main.rs)、[文件](desktop/src/files.rs)、[整理](desktop/src/organize.rs) | [窗口场景](frontend/tests/desktop-ui.test.mjs)、[磁盘集成](desktop/tests/workspace.rs) |
+| 写作与排版 | [编辑器](frontend/src/editor.ts)、[右键菜单](frontend/src/desktop/EditorMenu.vue)、[行尾](frontend/src/editorText.ts)、[即时渲染](frontend/src/live.ts)、[块级按键](frontend/src/blockKeys.ts)、[文章结构](frontend/src/editorStructure.ts) | [编辑](frontend/tests/desktop-editor.test.mjs)、[范围](frontend/tests/desktop-margin.test.mjs)、[排版](frontend/tests/desktop-typography.test.mjs) |
 | 解析、检索与诊断 | [知识语义](desktop/src/markdown.rs)、[链接改写](desktop/src/markdown/rewrite.rs)、[索引](desktop/src/library.rs)、[查询](desktop/src/query.rs)、[检索界面](frontend/src/desktop/SearchDialog.vue) | [语义测试](desktop/src/markdown/tests.rs)、[文件监听](desktop/tests/workspace.rs) |
 | 云图与待办 | [知识视图](frontend/src/Knowledge.vue)、[布局](frontend/src/mapLayout.ts)、[绘制](frontend/src/PointMap.vue)、[待办](desktop/src/todos.rs) | [布局测试](frontend/tests/mapLayout.test.mjs)、[缩放与回读](frontend/tests/desktop-map.test.mjs) |
 | Git | [面板](frontend/src/desktop/GitDialog.vue)、[操作](desktop/src/git.rs)、[进程](desktop/src/git/process.rs) | [交互](frontend/tests/desktop-git.test.mjs)、[双工作区](desktop/src/git/tests.rs) |
@@ -124,6 +126,6 @@ cargo clippy --release --locked --manifest-path desktop/Cargo.toml --features cu
 
 Copyright (c) 2026 Bloonow。除另有说明外，MyCloud 的自有代码和随附文档采用 [MIT 许可证](LICENSE)。第三方代码、字体、图标等保留各自的版权和许可，详见[第三方声明](THIRD_PARTY_NOTICES.md)。软件许可不改变你对笔记、图片和其他个人资料的权利。
 
-点击启动页的「关于 MyCloud」，或点击工作区左上角的 MyCloud 标志，即可离线查阅两份原文。选择「第三方声明」后，可按组件名、作者或许可文本搜索。仅在点击「项目主页」时才会请求系统浏览器打开 [GitHub 仓库](https://github.com/bloonow123/MyCloud)。
+点击启动页的「关于 MyCloud」，或在排版设置中选择「关于 MyCloud」，即可离线查阅两份原文。选择「第三方声明」后，可按组件名、作者或许可文本搜索。仅在点击「项目主页」时才会请求系统浏览器打开 [GitHub 仓库](https://github.com/bloonow123/MyCloud)。
 
 MyCloud 由 Bloonow 设计和维护。感谢 OpenAI Codex 在产品设计讨论、代码实现、测试和文档整理中提供协助。

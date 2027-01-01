@@ -71,10 +71,14 @@ test('desktop: Chinese composition, undo, redo, manual save and reload',async t=
 
 test('desktop: formatting starts after the marker and switching mode preserves it',async t=>{
   const {p,click,notes}=await writing(t)
+  await content(p).click({button:'right'})
+  await click('段落')
   await click('一级标题')
   await p.keyboard.insertText('标题')
   await p.keyboard.press('Enter')
   assert.deepEqual(await caret(p),[3,1])
+  await content(p).click({button:'right'})
+  await click('段落')
   await click('列表')
   await p.keyboard.insertText('列表项')
   await p.keyboard.press('Control+/')

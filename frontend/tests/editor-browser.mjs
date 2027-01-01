@@ -41,7 +41,7 @@ export const clean=p=>p.locator('.status').filter({hasText:'已保存'}).waitFor
 export const dirty=p=>p.locator('.status').filter({hasText:'未保存'}).waitFor()
 export const pixel='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yD9sAAAAASUVORK5CYII='
 
-// Mount the production editor, toolbar and typography dialog. Only storage
+// Mount the production editor, context menu and typography dialog. Only storage
 // and shell navigation are replaced, so the keyboard tests don't depend
 // on a particular version of the workspace IPC.
 export async function writing(t,first={},second={},size={width:1360,height:960}) {

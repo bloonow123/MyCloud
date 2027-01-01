@@ -6,7 +6,7 @@ import type {Typography} from './typography'
 export interface Tab {
   path:string; version:string; editor:NoteEditor; dirty:boolean; writing:boolean
   other:''|'changed'|'missing'|'unreadable'; mode:Mode; error:string
-  headings:Heading[]; points:LocalPoint[]; line:number; column:number; selected:boolean
+  headings:Heading[]; points:LocalPoint[]; line:number; column:number
 }
 type Conflict={tab:Tab;disk:Disk|null;local:string}
 
@@ -63,7 +63,7 @@ export function useDocuments(host:Ref<HTMLElement|undefined>, library:Ref<Librar
   function attach(session:string,path:string,disk:Disk){
     const tab=shallowReactive<Tab>({
       path,version:disk.version,editor:undefined!,dirty:false,writing:false,mode:'live',other:'',error:'',
-      headings:[],points:[],line:1,column:1,selected:false,
+      headings:[],points:[],line:1,column:1,
     })
     const locate=(url:string)=>call<Location|{folder:string}>(session,'locate',{path:tab.path,url})
     tab.editor=createEditor(host.value!,{
@@ -71,7 +71,7 @@ export function useDocuments(host:Ref<HTMLElement|undefined>, library:Ref<Librar
       changed(view,textChanged){
         const selection=view.state.selection.main
         const line=view.state.doc.lineAt(selection.head)
-        tab.selected=!selection.empty;tab.line=line.number;tab.column=selection.head-line.from+1
+        tab.line=line.number;tab.column=selection.head-line.from+1
         if(textChanged&&tab.editor)tab.dirty=tab.editor.isDirty()
       },
       modeChanged:mode=>tab.mode=mode,

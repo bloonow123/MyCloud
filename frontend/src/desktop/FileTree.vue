@@ -97,7 +97,7 @@ defineExpose({reveal,refreshGit})
 <template>
   <div ref="heading" class="tree-heading" :class="{current:focus===''}">
     <button class="root" :aria-expanded="rootOpen" :title="name" @click="rootOpen=!rootOpen">
-      <ChevronDown v-if="rootOpen"/><ChevronRight v-else/><strong>{{name}}</strong>
+      <ChevronDown v-if="rootOpen"/><ChevronRight v-else/><strong>目录</strong>
       <span v-if="marks.size" class="git-mark" :title="labels['●']" aria-hidden="true">●</span>
     </button>
     <button class="icon" title="新建文章 (Ctrl+N)" aria-label="新建文章" @click="emit('action','file','')"><FilePlus2/></button>

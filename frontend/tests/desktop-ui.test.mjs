@@ -52,6 +52,13 @@ async function launcher(t,notes,width){
       unregisterCallback(id){callbacks.delete(id)},
       async invoke(cmd,a){
         if(cmd==='plugin:event|listen'){listeners.set(a.event,callbacks.get(a.handler));return a.handler}
+        if(cmd==='snap_button'){window.snapRect=a;return}
+        if(cmd==='plugin:window|destroy'){window.exited=true;return}
+        if(cmd==='plugin:window|is_maximized')return false
+        if(cmd==='paste_markdown'){
+          window.rebased=a
+          return a.text.replace('甲.assets/','乙.assets/')
+        }
         if(cmd.startsWith('plugin:'))return
         if(cmd==='current_library')return active?snapshot():null
         if(cmd==='article_changes'){
@@ -132,6 +139,116 @@ async function manage(p,path,action){
   await p.locator('.file-actions button').filter({hasText:action}).click()
 }
 
+test('workspace: no fixed tools, status saves, searches work across the map and the close button protects edits',async t=>{
+  const p=await desk(t,{'甲.md':'初稿','领域/文章.md':'文章内容'},820)
+  const btn=name=>p.getByRole('button',{name,exact:true})
+  await open(p,'甲')
+  await p.waitForFunction(()=>window.snapRect?.height>0)
+  assert.equal(await p.locator('.tools,.lookup,.selection-menu').count(),0)
+  assert.equal(await p.locator('header .tabs').count(),1)
+  assert.equal(await p.locator('.tree-heading strong').innerText(),'目录')
+  await content(p).press('Control+End')
+  await type(p,'续')
+  await btn('未保存').click()
+  await status(p,'已保存到本机')
+  assert.equal(await p.evaluate(()=>window.disk['甲.md']),'初稿续')
+  await content(p).press('Control+End')
+  await type(p,'草稿')
+  for(const map of [false,true]){
+    if(map)await btn('知识云图').click()
+    for(const [command,name] of [['Control+p','快速打开'],['Control+Shift+f','全文搜索']]){
+      assert.equal(await btn(name).count(),0)
+      await p.keyboard.press(command)
+      await p.getByRole('textbox',{name}).waitFor()
+      await p.keyboard.press('Escape')
+      await p.locator('dialog[open]').waitFor({state:'hidden'})
+    }
+  }
+  await p.keyboard.press('Alt+ArrowLeft')
+  await content(p).waitFor()
+  await btn('关闭 MyCloud').click()
+  await p.getByRole('dialog',{name:'退出 MyCloud？'}).waitFor()
+  await p.waitForFunction(()=>window.snapRect.height===0)
+  assert.equal(await p.evaluate(()=>window.exited),undefined)
+  await btn('取消').click()
+  await p.waitForFunction(()=>window.snapRect.height>0)
+  assert.equal(await content(p).innerText(),'初稿续草稿')
+  await btn('关闭 MyCloud').click()
+  await btn('保存并退出').click()
+  await p.waitForFunction(()=>window.exited)
+  assert.equal(await p.evaluate(()=>window.disk['甲.md']),'初稿续草稿')
+})
+
+test('editor menu preserves selections, inserts at a caret and offers only safe commands in reading mode',async t=>{
+  const p=await desk(t,{'甲.md':'测试文字'},820)
+  await open(p,'甲')
+  const menu=p.locator('.editor-menu')
+  const btn=name=>menu.getByRole('button',{name,exact:true})
+  const show=()=>content(p).locator('.cm-line').first().click({button:'right',position:{x:9,y:12}})
+  await content(p).press('Control+a')
+  await show()
+  await btn('加粗').click()
+  await content(p).press('Control+s')
+  await status(p,'已保存到本机')
+  assert.equal(await p.evaluate(()=>window.disk['甲.md']),'**测试文字**')
+  await content(p).press('Control+z')
+  await content(p).press('Control+End')
+  await p.mouse.click(780,436,{button:'right'})
+  await btn('插入').hover()
+  await btn('表格').click()
+  await p.locator('.mc-grid td').first().waitFor()
+  await p.getByLabel('显示模式').selectOption('read')
+  await show()
+  await btn('查找').waitFor()
+  assert.equal(await menu.getByRole('button').count(),3)
+  assert.equal(await btn('插入').count(),0)
+  assert.equal(await btn('粘贴').count(),0)
+  await btn('查找').click()
+  await p.locator('.cm-search').waitFor()
+})
+
+test('clipboard actions keep the source for cross-article links and reject pasting over a changed selection',async t=>{
+  const p=await desk(t,{'甲.md':'![图](甲.assets/图.png)','乙.md':''})
+  await open(p,'甲')
+  // Use a private in-page clipboard, never read/write the host clipboard.
+  await p.evaluate(()=>{
+    document.execCommand=cmd=>{
+      const data=window.copiedData=new DataTransfer()
+      const e=new ClipboardEvent(cmd,{bubbles:true,cancelable:true,clipboardData:data})
+      document.activeElement.dispatchEvent(e)
+      return e.defaultPrevented
+    }
+    Object.defineProperty(navigator,'clipboard',{value:{read:async()=>{
+      if(window.delayRead)await new Promise(resolve=>window.finishPaste=resolve)
+      const data=window.copiedData
+      return [{types:['text/plain','text/html'],getType:async type=>new Blob([data.getData(type)],{type})}]
+    }}})
+  })
+  const menu=p.locator('.editor-menu')
+  const run=async name=>{
+    await content(p).locator('.cm-line').first().click({button:'right',position:{x:7,y:10}})
+    await menu.getByRole('button',{name,exact:true}).click()
+  }
+  await p.getByLabel('显示模式').selectOption('raw')
+  await content(p).press('Control+a')
+  await run('复制')
+  await open(p,'乙')
+  await p.getByLabel('显示模式').selectOption('raw')
+  await run('粘贴')
+  await status(p,'未保存')
+  assert.equal(await p.evaluate(()=>window.rebased.source),'甲.md')
+  assert.equal(await content(p).innerText(),'![图](乙.assets/图.png)')
+  await content(p).press('Control+a')
+  await p.evaluate(()=>window.delayRead=true)
+  await run('粘贴')
+  await p.waitForFunction(()=>window.finishPaste!==undefined)
+  await content(p).press('Control+End')
+  await type(p,'补充')
+  await p.evaluate(()=>window.finishPaste())
+  await p.locator('.toast').filter({hasText:'重新插入'}).waitFor()
+  assert.equal(await content(p).innerText(),'![图](乙.assets/图.png)补充')
+})
+
 test('directory links reveal the tree without replacing the active draft',async t=>{
   const note='# 导航\n\n[目录](目录/)\n\n[正文](目录/文章.md)\n\n末段'
   const p=await desk(t,{'首页.md':note,'目录/文章.md':'详情'})
@@ -150,7 +267,7 @@ test('directory links reveal the tree without replacing the active draft',async 
   assert.match(await content(p).innerText(),/继续写/)
   assert.equal(await p.locator('.tab').count(),1)
   assert.equal(await p.evaluate(()=>window.disk['首页.md']),note)
-  await p.getByRole('button',{name:'阅读',exact:true}).click()
+  await p.getByLabel('显示模式').selectOption('read')
   await root.click()
   await p.locator('.mc-link[data-url="目录/"]').click()
   await p.locator('nav').waitFor()
@@ -257,10 +374,12 @@ test('About: closing from the workspace keeps the unsaved document and restores 
   await open(p,'甲')
   await content(p).press('Control+End')
   await type(p,'增补')
+  await p.getByRole('button',{name:'排版设置'}).click()
   await p.getByRole('button',{name:'关于 MyCloud'}).click()
   const dialog=p.getByRole('dialog',{name:'关于 MyCloud'})
   await dialog.getByRole('button',{name:'第三方声明'}).click()
   await dialog.getByRole('button',{name:'关闭窗口'}).click()
+  await p.getByRole('button',{name:'取消',exact:true}).click()
   await p.waitForFunction(()=>document.activeElement.matches('.cm-content'))
   assert.equal(await content(p).innerText(),'原文增补')
   assert.deepEqual(await p.evaluate(()=>window.disk),{'甲.md':'原文'})
@@ -295,10 +414,10 @@ test('windowing, tab position, dirty buffer and selection survive mode changes a
   await open(p,'乙')
   await p.getByRole('tab',{name:'甲'}).click()
   await p.keyboard.press('Control+/')
-  await p.locator('.modes').getByText('阅读').click()
+  await p.getByLabel('显示模式').selectOption('read')
   await p.keyboard.type('ignored')
-  await p.locator('.modes').getByText('即时编辑').click()
-  await p.getByText('切换知识库',{exact:false}).click()
+  await p.getByLabel('显示模式').selectOption('live')
+  await p.getByRole('button',{name:'切换知识库：笔记'}).click()
   await p.getByRole('button',{name:'放弃修改'}).click()
   await p.evaluate(()=>window.cancelPicker=true)
   await p.getByRole('button',{name:'打开知识库'}).click()
@@ -408,6 +527,7 @@ test('collect pins the original selection across a reload, then allows a fresh u
   await open(p,'甲')
   await content(p).press('Control+a')
   const collect=p.getByRole('button',{name:'收为知识点'})
+  await content(p).locator('.cm-line').filter({hasText:/天气预报|量子力学/}).first().click({button:'right',position:{x:8,y:11}})
   await collect.click()
   assert.equal(await p.locator('#point-name').inputValue(),'量子力学')
   await p.evaluate(()=>window.change('甲.md','天气预报\n\n量子力学'))
@@ -418,6 +538,7 @@ test('collect pins the original selection across a reload, then allows a fresh u
   await status(p,'已保存')
   await content(p).press('Control+Home')
   await p.keyboard.press('Shift+End')
+  await content(p).locator('.cm-line').filter({hasText:/天气预报|量子力学/}).first().click({button:'right',position:{x:8,y:11}})
   await collect.click()
   assert.equal(await p.locator('#point-name').inputValue(),'天气预报')
   await p.getByText('插入标记',{exact:true}).click()
@@ -508,7 +629,7 @@ test('diagnostics allow locating but not repairing an unverified target',async t
       {...source,target:'缺失.md',message:'文章不存在',repairable:true},
     ]
   })
-  await p.getByText('检查链接',{exact:true}).click()
+  await p.getByRole('button',{name:'检查链接'}).click()
   const locked=p.locator('.occurrence').filter({hasText:'被占用.md'})
   await locked.waitFor()
   assert.equal(await locked.getByText('修复…').count(),0)

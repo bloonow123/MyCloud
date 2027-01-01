@@ -25,7 +25,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 trash = {version = "5.4.2", default-features = false, features = ["coinit_apartmentthreaded"] }
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemServices", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading"] }
 
 [profile.release]
 strip = true

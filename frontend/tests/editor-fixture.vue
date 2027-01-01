@@ -5,12 +5,12 @@ import 'katex/dist/katex.min.css'
 import '../src/style.css'
 import '../src/desktop/theme.css'
 import { createEditor } from '../src/editor'
-import EditorTools from '../src/desktop/EditorTools.vue'
+import EditorMenu from '../src/desktop/EditorMenu.vue'
 import TypographyDialog from '../src/desktop/TypographyDialog.vue'
 import { loadTypography, typographyStyle } from '../src/desktop/typography'
 
 const typography=ref(loadTypography()), settings=ref(false)
-const host=ref(), line=ref(1), status=ref(''), active=ref('a'), mode=ref('live')
+const menu=ref(),host=ref(), line=ref(1), status=ref(''), active=ref('a'), mode=ref('live')
 const all={}, modes={a:'live',b:'live'}, editor=shallowRef()
 const labels={live:'即时编辑',raw:'源码',read:'阅读'}
 const structure=window.structure={}
@@ -77,15 +77,15 @@ watch(typography,v=>{for (const e of Object.values(all)) e.measure(v.paragraphGa
 </script>
 
 <template>
-  <main :style="typographyStyle(typography)" style="height:100vh;--settings-width:330px">
+  <main :style="typographyStyle(typography)" style="height:100vh">
     <header>
       <button v-for="(name,id) in {a:'甲',b:'乙'}" :key="id" role="tab" :aria-selected="active===id" @click="tab(id)">{{name}}</button>
       <button v-for="(label,m) in labels" :key="m" @click="editor.setMode(m)">{{label}}</button>
       <button @click="settings=true">排版设置</button>
       <button @click="save">保存</button>
     </header>
-    <EditorTools :readonly="mode==='read'" @run="editor.run($event)" />
-    <div class="paper"><div ref="host" class="editors replacing"></div></div>
+    <EditorMenu v-if="editor" ref="menu" :editor="editor" />
+    <div class="paper"><div ref="host" class="editors replacing" @contextmenu="menu?.open($event)"></div></div>
     <footer><span class="stat">第 {{line}} 行</span><span class="status">{{status}}</span></footer>
     <TypographyDialog v-if="settings" v-model="typography" :source="mode==='raw'" :paper="host" @close="closeSettings"/>
   </main>

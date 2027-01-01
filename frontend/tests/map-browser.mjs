@@ -26,7 +26,6 @@ before(async()=>{
           createApp({render(){return h(Knowledge,{
             ...state,
             onOpen: place=>window.locationRead=place,
-            onSearch: full=>window.searchRequest=full,
             onWarn: message=>window.warning=message,
             onBack: ()=>state.visible=false,
           })}}).mount('#app')

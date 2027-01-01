@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
-import { ArrowLeft, ArrowUpRight, Check, FileText, Link2, ListTree, Network, Pencil, Plus, Search, X } from '@lucide/vue'
+import { ArrowLeft, ArrowUpRight, Check, FileText, Link2, ListTree, Network, Pencil, Plus, X } from '@lucide/vue'
 import { call, errorMessage, type Library, type Location, type Place, type Point, type Todos } from './desktop/api'
 import type { Citation, Layer } from './citations'
 import { isLit, mapPoints, type KnowledgePoint } from './points'
@@ -8,7 +8,7 @@ import PointMap from './PointMap.vue'
 import TraceDialog from './TraceDialog.vue'
 
 const props=defineProps<{visible:boolean; library:Library; points:Point[]; refreshKey:number}>()
-const emit=defineEmits<{back:[]; open:[place:Place]; search:[full:boolean]; warn:[message:string]}>()
+const emit=defineEmits<{back:[]; open:[place:Place]; warn:[message:string]}>()
 const map=ref<InstanceType<typeof PointMap>>()
 const trace=ref<InstanceType<typeof TraceDialog>>()
 const selected=ref<string>()
@@ -161,13 +161,11 @@ watch([current,layer,()=>props.visible,()=>props.library.generation],async ([poi
 
 <template>
   <section class="knowledge" aria-label="知识云图工作区">
-    <div class="top">
+    <div class="top" data-tauri-drag-region="deep">
       <button @click="emit('back')"><ArrowLeft/>返回文章</button>
       <div class="brandmark"><Network/>知识云图</div>
       <span class="counts">{{ points.length-(todos?.items.length ?? 0) }} 个知识点 · {{ todos?.items.length ?? 0 }} 个待办</span>
       <button v-if="current || area" class="panel-toggle" @click="showList=!showList"><ListTree/>{{ showList?'查看详情':'知识点列表' }}</button>
-      <button title="快速打开 (Ctrl+P)" @click="emit('search',false)"><Search/>快速打开</button>
-      <button title="全文搜索 (Ctrl+Shift+F)" @click="emit('search',true)"><FileText/>全文搜索</button>
       <button class="primary" :disabled="!todos || !!todoError || saving" @click="openTodo()"><Plus/>新建灰点</button>
     </div>
     <div v-if="todoError" class="banner" role="alert">
@@ -266,7 +264,8 @@ watch([current,layer,()=>props.visible,()=>props.library.generation],async ([poi
 <style scoped>
 .knowledge { display:flex; flex-direction:column; width:100%; height:100%; color:var(--ink); background:var(--mc-paper,white) }
 .top,.brandmark,.line,.todo-actions,.list-mode,.banner { display:flex; align-items:center; gap:8px }
-.top { height:52px; flex:none; border-bottom:1px solid var(--line); padding:0 14px; gap:12px }
+.top { height:var(--caption-height,46px); flex:none; border-bottom:1px solid var(--line); padding:0 14px; gap:12px; user-select:none }
+.knowledge .top { padding-right:calc(var(--caption-width,0px) + 12px) }
 .top>button:first-child { color:var(--accent) }
 .panel-toggle { display:none }
 .brandmark { font-size:17px; font-weight:650; margin-right:auto; padding-left:16px; border-left:1px solid var(--line) }

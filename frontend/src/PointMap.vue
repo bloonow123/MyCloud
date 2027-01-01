@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, triggerRef, watch } from 'vue'
 import { ListTree, Maximize, Minus, Plus } from '@lucide/vue'
-import { layoutPoints, updateMap, type Area, type Layout, type Position } from './mapLayout'
-import { clouds, paintCloud, shorelines, type Cloud } from './mapClouds'
+import { layoutPoints, updateMap, type Area, type Position } from './mapLayout'
+import { clouds, paintCloud, type Cloud } from './mapClouds'
 import { connections, type Connection, type Layer } from './citations'
 import { isLit, type KnowledgePoint } from './points'
 
@@ -21,11 +21,10 @@ const emit = defineEmits<{
 const layers = {region:'领域',group:'方向',point:'知识'}
 const levels=Object.keys(layers) as Layer[]
 const canvas=ref<HTMLCanvasElement>()
-const layout=shallowRef<Layout>({dots:new Map(),regions:[],groups:[]})
+const layout=shallowRef(layoutPoints([],[]))
 const colors=new Map<string,string>()
-const coasts=computed(()=>shorelines(layout.value))
-const regions=computed(()=>clouds(coasts.value.regions,colors))
-const groups=computed(()=>clouds(coasts.value.groups,colors))
+const regions=computed(()=>clouds(layout.value.coasts.regions,colors))
+const groups=computed(()=>clouds(layout.value.coasts.groups,colors))
 // The link projection can change independently of the spatial layout.
 const graph=shallowRef(layout.value)
 const regionEdges=computed(()=>connections(graph.value,'region'))
@@ -123,7 +122,11 @@ function advance(now:number) {
 }
 watch(layer,level=>emit('level',level),{immediate:true})
 
-function overview() {
+// The overview is the 100% reference, not the current camera. Recompute it
+// when the bounds change even if a manual zoom or pan keeps the camera still.
+const overview=shallowRef({x:0,y:0,z:1})
+function measureOverview() {
+  if(!hasContent.value||!width||!height)return {x:0,y:0,z:1}
   const {dots,regions,groups}=layout.value
   if (dots.size===1 && regions.length===1 && regions[0].members.length===1 && !groups.length) {
     const {x,y}=dots.values().next().value!
@@ -151,7 +154,7 @@ function zoomStops(full:number) {
 function fit(animate=false) {
   if (!width || !height || !hasContent.value) return
   moved=false
-  travel({...overview(),depth:0},animate?300:0)
+  travel({...overview.value,depth:0},animate?300:0)
 }
 function goTo(level:Layer, center?:Position|Area) {
   const {dots,regions,groups}=layout.value
@@ -159,7 +162,7 @@ function goTo(level:Layer, center?:Position|Area) {
   moved=true
   const depth=levels.indexOf(level)
   const duration=Math.abs(view.value.depth-depth)>1 ? 420 : 300
-  const full=overview()
+  const full=overview.value
   const z=zoomStops(full.z)[level]
   if (level==='region') {
     if (center && 'members' in center && !center.members.length) {
@@ -203,7 +206,7 @@ function zoom(factor:number,x=width/2,y=(height-44)/2) {
   const z=clamp(base.z*factor)
   const delta=1/current.z-1/z
   let depth=Math.round(base.depth)
-  const stops=zoomStops(overview().z)
+  const stops=zoomStops(overview.value.z)
   const boundaries=[Math.sqrt(stops.region*stops.group),Math.sqrt(stops.group*stops.point)]
   // A small dead band prevents flickering when the wheel reverses at a boundary.
   while (depth<boundaries.length && z>boundaries[depth]*1.02) depth++
@@ -652,6 +655,7 @@ watch([()=>props.points,()=>props.directories],([points,dirs])=>{
   const hadFocus=!!selected()
   tracedArea=undefined
   layout.value=layoutPoints(points,dirs,layout.value)
+  overview.value=measureOverview()
   graph.value=layout.value
   hover()
   if (!hasContent.value) { moved=false;motion=undefined }
@@ -670,6 +674,7 @@ const observer=new ResizeObserver(([entry])=>{
   const first=!width
   const narrower=entry.contentRect.width<width
   width=entry.contentRect.width; height=entry.contentRect.height
+  overview.value=measureOverview()
   if (!moved) fit()
   if (props.selected && (first || (narrower && view.value.depth>=1.5))) reveal(props.selected)
   drawSoon()
@@ -689,10 +694,10 @@ onUnmounted(()=>{observer.disconnect();cancelAnimationFrame(frame)})
     <button v-if="links.length" class="trace" @click="emit('trace',links)"><ListTree/>引用清单</button>
     <div class="legend"><i/>亮点<i/>灰点</div>
     <div class="zoom">
-      <button aria-label="缩小云图" :disabled="view.z<=low" @click="zoom(1/zoomStep)"><Minus/></button>
-      <span>{{ Math.round(view.z*100) }}%</span>
-      <button aria-label="放大云图" :disabled="view.z>=high" @click="zoom(zoomStep)"><Plus/></button>
-      <button aria-label="适应画布" title="适应画布" @click="fit(true)"><Maximize/></button>
+      <button aria-label="缩小云图" :disabled="!hasContent||view.z<=low" @click="zoom(1/zoomStep)"><Minus/></button>
+      <span title="相对于全景视野的缩放比例">{{ hasContent ? Math.round(view.z/overview.z*100) : 100 }}%</span>
+      <button aria-label="放大云图" :disabled="!hasContent||view.z>=high" @click="zoom(zoomStep)"><Plus/></button>
+      <button aria-label="适应画布" title="适应画布 (100%)" :disabled="!hasContent" @click="fit(true)"><Maximize/></button>
     </div>
   </div>
 </template>

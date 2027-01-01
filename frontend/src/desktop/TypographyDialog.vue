@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { CodeXml, Monitor, RotateCcw, Type, X } from '@lucide/vue'
+import { CodeXml, Info, Monitor, RotateCcw, Type, X } from '@lucide/vue'
 import { controls, defaults, typographyKey, typographyStyle, type Metric, type Typography } from './typography'
 
 const settings=defineModel<Typography>({required:true})
 const props=defineProps<{source:boolean; paper?:HTMLElement}>()
-const emit=defineEmits<{close:[]}>()
+const emit=defineEmits<{close:[];about:[]}>()
 const original=settings.value
 const modal=ref<HTMLDialogElement>()
 const code=ref(props.source)
@@ -53,7 +53,7 @@ function apply() {
 </script>
 
 <template>
-  <dialog ref="modal" aria-label="排版设置" :style="typographyStyle(settings)" @cancel.prevent="cancel" @click.self="cancel">
+  <dialog ref="modal" class="typography-dialog" aria-label="排版设置" :style="typographyStyle(settings)" @cancel.prevent="cancel" @click.self="cancel">
     <form @submit.prevent="apply">
       <div class="heading">
         <h2>排版设置</h2>
@@ -97,7 +97,9 @@ function apply() {
       </div>
       <div class="bottom">
         <p v-if="error" role="alert">{{ error }}</p>
-        <div v-else class="local"><Monitor/>仅保存在这台电脑上</div>
+        <div v-else class="local"><Monitor/>仅保存在这台电脑上
+          <button type="button" class="about" @click="emit('about')"><Info/>关于 MyCloud</button>
+        </div>
         <div class="buttons">
           <button type="button" class="reset" title="恢复全部排版默认值" @click="settings={...defaults}"><RotateCcw/>恢复默认</button>
           <button type="button" class="cancel" @click="cancel">取消</button>
@@ -110,27 +112,27 @@ function apply() {
 
 <style scoped>
 dialog {
-  inset:0 auto 0 0; margin:0; width:var(--settings-width); height:100dvh; max-height:100dvh;
-  border-radius:0; background:var(--mc-paper); border-right:1px solid var(--line);
-  box-shadow:5px 0 22px #183e370b;
+  margin:auto; width:min(438px,94vw); height:min(710px,92dvh);
+  border-radius:14px; background:var(--mc-paper); border:1px solid var(--line);
+  box-shadow:0 16px 54px #163c3338;
 }
-dialog::backdrop { background:transparent }
+dialog::backdrop { background:#17332c33 }
 form { height:100%; display:flex; flex-direction:column; font-size:14px }
 .heading,.buttons,.local,.number,.sections { display:flex; align-items:center }
-.heading { justify-content:space-between; padding:19px 16px 15px 22px }
+.heading { justify-content:space-between; padding:14px 16px 10px 22px }
 h2 { font-size:19px; font-weight:650 }
 .sections { margin:0 20px; background:var(--sidebar); padding:4px; border-radius:9px }
 .sections button { flex:1; color:var(--muted); height:32px; font-size:13px }
 .sections button[aria-pressed=true] {
   background:var(--mc-paper); color:var(--accent); box-shadow:0 1px 5px #183e3714; font-weight:600;
 }
-.controls { flex:1; overflow:auto; padding:22px 22px 16px }
+.controls { flex:1; overflow:auto; padding:16px 22px 12px }
 .family { display:block }
 select,.number { border:1px solid #cadad3; background:#fff; border-radius:7px; color:var(--ink) }
 select { display:block; width:100%; font:inherit; height:36px; margin-top:9px; padding:0 7px }
 .metric {
-  display:grid; grid-template-columns:1fr auto; align-items:center; gap:6px;
-  margin-top:17px;
+  display:grid; grid-template-columns:1fr auto; align-items:center; gap:4px;
+  margin-top:12px;
 }
 .number { padding-right:8px; color:var(--muted); font-size:12px; gap:2px }
 .number input {
@@ -151,15 +153,16 @@ input[type=range]:focus-visible { outline:2px solid var(--accent); outline-offse
 .tip,.local { color:var(--muted); font-size:12px; line-height:1.65 }
 .tip { margin-top:10px }
 .specimen {
-  margin-top:22px; padding:17px 14px; border-radius:9px; overflow-wrap:anywhere;
+  margin-top:12px; padding:10px 12px; border-radius:9px; overflow-wrap:anywhere;
   background:linear-gradient(100deg,#edf5f1 10%,#edf5f166),url('./mountains.svg') right bottom / cover;
 }
 .specimen span { font:var(--text-size)/var(--text-height) var(--text-font) }
 .specimen code { font:var(--code-size)/var(--block-height) var(--code-font) }
-.bottom { padding:14px 20px 19px; border-top:1px solid var(--line) }
+.bottom { padding:10px 20px 12px; border-top:1px solid var(--line) }
 .bottom [role=alert] { color:var(--mc-citation); font-size:13px }
 .local { gap:6px }
-.buttons { margin-top:12px; gap:9px }
+.about { margin-left:auto; height:25px; padding:0 4px; font-size:12px; color:var(--accent) }
+.buttons { margin-top:8px; gap:9px }
 .bottom svg { width:15px; height:15px }
 .reset { margin-right:auto; gap:6px; color:var(--muted); padding:0 4px }
 .cancel { border:1px solid var(--line); padding-inline:14px }

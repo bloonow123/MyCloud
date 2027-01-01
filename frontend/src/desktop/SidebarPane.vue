@@ -56,12 +56,12 @@ function end(e:PointerEvent){
 
 <style scoped>
 .side-pane { position:relative; flex:none; min-height:0; container-type:inline-size }
-aside { width:100%; height:100%; padding-bottom:7px; font-size:13px; overflow-y:auto }
+aside { --inset:14px; width:100%; height:100%; padding:0 var(--inset) 7px; font-size:13px; overflow-y:auto }
 .divider { position:absolute; inset:0 -4px 0 auto; width:9px; z-index:5; cursor:col-resize; touch-action:none; user-select:none }
 .divider::before { content:""; display:block; margin:auto; width:3px; height:100%; transition:background .1s }
 .divider:hover::before,.divider:focus-visible::before,.dragging .divider::before { background:var(--accent) }
 .dragging { user-select:none }
 @container (max-width:214px) {
-  aside { padding-inline:9px }
+  aside { --inset:9px }
 }
 </style>

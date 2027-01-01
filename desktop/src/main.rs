@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod caption;
+#[cfg(windows)]
 mod fonts;
 mod git;
 
@@ -360,6 +362,8 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Desktop::default())
         .invoke_handler(tauri::generate_handler![
+            #[cfg(windows)]
+            caption::snap_button,
             list_fonts,
             current_library,
             select_library,

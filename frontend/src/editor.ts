@@ -18,7 +18,8 @@ import { editorText } from './editorText'
 
 export type { Heading, LocalPoint }
 export type Mode = 'live' | 'raw' | 'read'
-export type Tool = 'undo'|'redo'|'find'|'h1'|'h2'|'bold'|'italic'|'code'|'quote'|'list'|'math'|'link'|'table'|'block'
+export type Tool = 'undo'|'redo'|'find'|'body'|'h1'|'h2'|'h3'|'bold'|'italic'|'code'|'quote'|'list'|'math'|'link'|'table'|'block'
+export type ClipboardAction = 'copy'|'cut'|'paste'|'delete'
 export type EditorOptions = LinkActions & {
   text:string
   path:()=>string
@@ -71,7 +72,7 @@ function format(view: EditorView, action: Tool) {
   if (action === 'redo') return redo(view)
   if (action === 'find') return openSearchPanel(view)
 
-  const prefix = {h1:'# ', h2:'## ', quote:'> ', list:'- '}
+  const prefix = {body:'',h1:'# ', h2:'## ',h3:'### ',quote:'> ',list:'- '}
   if (action in prefix) {
     const marker = prefix[action as keyof typeof prefix]
     const line = state.doc.lineAt(from)
@@ -79,8 +80,9 @@ function format(view: EditorView, action: Tool) {
     const changes = []
     for (let n = line.number; n <= end.number; n++) {
       const current = state.doc.line(n)
-      const remove = current.text.startsWith(marker)
-      const old = remove ? marker : marker.startsWith('#') ? /^#{1,6} /.exec(current.text)?.[0] : ''
+      const remove = marker!=='' && current.text.startsWith(marker)
+      const old = action==='body' ? /^(?:#{1,6}|>|[-*+]|\d+[.)])\s+/.exec(current.text)?.[0]
+        : remove ? marker : marker.startsWith('#') ? /^#{1,6} /.exec(current.text)?.[0] : ''
       changes.push({from: current.from, to: current.from + (old?.length ?? 0), insert: remove ? '' : marker})
     }
     const description = state.changes(changes)
@@ -222,6 +224,13 @@ export function createEditor(parent:HTMLElement, opts:EditorOptions) {
     if (tree!==false) {
       const token=crypto.randomUUID()
       data.setData(originType,token)
+      // WebView2's async clipboard reader cannot see the event's private
+      // MIME type. Mirror only the opaque handle and literal, escaped text.
+      const span=document.createElement('span')
+      span.dataset.mycloud=token
+      span.style.whiteSpace='pre-wrap'
+      span.textContent=text
+      data.setData('text/html',span.outerHTML)
       copied={token,library:opts.library,path:opts.path(),text,references:tree && copyReferences(state,tree)}
     }
     if (event.type==='cut' && !state.readOnly) {
@@ -237,12 +246,12 @@ export function createEditor(parent:HTMLElement, opts:EditorOptions) {
       void insertImage(image)
       return true
     }
-    const path=opts.path()
-    const origin=copied
+    return pasteSource(v,data.getData('text/plain').replace(/\r\n?/g,'\n'),data.getData(originType))
+  }
+  function pasteSource(v:EditorView,text:string,token:string) {
+    const path=opts.path(),origin=copied
     if (!opts.pasteFrom || !origin || origin.library!==opts.library || origin.path===path ||
-        data.getData(originType)!==origin.token) return false
-    const text=data.getData('text/plain').replace(/\r\n?/g,'\n')
-    if (text!==origin.text) return false
+        token!==origin.token || text!==origin.text) return false
     const before=v.state
     const tree=rebaseTree(before)
     if (tree===false) return false
@@ -261,6 +270,47 @@ export function createEditor(parent:HTMLElement, opts:EditorOptions) {
       error=>insert(text,'已按原文粘贴，未自动调整路径，请核对链接和图片。'+(error instanceof Error?error.message:String(error))),
     ).catch(report)
     return true
+  }
+
+  async function clipboard(action:ClipboardAction) {
+    const before=view.state,path=opts.path()
+    if (view.compositionStarted || (before.readOnly && action!=='copy')) return
+    view.focus()
+    if (action!=='paste') {
+      if (before.selection.main.empty) return
+      // Use the same copy event as Ctrl+C. Do not erase on a failed cut.
+      if (action!=='delete' && !document.execCommand('copy')) {
+        opts.warn('未能写入剪贴板，请使用 Ctrl+C。')
+        return
+      }
+      if (action!=='copy' && samePosition(before,path)) {
+        view.dispatch(before.replaceSelection(''),{scrollIntoView:true,userEvent:action==='cut'?'delete.cut':'delete'})
+      }
+      return
+    }
+    try {
+      const [item]=await navigator.clipboard.read()
+      if(!item)return
+      const image=item.types.find(type=>type.startsWith('image/'))
+      if(image){
+        const blob=await item.getType(image)
+        if(samePosition(before,path))await insertImage(new File([blob],'图片.'+image.slice(6),{type:image}))
+        return
+      }
+      if(!item.types.includes('text/plain'))return
+      const text=(await (await item.getType('text/plain')).text()).replace(/\r\n?/g,'\n')
+      if(!text)return
+      const origin=copied
+      let token=''
+      if(origin?.text===text && item.types.includes('text/html')){
+        const html=await (await item.getType('text/html')).text()
+        if(html.includes('data-mycloud="'+origin.token+'"'))token=origin.token
+      }
+      if(!samePosition(before,path)||pasteSource(view,text,token))return
+      view.dispatch(before.replaceSelection(text),{scrollIntoView:true,userEvent:'input.paste',annotations:isolateHistory.of('full')})
+    }catch{
+      if(!destroyed)opts.warn('无法读取剪贴板，请在正文中按 Ctrl+V 粘贴。')
+    }
   }
 
   const keys=Prec.highest(EditorView.domEventHandlers({
@@ -327,7 +377,7 @@ export function createEditor(parent:HTMLElement, opts:EditorOptions) {
   const start=initial.lines>1 && /^(?:# |!\[)/.test(initial.line(1).text) ? initial.line(2).from : 0
   const view=new EditorView({parent,state:buildState(initial,{anchor:start})})
   return {
-    view,insertImage,setMode,
+    view,insertImage,setMode,clipboard,
     text:()=>source.serialize(view.state),
     isDirty:()=>source.dirty(view.state),
     markSaved:(text:string)=>source.markSaved(text),
