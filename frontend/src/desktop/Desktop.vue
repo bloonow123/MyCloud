@@ -5,7 +5,7 @@ import {listen,type UnlistenFn} from '@tauri-apps/api/event'
 import {getCurrentWindow} from '@tauri-apps/api/window'
 import {ArrowLeft,ArrowUpRight,Check,ChevronDown,ChevronRight,FileText,FolderPlus,GitBranch,
   Link2,PanelLeft,PanelLeftClose,Plus,RefreshCw,Save,Settings,X} from '@lucide/vue'
-import type {Mode} from '../editor'
+import {modeLabels,type Mode} from '../editor'
 import Knowledge from '../Knowledge.vue'
 import {call,child,errorMessage,title,type Library,type Place,type Point,type Operation,type Outcome} from './api'
 import {useDocuments,type Tab} from './documents'
@@ -55,7 +55,6 @@ const dirtyIds=computed(()=>new Set(dirty.value.map(t=>t.path)))
 const currentHeading=computed(()=>active.value?.headings.filter(h=>h.line<=active.value!.line).at(-1)?.line)
 const blocked=computed(()=>selecting.value||saving.value||processing.value||opening.value)
 const closing=shallowRef<Tab|'exit'|'switch'>()
-const modes:{name:string;mode:Mode}[]=[{name:'即时编辑',mode:'live'},{name:'源码',mode:'raw'},{name:'阅读',mode:'read'}]
 const targetTabs=computed(()=>{
   const item=closing.value
   return typeof item==='object'?[item]:dirty.value
@@ -478,7 +477,7 @@ watch(sidebar,async()=>{
           <span class="stat" :title="active.path">第 {{active.line}} 行，第 {{active.column}} 列</span>
           <label class="mode" title="切换显示模式">
             <select aria-label="显示模式" :value="active.mode" @change="active.editor.setMode(($event.target as HTMLSelectElement).value as Mode)">
-              <option v-for="m in modes" :key="m.mode" :value="m.mode">{{m.name}}</option>
+              <option v-for="(name,mode) in modeLabels" :key="mode" :value="mode">{{name}}</option>
             </select><ChevronDown/>
           </label>
         </template>

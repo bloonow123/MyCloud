@@ -121,7 +121,7 @@ export function tableEdge(view:EditorView,forward:boolean,remove=false){
 
 export function tableAlignment(divider:string){
   return tableCells(divider).map(({text})=>
-    text.endsWith(':') ? (text.startsWith(':')?'center':'right') : 'left')
+    text.endsWith(':') ? (text.startsWith(':')?'center':'right') : text.startsWith(':')?'left':'')
 }
 
 const wrapper=BlockWrapper.create({tagName:'div',attributes:{class:'mc-table mc-grid',role:'table'}})
@@ -163,7 +163,7 @@ export function editableTable(state:EditorState,node:SyntaxNode,span:{from:numbe
         inclusive:true,
         tagName:i===first.number?'th':'td',
         class:active?'mc-cell mc-cell-active':'mc-cell',
-        attributes:{style:'text-align:'+(align[index]??'left'),'data-col':String(index)},
+        attributes:{style:align[index]?'text-align:'+align[index]:'','data-col':String(index)},
       })
       cells.push(cell.range(line.from+start,line.from+stop))
       if(from>line.from+start)ranges.push(edge.range(line.from+start,from))

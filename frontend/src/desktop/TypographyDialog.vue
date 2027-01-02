@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { CodeXml, Info, Monitor, RotateCcw, Type, X } from '@lucide/vue'
+import { modeLabels } from '../editor'
 import { controls, defaults, typographyKey, typographyStyle, type Metric, type Typography } from './typography'
 
 const settings=defineModel<Typography>({required:true})
@@ -9,14 +10,15 @@ const props=defineProps<{source:boolean; paper?:HTMLElement}>()
 const emit=defineEmits<{close:[];about:[]}>()
 const original=settings.value
 const modal=ref<HTMLDialogElement>()
-const code=ref(props.source)
+const sourceTab=ref(props.source)
 const fonts=shallowRef<string[]>()
 const width=ref(0)
 const measure=new ResizeObserver(([entry])=>{width.value=Math.round(entry.contentRect.width)})
 const error=ref('')
-const fontKey=computed(()=>code.value?'codeFont':'textFont')
-const metrics=computed<Metric[]>(()=>code.value
-  ? ['codeSize','sourceHeight','blockHeight']
+const fontKey=computed(()=>sourceTab.value?'sourceFont':'textFont')
+const fontLabel=computed(()=>sourceTab.value?'源码字体':'渲染字体')
+const metrics=computed<Metric[]>(()=>sourceTab.value
+  ? ['sourceSize','sourceHeight']
   : ['textSize','textHeight','paragraphGap','pageWidth'])
 
 onMounted(async()=>{
@@ -60,15 +62,15 @@ function apply() {
         <button type="button" class="icon" aria-label="关闭排版设置" title="取消并关闭 (Esc)" @click="cancel"><X/></button>
       </div>
       <div class="sections" role="group" aria-label="排版类别">
-        <button type="button" :aria-pressed="!code" @click="code=false"><Type/>正文</button>
-        <button type="button" :aria-pressed="code" @click="code=true"><CodeXml/>源码与代码</button>
+        <button type="button" :aria-pressed="!sourceTab" @click="sourceTab=false"><Type/>{{ modeLabels.live }}</button>
+        <button type="button" :aria-pressed="sourceTab" @click="sourceTab=true"><CodeXml/>{{ modeLabels.raw }}</button>
       </div>
       <div class="controls" :key="fontKey">
         <label class="family">
-          {{ code?'代码字体':'正文字体' }}
-          <select :aria-label="code?'代码字体':'正文字体'" :value="settings[fontKey]" :disabled="!fonts"
+          {{ fontLabel }}
+          <select :aria-label="fontLabel" :value="settings[fontKey]" :disabled="!fonts"
             @change="settings={...settings,[fontKey]:($event.target as HTMLSelectElement).value}">
-            <option value="">{{ code?'默认等宽字体':'系统默认字体' }}</option>
+            <option value="">{{ sourceTab?'默认等宽字体':'系统默认字体' }}</option>
             <option v-if="settings[fontKey] && !fonts?.includes(settings[fontKey])" :value="settings[fontKey]">
               {{ settings[fontKey] }}{{ fonts?.length?'（未安装）':'' }}
             </option>
@@ -87,11 +89,12 @@ function apply() {
             :step="controls[key].step" :value="settings[key]" @input="adjust(key,$event)"
             :style="{'--fill':(settings[key]-controls[key].min)/(controls[key].max-controls[key].min)*100+'%'}">
         </div>
-        <p v-if="code" class="tip">源码与代码块共用字体和字号。</p>
-        <p v-else-if="width && width<settings.pageWidth" class="tip">受窗口限制，当前预览宽度为 {{ width }} px。</p>
-        <p v-else class="tip">正文随窗口缩窄，源码始终铺满编辑区。</p>
+        <p v-if="sourceTab" class="tip">仅影响源码显示。按 Ctrl+/ 切换编辑模式。</p>
+        <p v-else class="tip">阅读沿用即时渲染。代码块和表格为渲染字号的 95%。
+          <span v-if="width && width<settings.pageWidth">受窗口限制，当前预览宽度为 {{ width }} px。</span>
+        </p>
         <div class="specimen" aria-label="字体预览">
-          <code v-if="code">let n = 1024;<br>n += 1;</code>
+          <code v-if="sourceTab">## 山间有云<br>案上有**书**。</code>
           <span v-else>山间有云，案上有书。<br>MyCloud 0123</span>
         </div>
       </div>
@@ -156,8 +159,8 @@ input[type=range]:focus-visible { outline:2px solid var(--accent); outline-offse
   margin-top:12px; padding:10px 12px; border-radius:9px; overflow-wrap:anywhere;
   background:linear-gradient(100deg,#edf5f1 10%,#edf5f166),url('./mountains.svg') right bottom / cover;
 }
-.specimen span { font:var(--text-size)/var(--text-height) var(--text-font) }
-.specimen code { font:var(--code-size)/var(--block-height) var(--code-font) }
+.specimen span { display:block; font:var(--text-size)/var(--text-height) var(--text-font) }
+.specimen code { display:block; font:var(--source-size)/var(--source-height) var(--source-font) }
 .bottom { padding:10px 20px 12px; border-top:1px solid var(--line) }
 .bottom [role=alert] { color:var(--mc-citation); font-size:13px }
 .local { gap:6px }

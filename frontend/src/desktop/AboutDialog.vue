@@ -36,7 +36,7 @@ async function openHomepage(){
       <img src="./cloud.svg" alt="">
       <div>
         <strong>MyCloud <span>v{{version}}</span></strong>
-        <div class="credit">© 2026 Bloonow · OpenAI Codex 协助设计、开发与测试</div>
+        <div class="credit">© 2026 Bloonow · GPT 协助设计、开发与测试</div>
       </div>
       <button class="home" :title="homepage" @click="openHomepage">项目主页<ArrowUpRight/></button>
     </div>

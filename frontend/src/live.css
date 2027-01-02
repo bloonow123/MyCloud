@@ -1,49 +1,63 @@
 .cm-live {
   color: var(--ink);
+  --mc-markup: #287a62;
 }
 
+/* CodeMirror measures the line box, not its margins. Keep the breathing
+   room inside the measured line and scale it from the body, not the title. */
 .cm-live .cm-line.mc-heading {
-  color: var(--ink);
-  font-size: 1.05em;
-  font-weight: 650;
-  line-height: 1.48;
-  letter-spacing: -0.015em;
-  padding-block: 0.25em 0.04em;
+  color: #19755e;
+  font-weight: 700;
+  font-synthesis: weight;
+  padding-block: calc(var(--text-size) * var(--heading-space));
 }
 
-.cm-live .cm-line.mc-heading span:not(.mc-link, .mc-preview, .mc-inline-code) {
+.cm-live .cm-line.mc-heading span:not(.mc-link, .mc-preview, .mc-inline-code, .mc-markup) {
   color: inherit;
+  font-weight: inherit;
 }
 
-.cm-live .cm-line.mc-h1 { font-weight: 700; font-size: 1.88em; padding-top: 0; }
-.cm-live .cm-line.mc-h2 { font-size: 1.36em; }
-.cm-live .cm-line.mc-h3 { font-size: 1.17em; }
-.cm-live .mc-strong { font-weight: 700; }
-.cm-live .mc-em { font-style: italic; }
-.cm-live .mc-strike { text-decoration: line-through; }
-.cm-live .mc-link { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
-.cm-live .mc-link[data-url]:hover { background: var(--pale); border-radius: 3px; }
+.cm-live .cm-line.mc-h1 {
+  font-size: 2.4em; line-height: 1.2; --heading-space: 1;
+  color: var(--accent); text-align: center; border-bottom: 1px solid var(--line);
+}
+.cm-live .cm-line.mc-h2 { font-size: 2em; --heading-space: .4 }
+.cm-live .cm-line.mc-h3 { font-size: 1.6em; --heading-space: .5 }
+.cm-live .cm-line.mc-h4 { font-size: 1.3em; --heading-space: .6 }
+.cm-live .cm-line.mc-h5 { font-size: 1.2em; --heading-space: .7 }
+.cm-live .cm-line.mc-h6 { font-size: 1.1em; --heading-space: .95 }
+.cm-live .mc-strong { font-weight: 700; font-synthesis: weight }
+.cm-live .mc-em { font-style: italic; font-synthesis: style }
+.cm-live .mc-strike { color: var(--muted); text-decoration: line-through }
+.cm-live .mc-link { color: var(--accent); text-underline-offset: 3px; }
+.cm-live .mc-link[data-url]:hover { background: var(--pale); border-radius: 3px; text-decoration-line: underline }
+.cm-live .mc-link span:not(.mc-markup) { color: inherit; }
 .cm-live .mc-number { color: var(--accent); }
-.cm-live .mc-bullet { display: inline-block; font-size: 0; width: 15px; text-align: center; }
-.cm-live .mc-bullet::before { content: '•'; color: var(--accent); font-size: 17px; }
+.cm-live .cm-line.mc-list { padding-left: 1.25em; text-indent: -1.25em }
+.cm-live .mc-bullet { display: inline-block; font-size: 0; width: calc(var(--text-size) * .75); text-align: center; text-indent: 0 }
+.cm-live .mc-bullet::before { content: '•'; color: var(--accent); font-size: var(--text-size); }
 
 .cm-live .cm-line.mc-quote {
-  background: #f4f8fe;
-  border-left: 3px solid #8aacdf;
-  color: #485b76;
-  padding: 4px 16px;
+  border-left: 2px solid var(--accent);
+  color: var(--muted);
+  padding: .15em 1em;
 }
 
-.cm-live .cm-line.mc-rule { background: linear-gradient(var(--line), var(--line)) left center / 100% 1px no-repeat; }
+.cm-live .cm-line.mc-rule { background: linear-gradient(var(--accent), var(--accent)) left center / 100% 2px no-repeat; }
 
 .cm-live .cm-line.mc-code, .cm-live .mc-inline-code {
-  font-family: var(--code-font);
   background: #f4f6f9;
 }
-.cm-live .mc-inline-code { font-size: 0.89em; padding: 0.12em 0.35em; border-radius: 4px; color: #325988; }
-.cm-live .cm-line.mc-code { padding-inline: 18px; font-size: var(--code-size); line-height: var(--block-height); }
-.cm-live .cm-line.mc-top { padding-top: 6px; border-radius: 8px 8px 0 0; color: var(--muted); }
-.cm-live .cm-line.mc-bottom { padding-bottom: 2px; border-radius: 0 0 8px 8px; }
+.cm-live .mc-inline-code {
+  padding: 0 .15em; border: 1px solid #17665b42; border-radius: 3px; color: var(--accent);
+}
+.cm-live .cm-content .mc-table .mc-inline-code { font-size: var(--text-size) }
+.cm-live .cm-line.mc-code, .cm-live .mc-table { font-size: .95em }
+.cm-live .cm-line.mc-code { padding-inline: .75em }
+.cm-live .cm-line.mc-fence { display:none }
+.cm-live .cm-line.mc-top { padding-top: calc(var(--text-size) * .25); border-radius: 4px 4px 0 0; }
+.cm-live .cm-line.mc-bottom { padding-bottom: calc(var(--text-size) * .25); border-radius: 0 0 4px 4px; }
+.cm-live .cm-line.mc-top.mc-bottom { border-radius: 4px }
 
 .cm-live .mc-preview {
   cursor: text;
@@ -52,7 +66,6 @@
 }
 .cm-live .mc-preview.mc-invalid {
   color: #a34a33;
-  font: 0.95em var(--code-font);
   white-space: pre-wrap;
 }
 .cm-live .mc-image img {
@@ -69,55 +82,46 @@
 .cm-live .mc-displaymath .katex-display { margin: 0; padding: 0.65em 0; }
 .cm-live .mc-displaymath .katex-display > .katex { min-width: max-content; }
 .cm-live .cm-line.mc-math-source {
-  font:var(--code-size)/var(--block-height) var(--code-font);
-  padding-inline:14px;
+  padding-inline:.75em;
   background:var(--sidebar);
   border-left:2px solid var(--accent);
 }
 .mc-math-result { border-bottom:1px solid var(--line); user-select:none }
-.mc-math-result.mc-invalid { padding:10px; color:var(--muted); font:13px/1.6 var(--text-font) }
+.mc-math-result.mc-invalid { padding:.5em; color:var(--muted) }
 .cm-live .mc-table {
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
 }
 .cm-live .mc-table table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.92em;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.65;
+  font: inherit;
 }
 .cm-live .mc-table :is(th, td) {
-  white-space: nowrap;
-  padding: 7px 16px;
+  padding: calc(var(--text-size) * .2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
 }
-.cm-live .mc-table th { background: #f5f7fb; font-weight: 600; }
+.cm-live .mc-table th { background: #f5f7fb; font-weight: 700; font-synthesis: weight; text-align: center }
 .cm-live .mc-table td { border-top: 1px solid var(--line); }
+.cm-live .mc-table :is(th, td)+:is(th, td) { border-left: 1px solid var(--line); }
 .cm-live .mc-grid {
   display:table;
   width:100%;
   table-layout:fixed;
   border-spacing:0;
-  font-variant-numeric:tabular-nums;
 }
 .cm-live .mc-table-row.cm-line { display:table-row; padding:0 }
 .cm-live .mc-table-divider.cm-line,.mc-table-row > br { display:none }
-.cm-live .mc-grid th span:not(.mc-link,.mc-link *) { color:inherit }
-.cm-live .mc-grid .mc-cell {
-  display:table-cell;
-  font-size:.92em;
-  line-height:1.65;
-  padding:6px 10px;
-  vertical-align:middle;
-  white-space:pre-wrap;
-  overflow-wrap:anywhere;
-}
-.mc-cell+.mc-cell { border-left:1px solid var(--line) }
+.cm-live .mc-grid th span:not(.mc-link,.mc-link *,.mc-markup) { color:inherit }
+.cm-live .mc-grid .mc-cell { display:table-cell }
 .mc-cell::after { content:"\200b" }
 .cm-focused .mc-cell-active { box-shadow:inset 0 0 0 1.5px var(--accent) }
 .mc-cell .mc-inlinemath { display:inline-block; max-width:100%; overflow-x:auto; vertical-align:middle }
 
-.cm-live .mc-link.mc-point { color:var(--mc-citation); text-decoration-style:dotted; text-underline-offset:3px }
+.cm-live .mc-link.mc-point { color:var(--mc-citation); text-decoration:underline dotted; text-underline-offset:3px }
 .cm-live .mc-boundary {
   color:#176452;
   background:#e1f1ea;
@@ -127,7 +131,8 @@
   vertical-align:middle;
 }
 .cm-live .mc-boundary.mc-end { color:#59736b; background:#edf3ef }
-.cm-live .mc-boundary-source { font-family:var(--code-font); font-size:var(--code-size); background:#e9f4ef }
+.cm-live .mc-boundary-source { background:#e9f4ef }
+.cm-live .mc-boundary-source, .cm-live .mc-boundary-source span, .cm-live .mc-markup, .cm-live .mc-markup span { color:var(--mc-markup) }
 .cm-live.reading .mc-preview { cursor:auto }
 .cm-live.reading .mc-link[data-url] { cursor:pointer }
 .cm-live.reading .cm-content { user-select:text }
@@ -158,7 +163,7 @@
   max-height:36vh;
   overflow:auto;
 }
-.mc-tooltip .mc-inline-code { white-space:pre-wrap; font-family:var(--code-font) }
+.mc-tooltip .mc-inline-code { white-space:pre-wrap }
 .mc-tooltip .mc-strong { font-weight:700 }
 .mc-tooltip .mc-em { font-style:italic }
 .mc-tooltip .mc-link { color:var(--accent) }

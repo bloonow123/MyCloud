@@ -17,14 +17,15 @@ import { collectPoint, copyReferences, pasteReferences, structureState, outlineU
 import { editorText } from './editorText'
 
 export type { Heading, LocalPoint }
-export type Mode = 'live' | 'raw' | 'read'
+export const modeLabels = {live:'即时渲染',raw:'源码显示',read:'阅读'} as const
+export type Mode = keyof typeof modeLabels
 export type Tool = 'undo'|'redo'|'find'|'body'|'h1'|'h2'|'h3'|'bold'|'italic'|'code'|'quote'|'list'|'math'|'link'|'table'|'block'
 export type ClipboardAction = 'copy'|'cut'|'paste'|'delete'
 export type EditorOptions = LinkActions & {
   text:string
   path:()=>string
   library:string
-  gap?:number
+  gap:number
   mode?:Mode
   changed:(view:EditorView,textChanged:boolean)=>void
   structure:(headings:Heading[],points:LocalPoint[])=>void
@@ -153,7 +154,7 @@ export function createEditor(parent:HTMLElement, opts:EditorOptions) {
   const display=new Compartment(), spacing=new Compartment()
   const live=[knowledgeMargin,liveMarkdown(opts)]
   let current=opts.mode ?? 'live'
-  let gap=opts.gap ?? 12
+  let gap=opts.gap
   let source=editorText(opts.text)
   let destroyed=false
 

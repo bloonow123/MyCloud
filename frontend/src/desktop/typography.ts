@@ -1,20 +1,20 @@
 export const typographyKey='mycloud:desktop:typography'
 
 export const controls={
-  textSize: {label:'正文字号', min:12, max:32, step:1, unit:'px'},
-  textHeight: {label:'正文行高', min:1.2, max:2.6, step:0.05, unit:'倍'},
+  textSize: {label:'渲染字号', min:12, max:32, step:1, unit:'px'},
+  textHeight: {label:'渲染行高', min:1.2, max:2.6, step:0.05, unit:'倍'},
   paragraphGap: {label:'段间距', min:0, max:48, step:1, unit:'px'},
-  pageWidth: {label:'正文最大宽度', min:420, max:1800, step:1, unit:'px'},
-  codeSize: {label:'代码字号', min:11, max:30, step:1, unit:'px'},
+  pageWidth: {label:'正文宽度', min:420, max:1800, step:1, unit:'px'},
+  sourceSize: {label:'源码字号', min:11, max:30, step:1, unit:'px'},
   sourceHeight: {label:'源码行高', min:1.2, max:2.6, step:0.05, unit:'倍'},
-  blockHeight: {label:'代码块行高', min:1.2, max:2.6, step:0.05, unit:'倍'},
 } as const
 export type Metric=keyof typeof controls
-export type Typography=Record<Metric,number> & {textFont:string; codeFont:string}
+export type Typography=Record<Metric,number> & {textFont:string; sourceFont:string}
 
+const preferredFont='霞鹜文楷等宽'
 export const defaults:Typography={
-  textFont:'', textSize:17, textHeight:1.9, paragraphGap:12, pageWidth:790,
-  codeFont:'', codeSize:15, sourceHeight:1.8, blockHeight:1.65,
+  textFont:preferredFont, textSize:24, textHeight:1.4, paragraphGap:10, pageWidth:1200,
+  sourceFont:preferredFont, sourceSize:14, sourceHeight:1.4,
 }
 
 // A device preference is not part of a library. A damaged field must not
@@ -27,7 +27,10 @@ export function loadTypography():Typography {
   } catch { return result }
   if (!saved || typeof saved!=='object') return result
   const values=saved as Record<string,unknown>
-  for (const key of ['textFont','codeFont'] as const) {
+  // Older versions shared the source font and size with rendered code blocks.
+  values.sourceFont ??= values.codeFont
+  values.sourceSize ??= values.codeSize
+  for (const key of ['textFont','sourceFont'] as const) {
     const value=values[key]
     if (typeof value==='string' && value.length<=128 && !/[\x00-\x1f\x7f]/.test(value)) result[key]=value
   }
@@ -43,6 +46,7 @@ export function loadTypography():Typography {
 
 // Quote one literal family, then fall back for missing fonts and glyphs.
 function fontStack(name:string,fallback:string) {
+  if (name===preferredFont) return '"'+preferredFont+'", "LXGW WenKai Mono", '+fallback
   return name ? JSON.stringify(name)+', '+fallback : fallback
 }
 
@@ -52,9 +56,8 @@ export function typographyStyle(p:Typography) {
     '--text-size':p.textSize+'px',
     '--text-height':p.textHeight,
     '--page-width':p.pageWidth+'px',
-    '--code-font':fontStack(p.codeFont,'var(--mono)'),
-    '--code-size':p.codeSize+'px',
+    '--source-font':fontStack(p.sourceFont,'var(--mono)'),
+    '--source-size':p.sourceSize+'px',
     '--source-height':p.sourceHeight,
-    '--block-height':p.blockHeight,
   }
 }

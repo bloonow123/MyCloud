@@ -1,6 +1,7 @@
 import { EditorState, Facet, StateEffect, StateField, type Extension, type Range } from '@codemirror/state'
 import { BlockWrapper, Decoration, EditorView, ViewPlugin, hoverTooltip, WidgetType, type ViewUpdate } from '@codemirror/view'
 import { paragraphKeys } from './blockKeys'
+import { decorateCode, fenceCursor, fenceInput } from './codeFences'
 import { cellBreak, cellInput, editableTable, tableAlignment, tableCells, tableCursor } from './table'
 import { syntaxTree } from '@codemirror/language'
 import { GFM, parser, type MarkdownConfig } from '@lezer/markdown'
@@ -143,7 +144,7 @@ function renderTable(root:HTMLElement, source:string, definitions:Definitions) {
         const cell=document.createElement(index?'td':'th')
         const pos=offset+item.from
         cell.dataset.offset=String(pos)
-        cell.style.textAlign=alignment[column] || 'left'
+        if (alignment[column]) cell.style.textAlign=alignment[column]
         const node=content.get(pos)
         if (node) renderInline(cell,source,node,definitions)
         else cell.textContent=item.text.replace(/\\\|/g,'|')
@@ -357,8 +358,10 @@ function decorate(state:EditorState, span:Span, read:ImageReader) {
       }
       if (name.startsWith('ATXHeading')) {
         line(doc.lineAt(from).from,'mc-heading mc-h'+name.slice(-1))
-        if (!active(from,to)) {
-          for (const delimiter of ref.node.getChildren('HeaderMark')) {
+        const editing=active(from,to)
+        for (const delimiter of ref.node.getChildren('HeaderMark')) {
+          if (editing) mark(delimiter.from,delimiter.to,'mc-markup')
+          else {
             const space=delimiter.from===from && doc.sliceString(delimiter.to,delimiter.to+1)===' '
             hide(delimiter.from,delimiter.to+Number(space))
           }
@@ -369,7 +372,9 @@ function decorate(state:EditorState, span:Span, read:ImageReader) {
         if (!url) return
         const cls=url.includes('#mycloud:')?'mc-link mc-point':'mc-link'
         ranges.push(Decoration.mark({class:cls,attributes:{'data-url':url}}).range(from,to))
-        if (!active(from,to)) {
+        if (active(from,to)) {
+          for (const m of ref.node.getChildren('LinkMark')) mark(m.from,m.to,'mc-markup')
+        } else {
           const [start,end]=ref.node.getChildren('LinkMark')
           if (start && end && end.from>start.to) {
             hide(start.from,start.to)
@@ -379,30 +384,27 @@ function decorate(state:EditorState, span:Span, read:ImageReader) {
         }
       } else if (marks[name]) {
         mark(from, to, marks[name])
-        if (active(from, to)) return
         const { firstChild, lastChild } = ref.node
         if (firstChild && lastChild && firstChild.from !== lastChild.from) {
-          hide(firstChild.from, firstChild.to)
-          hide(lastChild.from, lastChild.to)
+          const editing=active(from,to)
+          for (const m of [firstChild,lastChild]) {
+            if (editing) mark(m.from,m.to,'mc-markup')
+            else hide(m.from,m.to)
+          }
         }
       } else if (name === 'QuoteMark' || name === 'ListMark') {
         const row = doc.lineAt(from)
         if (name === 'QuoteMark') {
           line(row.from, 'mc-quote')
-          if (!active(row.from, row.to)) hide(from, to + Number(doc.sliceString(to, to + 1) === ' '))
+          if (active(row.from,row.to)) mark(from,to,'mc-markup')
+          else hide(from, to + Number(doc.sliceString(to, to + 1) === ' '))
         } else {
+          line(row.from, 'mc-list')
           const bullet = !active(row.from, row.to) && /^[-*+]$/.test(doc.sliceString(from, to))
           mark(from, to, bullet ? 'mc-bullet' : 'mc-number')
         }
       } else if (name === 'FencedCode' || name === 'CodeBlock') {
-        const start = doc.lineAt(from).number, end = doc.lineAt(to).number
-        const last = Math.min(end, doc.lineAt(span.to).number)
-        for (let i = Math.max(start, doc.lineAt(span.from).number); i <= last; i++) {
-          line(doc.line(i).from, 'mc-code' + (i === start ? ' mc-top' : '') + (i === end ? ' mc-bottom' : ''))
-        }
-        if (!active(from, to)) {
-          for (const delimiter of ref.node.getChildren('CodeMark')) hide(delimiter.from, delimiter.to)
-        }
+        decorateCode(state,ref.node,span,ranges,boundaries)
         return false
       } else if (name === 'HorizontalRule' && !active(from, to)) {
         line(doc.lineAt(from).from, 'mc-rule')
@@ -479,12 +481,16 @@ function* paragraphGaps(state:EditorState, first:number, last:number) {
 }
 
 // Programmatic jumps and mode changes bypass CodeMirror's motion commands.
-// Keep the caret out of paragraph gaps and hidden table syntax.
-export function liveCursor(state:EditorState) {
+// Keep the caret out of paragraph gaps, hidden fences and table syntax.
+export function liveCursor(state:EditorState, afterInput=false) {
   const {head,empty} = state.selection.main
   if (!empty || state.selection.ranges.length!==1) return
   const n = state.doc.lineAt(head).number
-  for (const gap of paragraphGaps(state,n,n)) return {anchor:gap.to+1}
+  let pos=head
+  for (const gap of paragraphGaps(state,n,n)) pos=gap.to+1
+  const code=fenceCursor(state,pos,afterInput)
+  if (code) return code
+  if (pos!==head) return {anchor:pos}
   return tableCursor(state)
 }
 
@@ -575,9 +581,9 @@ export function liveMarkdown(actions:LinkActions):Extension {
   })
   const cursor = EditorState.transactionFilter.of(tr=>{
     if (!tr.selection || tr.reconfigured || tr.state.readOnly) return tr
-    const selection = liveCursor(tr.state)
+    const selection = liveCursor(tr.state,tr.isUserEvent('input'))
     return selection ? [tr,{selection,sequential:true}] : tr
   })
-  return [typingLine, field, viewport, navigation, cursor, cellInput, paragraphKeys,
+  return [typingLine, field, viewport, navigation, cursor, cellInput, fenceInput(), paragraphKeys,
     EditorView.editorAttributes.of({ class: 'cm-live' })]
 }

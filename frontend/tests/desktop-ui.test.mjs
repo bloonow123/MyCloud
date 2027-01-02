@@ -348,6 +348,7 @@ test('About: both licenses are available offline before opening any library',asy
   await p.getByRole('button',{name:'关于 MyCloud'}).click()
   const dialog=p.getByRole('dialog',{name:'关于 MyCloud'})
   await dialog.getByText('v'+version,{exact:true}).waitFor()
+  assert.match(await dialog.locator('.credit').innerText(),/Bloonow · GPT 协助/)
   assert.equal(await dialog.locator('pre').textContent(),read('LICENSE'))
   await dialog.getByRole('button',{name:'第三方声明'}).click()
   const notices=dialog.getByRole('region',{name:'第三方声明'})
@@ -372,6 +373,7 @@ test('About: both licenses are available offline before opening any library',asy
 test('About: closing from the workspace keeps the unsaved document and restores focus',async t=>{
   const p=await desk(t,{'甲.md':'原文'},820)
   await open(p,'甲')
+  assert.deepEqual(await p.getByLabel('显示模式').locator('option').allTextContents(),['即时渲染','源码显示','阅读'])
   await content(p).press('Control+End')
   await type(p,'增补')
   await p.getByRole('button',{name:'排版设置'}).click()

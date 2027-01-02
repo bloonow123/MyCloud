@@ -66,7 +66,7 @@ export async function writing(t,first={},second={},size={width:1360,height:960})
   await p.addInitScript(data=>{
     window.pixel=data
     window.__TAURI_INTERNALS__={invoke:async cmd=>{
-      if (cmd==='list_fonts') return ['Consolas','Microsoft YaHei','SimSun']
+      if (cmd==='list_fonts') return ['Consolas','Microsoft YaHei','SimSun','霞鹜文楷等宽']
       throw new Error(cmd)
     }}
   },pixel)

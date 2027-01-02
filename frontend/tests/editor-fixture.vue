@@ -4,7 +4,7 @@ import 'quasar/dist/quasar.css'
 import 'katex/dist/katex.min.css'
 import '../src/style.css'
 import '../src/desktop/theme.css'
-import { createEditor } from '../src/editor'
+import { createEditor, modeLabels } from '../src/editor'
 import EditorMenu from '../src/desktop/EditorMenu.vue'
 import TypographyDialog from '../src/desktop/TypographyDialog.vue'
 import { loadTypography, typographyStyle } from '../src/desktop/typography'
@@ -12,7 +12,6 @@ import { loadTypography, typographyStyle } from '../src/desktop/typography'
 const typography=ref(loadTypography()), settings=ref(false)
 const menu=ref(),host=ref(), line=ref(1), status=ref(''), active=ref('a'), mode=ref('live')
 const all={}, modes={a:'live',b:'live'}, editor=shallowRef()
-const labels={live:'即时编辑',raw:'源码',read:'阅读'}
 const structure=window.structure={}
 window.warnings=[]
 window.urls=[]
@@ -80,7 +79,7 @@ watch(typography,v=>{for (const e of Object.values(all)) e.measure(v.paragraphGa
   <main :style="typographyStyle(typography)" style="height:100vh">
     <header>
       <button v-for="(name,id) in {a:'甲',b:'乙'}" :key="id" role="tab" :aria-selected="active===id" @click="tab(id)">{{name}}</button>
-      <button v-for="(label,m) in labels" :key="m" @click="editor.setMode(m)">{{label}}</button>
+      <button v-for="(label,m) in modeLabels" :key="m" @click="editor.setMode(m)">{{label}}</button>
       <button @click="settings=true">排版设置</button>
       <button @click="save">保存</button>
     </header>

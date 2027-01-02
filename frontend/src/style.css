@@ -87,12 +87,12 @@ body:has(.typography-dialog[open]) .editors .cm-content { min-height:0; align-se
 .editors .cm-placeholder { color:#949fb1 }
 .editors .cm-cursor { border-left:2px solid var(--accent) }
 .editors .raw .cm-content { padding-top:26px; max-width:none; margin:0; padding-inline:20px; flex:1; min-width:0 }
-.editors .raw .cm-scroller { font:var(--code-size)/var(--source-height) var(--code-font); scrollbar-gutter:auto }
+.editors .raw .cm-scroller { font:var(--source-size)/var(--source-height) var(--source-font); scrollbar-gutter:auto }
 .editors .raw .cm-gutters { color:#8793a6; background:var(--sidebar); border:0; min-width:48px }
 .editors .raw .cm-lineNumbers .cm-gutterElement { padding:0 12px }
 .editors .cm-live .cm-gutters {
   margin-left:auto; margin-right:10px; border:0; background:transparent;
-  color:#758b87; font:12px/var(--text-height) var(--code-font); font-variant-numeric:tabular-nums;
+  color:#758b87; font:12px/var(--text-height) var(--text-font); font-variant-numeric:tabular-nums;
 }
 .editors .cm-live .cm-content { margin-left:0; flex-shrink:1; min-width:0 }
 .editors .mc-knowledge-margin .cm-gutterElement {

@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-当前桌面版 **0.4.2**，面向 Windows x64。文章是 UTF-8 的 `.md` 文件，目录、图片和待办都在本地。仅打开目录不会创建索引文件、重排文章或改动图片。没有 Git 也可以完整使用写作、查找与云图功能。
+当前桌面版 **0.4.3**，面向 Windows x64。文章是 UTF-8 的 `.md` 文件，目录、图片和待办都在本地。仅打开目录不会创建索引文件、重排文章或改动图片。没有 Git 也可以完整使用写作、查找与云图功能。
 
 本仓库仅包含软件及其开发资料。构建、测试和运行都不依赖特定的笔记库。要在应用内使用 Git，请打开知识库自身的仓库根目录，而非软件工程目录。
 
@@ -23,12 +23,12 @@
 
 | 操作 | 用法 |
 | --- | --- |
-| 切换显示 | 在右下角选择即时编辑、源码或阅读。`Ctrl+/` 切换即时编辑和源码；「阅读」只读查看当前输入。三种模式共用正文、选区和编辑历史 |
+| 切换显示 | 在右下角选择「即时渲染」「源码显示」或「阅读」。`Ctrl+/` 切换前两种模式；「阅读」只读查看当前输入。三种模式共用正文、选区和编辑历史 |
 | 窗口与标签 | 拖动标签栏空白处移动窗口，双击最大化或还原。`Ctrl+Tab` / `Ctrl+Shift+Tab` 切换文章，`Ctrl+W` 关闭。悬停标签看完整路径 |
 | 编辑命令 | 在正文右键打开菜单，可剪贴、撤销、重做、设置段落格式、插入表格、公式、图片和链接。阅读时仅提供复制、反向链接和查找 |
-| 知识库与设置 | 点击左上角的库名切换知识库。点击左下角的齿轮或按 `Ctrl+,` 弹出排版设置，预览及保存本机偏好 |
+| 知识库与设置 | 点击左上角的库名切换知识库。点击左下角的齿轮或按 `Ctrl+,` 打开排版设置，分别调整「即时渲染」和「源码显示」。「阅读」沿用即时渲染的排版 |
 | 侧栏 | 拖动右侧分隔线调宽度，双击恢复默认。知识库根目录、本篇大纲和知识点可分别折叠 |
-| 段落、公式、代码 | 即时模式下回车分段。点击行内公式显示源码；编辑块公式时在源码下实时预览，离开恢复渲染。代码与公式块内可以换行，`Ctrl+Enter` 出块 |
+| 段落、公式、代码 | 即时渲染下回车分段。点击行内公式显示源码；编辑块公式时在源码下实时预览，离开恢复渲染。代码块隐藏成对围栏和语言名，切到「源码显示」可修改。代码与公式块内可以换行，`Ctrl+Enter` 出块 |
 | 表格 | 输入带竖线的表头后回车成表。普通表格直接在单元格内编辑，点击公式只展开该公式。`Tab` / `Shift+Tab` 前后移动，回车向下或离表，`Ctrl+Enter` 插行，`Shift+Enter` 格内换行 |
 | 目录链接 | 对库内相对目录链接（如 `[资料](资料/)`），编辑时 `Ctrl+点击`、阅读时直接点击，在侧栏展开并定位目录，不离开当前文章 |
 | 快速打开 | `Ctrl+P` 按目录路径、文章名或知识点名查找，同名项看路径 |
@@ -37,6 +37,8 @@
 | 刷新知识库 | 工作区空闲时按 `F5` 重新扫描磁盘，保留未保存输入；`Ctrl+R` 不会重新加载窗口 |
 | 改名、移动、复制和删除 | 条目右侧「…」。改名或移动会维护能确定的链接；若移走的文章尚未保存，先确认「保存并移动」或「保存并重命名」，也可以取消。删除使用 Windows 回收站，删除目录包括其中其他文件；恢复后可点「刷新」 |
 | 检查链接 | 点击侧栏底部的链环图标查看失效链接和异常标记，核对目标及受影响范围后再批量修复。普通章节找不到时，点击出处手动更正；暂时无法核对的目标请解除占用后再刷新。在正文右键选择「反向链接」可看哪些已保存文章引用当前文章 |
+
+**排版。** 即时渲染默认字号 24 px、行高 1.4 倍、段间距 10 px，正文最宽 1200 px。代码块和表格用渲染字号的 95%，行内代码与正文等大，标题中的代码跟随标题。源码显示默认字号 14 px、行高 1.4 倍。两种模式优先使用本机的霞鹜文楷等宽，未安装时自动回退。已有偏好会保留，可在排版设置中恢复默认。
 
 **外部修改。** 未修改的标签自动重载；有未保存输入时保留当前内容并提示。保存前再按实际文件核对。若有冲突可比较、采用磁盘版本、明确覆盖或取消。对照期间磁盘再变，需要重新核对。不要把“保存了上一版”理解为后续输入也已经保存。
 
@@ -81,7 +83,7 @@
 | 场景 | 实现入口 | 代表性验证 |
 | --- | --- | --- |
 | 桌面与文件操作 | [工作空间](frontend/src/desktop/Desktop.vue)、[窗口控制](frontend/src/desktop/WindowCaption.vue)、[Windows 贴靠](desktop/src/caption.rs)、[编辑会话](frontend/src/desktop/documents.ts)、[命令](desktop/src/main.rs)、[文件](desktop/src/files.rs)、[整理](desktop/src/organize.rs) | [窗口场景](frontend/tests/desktop-ui.test.mjs)、[磁盘集成](desktop/tests/workspace.rs) |
-| 写作与排版 | [编辑器](frontend/src/editor.ts)、[右键菜单](frontend/src/desktop/EditorMenu.vue)、[行尾](frontend/src/editorText.ts)、[即时渲染](frontend/src/live.ts)、[块级按键](frontend/src/blockKeys.ts)、[文章结构](frontend/src/editorStructure.ts) | [编辑](frontend/tests/desktop-editor.test.mjs)、[范围](frontend/tests/desktop-margin.test.mjs)、[排版](frontend/tests/desktop-typography.test.mjs) |
+| 写作与排版 | [编辑器](frontend/src/editor.ts)、[右键菜单](frontend/src/desktop/EditorMenu.vue)、[行尾](frontend/src/editorText.ts)、[即时渲染](frontend/src/live.ts)、[代码围栏](frontend/src/codeFences.ts)、[块级按键](frontend/src/blockKeys.ts)、[文章结构](frontend/src/editorStructure.ts)、[排版设置](frontend/src/desktop/typography.ts) | [编辑](frontend/tests/desktop-editor.test.mjs)、[范围](frontend/tests/desktop-margin.test.mjs)、[排版](frontend/tests/desktop-typography.test.mjs) |
 | 解析、检索与诊断 | [知识语义](desktop/src/markdown.rs)、[链接改写](desktop/src/markdown/rewrite.rs)、[索引](desktop/src/library.rs)、[查询](desktop/src/query.rs)、[检索界面](frontend/src/desktop/SearchDialog.vue) | [语义测试](desktop/src/markdown/tests.rs)、[文件监听](desktop/tests/workspace.rs) |
 | 云图与待办 | [知识视图](frontend/src/Knowledge.vue)、[布局](frontend/src/mapLayout.ts)、[绘制](frontend/src/PointMap.vue)、[待办](desktop/src/todos.rs) | [布局测试](frontend/tests/mapLayout.test.mjs)、[缩放与回读](frontend/tests/desktop-map.test.mjs) |
 | Git | [面板](frontend/src/desktop/GitDialog.vue)、[操作](desktop/src/git.rs)、[进程](desktop/src/git/process.rs) | [交互](frontend/tests/desktop-git.test.mjs)、[双工作区](desktop/src/git/tests.rs) |
@@ -128,4 +130,4 @@ Copyright (c) 2026 Bloonow。除另有说明外，MyCloud 的自有代码和随�
 
 点击启动页的「关于 MyCloud」，或在排版设置中选择「关于 MyCloud」，即可离线查阅两份原文。选择「第三方声明」后，可按组件名、作者或许可文本搜索。仅在点击「项目主页」时才会请求系统浏览器打开 [GitHub 仓库](https://github.com/bloonow123/MyCloud)。
 
-MyCloud 由 Bloonow 设计和维护。感谢 OpenAI Codex 在产品设计讨论、代码实现、测试和文档整理中提供协助。
+MyCloud 由 Bloonow 设计和维护。感谢 GPT 在产品设计讨论、代码实现、测试和文档整理中提供协助。
